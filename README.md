@@ -73,8 +73,16 @@ Shadowsocks 2022 通过 Xray-core 的 shadowsocks inbound 提供服务，不额�
 
 安装需要 root 权限。可切换到 root，或使用下面的“下载后运行”方式配合 `sudo`。用 `bash xray_2go.sh --help` 或已安装的 `xray2go --help` 查看命令帮助，无需 root 权限。
 
+已安装 `bash` 和 `curl` 时，在 Bash 中运行以下命令即可进入向导。
+
 ```bash
 bash <(curl -Ls https://raw.githubusercontent.com/Luckylos/xray-2go/refs/heads/main/xray_2go.sh)
+```
+
+如果新购的 Alpine VPS 已有 `curl` 但缺少 Bash，请以 root 身份在默认的 `ash` 中运行下面这一行。`apk` 会先安装 Bash，安装成功后再启动向导。脚本会在预检时尝试安装缺少的 `jq` 和 `unzip`。
+
+```sh
+apk add --no-cache bash && bash <(curl -fsSL https://raw.githubusercontent.com/Luckylos/xray-2go/refs/heads/main/xray_2go.sh)
 ```
 
 ### 非交互一键安装：Reality

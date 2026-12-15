@@ -248,7 +248,7 @@ urlencode_path() {
 # ==============================================================================
 # Platform detection and package helpers
 # ==============================================================================
-_G_INIT_SYS="" _G_ARCH_CF="" _G_ARCH_XRAY="" _G_CACHED_REALIP=""
+_G_INIT_SYS="" _G_ARCH_CF="" _G_ARCH_XRAY="" _G_CACHED_REALIP="" _export_ip_file=""
 
 platform_detect_init() {
     if [ -f /.dockerenv ] || grep -qE 'docker|lxc|containerd' /proc/1/cgroup 2>/dev/null; then
@@ -339,11 +339,24 @@ platform_preflight() {
         fi
     fi
     [ -f "${ARGO_BIN}" ] && ! [ -x "${ARGO_BIN}" ] \
-        && { chmod +x "${ARGO_BIN}"; log_warn "已设置 cloudflared 可执行权限"; }
+        && { _transaction_snapshot_argo_binary || return 1; chmod +x "${ARGO_BIN}"; log_warn "已设置 cloudflared 可执行权限"; }
     log_ok "依赖预检通过"
 }
 
+# 节点生成通过命令替换运行，子 Shell 通过本次导出专用文件共享查询结果。
+_with_export_address() {
+    local _export_ip_file _rc=0
+    _export_ip_file=$(mktemp) || return 1
+    "$@" || _rc=$?
+    rm -f -- "$_export_ip_file"
+    return "$_rc"
+}
+
 platform_get_realip() {
+    if [ -s "${_export_ip_file:-}" ]; then
+        printf '%s' "$(<"$_export_ip_file")"
+        return 0
+    fi
     [ -n "${_G_CACHED_REALIP:-}" ] && { printf '%s' "${_G_CACHED_REALIP}"; return 0; }
     local _ip _org _v6 _result=""
     _ip=$(curl -sf --max-time 5 https://api.ipify.org 2>/dev/null) || true
@@ -358,6 +371,9 @@ platform_get_realip() {
         else
             _result="${_ip}"
         fi
+    fi
+    if [ -n "${_export_ip_file:-}" ]; then
+        printf '%s\n' "$_result" > "$_export_ip_file" || return 1
     fi
     _G_CACHED_REALIP="${_result}"
     printf '%s' "${_G_CACHED_REALIP}"
@@ -379,48 +395,57 @@ check_root() { [ "${EUID:-$(id -u)}" -eq 0 ] || die "请在 root 下运行脚本
 # ==============================================================================
 # §L_PORT  Port Manager — 精确端口检测唯一入口
 # ==============================================================================
+# 0 已占用，1 确认空闲，2 无法确认。awk 读完输入，管道状态只表示查询是否成功。
+_port_mgr_probe() {
+    local _proto="$1" _p="$2" _tool _flags _found _hex
+    local _table="${_X2G_ROOT}/proc/net/${_proto}"
+    local -a _tables=("${_table}")
+    val_port "${_p}" >/dev/null || return 2
+    for _tool in ss netstat; do
+        command -v "${_tool}" >/dev/null 2>&1 || continue
+        case "${_tool}" in
+            ss)      _flags="-${_proto:0:1}lnH" ;;
+            netstat) _flags="-${_proto:0:1}lnp" ;;
+        esac
+        _found=$("${_tool}" "${_flags}" 2>/dev/null | awk -v p="${_p}" '
+            { n=split($4,a,":"); if (n>1 && a[n]==p) found=1 }
+            END { print found+0 }') || continue
+        [ "${_found}" = 1 ]
+        return $?
+    done
+    # 未启用 IPv6 的内核可能没有对应的表。
+    [ ! -e "${_table}6" ] || _tables+=("${_table}6")
+    printf -v _hex '%04X' "$((10#${_p}))"
+    _found=$(awk -v h="${_hex}" '
+        FNR>1 { n=split($2,a,":"); if (a[n]==h) found=1 }
+        END { print found+0 }' "${_tables[@]}" 2>/dev/null) || return 2
+    [ "${_found}" = 1 ]
+}
+
 port_mgr_in_use() {
-    local _p="$1"
-    if command -v ss >/dev/null 2>&1; then
-        ss -tlnH 2>/dev/null | awk -v p="${_p}" \
-            'BEGIN{r=0}{split($4,a,":");if(a[length(a)]==p){r=1;exit}}END{exit !r}'
-        return $?
-    fi
-    if command -v netstat >/dev/null 2>&1; then
-        netstat -tlnp 2>/dev/null | awk -v p="${_p}" \
-            'BEGIN{r=0}{split($4,a,":");if(a[length(a)]==p){r=1;exit}}END{exit !r}'
-        return $?
-    fi
-    local _hex; _hex=$(printf '%04X' "${_p}")
-    awk -v h="${_hex}" \
-        'NR>1{n=split($2,a,":");if(a[n]==h){found=1;exit}}END{exit !found}' \
-        /proc/net/tcp /proc/net/tcp6 2>/dev/null
+    _port_mgr_probe tcp "$1"
 }
 
 port_mgr_in_use_udp() {
-    local _p="${1}"
-    if command -v ss >/dev/null 2>&1; then
-        ss -ulnH 2>/dev/null | awk -v p="${_p}" \
-            'BEGIN{r=0}{split($4,a,":");if(a[length(a)]==p){r=1;exit}}END{exit !r}'
-        return $?
-    fi
-    if command -v netstat >/dev/null 2>&1; then
-        netstat -ulnp 2>/dev/null | awk -v p="${_p}" \
-            'BEGIN{r=0}{split($4,a,":");if(a[length(a)]==p){r=1;exit}}END{exit !r}'
-        return $?
-    fi
-    local _hex; _hex=$(printf '%04X' "${_p}")
-    awk -v h="${_hex}" \
-        'NR>1{n=split($2,a,":");if(a[n]==h){found=1;exit}}END{exit !found}' \
-        /proc/net/udp /proc/net/udp6 2>/dev/null
+    _port_mgr_probe udp "$1"
 }
 
 # SS2022 binds the same number in both TCP and UDP; a port is available only
 # when neither protocol currently has a listener.
 port_mgr_in_use_both() {
-    local _p="${1}"
-    port_mgr_in_use "${_p}" && return 0
-    port_mgr_in_use_udp "${_p}"
+    local _p="$1" _tcp _udp
+    if port_mgr_in_use "${_p}"; then return 0; else _tcp=$?; fi
+    if port_mgr_in_use_udp "${_p}"; then return 0; else _udp=$?; fi
+    [ "${_tcp}" = 1 ] && [ "${_udp}" = 1 ] || return 2
+    return 1
+}
+
+_port_mgr_in_use_proto() {
+    case "$1" in
+        udp)  port_mgr_in_use_udp "$2" ;;
+        both) port_mgr_in_use_both "$2" ;;
+        *)    port_mgr_in_use "$2" ;;
+    esac
 }
 
 port_mgr_random() {
@@ -435,12 +460,15 @@ port_mgr_random_proto() {
         _p=$(shuf -i 10000-60000 -n 1 2>/dev/null \
              || awk 'BEGIN{srand();print int(rand()*50000)+10000}')
         _i=$(( _i + 1 ))
-        case "${_proto}" in
-            udp) port_mgr_in_use_udp "${_p}" || { printf '%s' "${_p}"; return 0; } ;;
-            tcp) port_mgr_in_use     "${_p}" || { printf '%s' "${_p}"; return 0; } ;;
-            both) port_mgr_in_use_both "${_p}" || { printf '%s' "${_p}"; return 0; } ;;
-        esac
-        [ "${_i}" -gt 30 ] && { log_error "无法找到空闲 ${_proto^^} 端口"; return 1; }
+        if _port_mgr_in_use_proto "${_proto}" "${_p}"; then
+            [ "${_i}" -gt 30 ] && { log_error "无法找到空闲 ${_proto^^} 端口"; return 1; }
+        elif [ "$?" = 1 ]; then
+            printf '%s' "${_p}"
+            return 0
+        else
+            log_error "无法确认 ${_proto^^}/${_p} 是否空闲"
+            return 1
+        fi
     done
 }
 
@@ -1341,7 +1369,7 @@ _plugin_port_rules() {
 }
 
 _plugin_snapshot_rebuild() {
-    local _uuid_check _name _p _ibs='[]' _ib _rows _port _listen _proto _transports _key _socket
+    local _uuid_check _name _p _ibs='' _ib _rows _port _listen _proto _transports _key _socket
     local -A _used_ports=() _used_wild_ports=() _used_exact_keys=()
     _PLUGIN_SNAPSHOT_STAMP=""
     _uuid_check=$(st_get '.uuid')
@@ -1384,13 +1412,12 @@ _plugin_snapshot_rebuild() {
                     fi
                 done
             fi
-
-            _ibs=$(jq --argjson ib "${_ib}" '. + [$ib]' <<< "${_ibs}") \
-                || { log_error "inbounds 组装失败: ${_name}"; return 1; }
         done <<< "${_rows}"
+        _ibs+="${_rows}"$'\n'
     done
 
-    _PLUGIN_SNAPSHOT_INBOUNDS="${_ibs}"
+    _PLUGIN_SNAPSHOT_INBOUNDS=$(jq -s '.' <<< "$_ibs") || {
+        log_error "inbounds 组装失败"; return 1; }
     _PLUGIN_SNAPSHOT_STAMP=$(_plugin_snapshot_stamp)
 }
 
@@ -1424,6 +1451,14 @@ plugin_is_loaded() {
 }
 
 plugin_collect_links() {
+    if [ -z "${_export_ip_file:-}" ]; then
+        _with_export_address _plugin_collect_links "$@"
+    else
+        _plugin_collect_links "$@"
+    fi
+}
+
+_plugin_collect_links() {
     local _mod="${1:-}" _links _name
     if [ -n "${_mod}" ]; then
         plugin_is_loaded "${_mod}" || return 0
@@ -2313,7 +2348,12 @@ _fw_mark_rule() {
     local _backend="$1" _port="$2" _proto="${3:-tcp}"
     mkdir -p "${WORK_DIR}" 2>/dev/null || true
     if ! grep -qx "${_backend}:${_port}/${_proto}" "${_FW_RULES_FILE}" 2>/dev/null; then
-        printf '%s:%s/%s\n' "${_backend}" "${_port}" "${_proto}" >> "${_FW_RULES_FILE}" 2>/dev/null || return 1
+        local _last _sep=''
+        if [ -s "$_FW_RULES_FILE" ]; then
+            _last=$(tail -c 1 "$_FW_RULES_FILE" | wc -l) || return 1
+            [ "$_last" -eq 1 ] || _sep=$'\n'
+        fi
+        printf '%s%s:%s/%s\n' "$_sep" "$_backend" "$_port" "$_proto" >> "$_FW_RULES_FILE" 2>/dev/null || return 1
     fi
 }
 
@@ -3332,7 +3372,6 @@ _transaction_collect_artifacts() {
         "${STATE_FILE}"
         "${_CONFIG_HASH_FILE}"
         "${_ARGO_ENV_FILE}"
-        "${ARGO_BIN}"
         "${_ACME_ENV_FILE}"
         "${WORK_DIR}/tunnel.yml"
         "${WORK_DIR}/tunnel.json"
@@ -3357,6 +3396,16 @@ _transaction_snapshot_file() {
         cp -a -- "${_p}" "${_TXN_DIR}/files/${_i}" || return 1
     fi
     printf '%s\t%s\t%s\n' "${_i}" "${_exists}" "${_p}" >> "${_TXN_DIR}/manifest"
+}
+
+_transaction_snapshot_argo_binary() {
+    [ "$_TXN_ACTIVE" -eq 1 ] || return 0
+    local _path
+    for _path in "${_TXN_ARTIFACT_PATHS[@]}"; do
+        [ "$_path" != "$ARGO_BIN" ] || return 0
+    done
+    _transaction_snapshot_file "$ARGO_BIN" "${#_TXN_ARTIFACT_PATHS[@]}" || return 1
+    _TXN_ARTIFACT_PATHS+=("$ARGO_BIN")
 }
 
 _transaction_snapshot_files() {
@@ -3556,7 +3605,7 @@ _svc_systemd_set_wants() {
     fi
 }
 
-_transaction_restore_systemd_enablement() {
+_svc_systemd_apply_enablement() {
     local _name="$1" _wanted="$2" _now _idx _base _changed=0
     case "${_wanted}" in [01][01]:present|00:absent) ;; *) return 1 ;; esac
     _now=$(_svc_systemd_enablement_snapshot "${_name}" "${_wanted}") || return 1
@@ -3594,7 +3643,7 @@ _transaction_restore_service() {
         return 1
     fi
     if is_systemd; then
-        _svc_with_lock _transaction_restore_systemd_enablement "${_name}" "${_was_enabled}" || {
+        _svc_with_lock _svc_systemd_apply_enablement "${_name}" "${_was_enabled}" || {
             log_warn "${_name} 服务启用范围无法确认已恢复"
             return 1
         }
@@ -4394,6 +4443,7 @@ _argo_activate_tunnel() {
 
 module_argo_enable_inner() {
     if [ ! -f "${ARGO_BIN}" ] || [ ! -x "${ARGO_BIN}" ]; then
+        _transaction_snapshot_argo_binary || return 1
         download_cloudflared || return 1
     fi
     st_set '.argo.enabled = true' || return 1
@@ -4422,7 +4472,16 @@ _svc_stop_and_disable() {
         return 1
     fi
     svc_exec_mut stop "${_service}" 2>/dev/null || true
-    svc_exec_mut disable "${_service}" 2>/dev/null || true
+    if is_systemd; then
+        local _presence=absent
+        [ ! -e "$_SVC_SYSTEMD_DIR/$_service.service" ] || _presence=present
+        _svc_with_lock _svc_systemd_apply_enablement "$_service" "00:$_presence" || {
+            log_error "$_service 无法确认或清理 systemd 启用链接"
+            return 1
+        }
+    else
+        svc_exec_mut disable "${_service}" 2>/dev/null || true
+    fi
     _status=0
     svc_status "${_service}" || _status=$?
     [ "${_status}" -eq 1 ] || { log_error "${_service} 停止状态无法确认"; return 1; }
@@ -4459,6 +4518,7 @@ _svc_remove_units() {
 }
 
 module_argo_uninstall_inner() {
+    _transaction_snapshot_argo_binary || return 1
     _svc_stop_and_disable "${_SVC_TUNNEL}" || return 1
     _svc_remove_units "${_SVC_TUNNEL}" || return 1
     rm -f -- "${ARGO_BIN}" "${WORK_DIR}/tunnel.yml" \
@@ -5199,14 +5259,22 @@ acme_install_cert_to_state() {
         --arg inbound_id "${_module}" --arg domain "${_domain}" --arg dir "${_dir}" --arg method "${_method}"
 }
 
+_acme_check_http01_port() {
+    if port_mgr_in_use 80; then
+        log_error "80/tcp 已被占用，无法使用 HTTP-01 standalone"
+    elif [ "$?" = 1 ]; then
+        return 0
+    else
+        log_error "无法确认 80/tcp 是否空闲，无法使用 HTTP-01 standalone"
+    fi
+    return 1
+}
+
 acme_issue_http01() {
     local _domain="$1" _email="${2:-}"
     val_domain "${_domain}" >/dev/null || return 1
     [ -n "${_email:-}" ] || { log_error "ACME 邮箱不能为空"; return 1; }
-    if port_mgr_in_use 80; then
-        log_error "80/tcp 已被占用，无法使用 HTTP-01 standalone"
-        return 1
-    fi
+    _acme_check_http01_port || return 1
     acme_install "${_email}" || return 1
     mkdir -p "${_CERT_DIR}/${_domain}"
     log_step "HTTP-01 standalone 签发证书（按 Let's Encrypt → ZeroSSL 轮换）..."
@@ -5219,10 +5287,7 @@ acme_issue_http01_to_state() {
     local _prefix="$1" _domain="$2" _email="${3:-}"
     val_domain "${_domain}" >/dev/null || return 1
     [ -n "${_email:-}" ] || { log_error "ACME 邮箱不能为空"; return 1; }
-    if port_mgr_in_use 80; then
-        log_error "80/tcp 已被占用，无法使用 HTTP-01 standalone"
-        return 1
-    fi
+    _acme_check_http01_port || return 1
     acme_install "${_email}" || return 1
     mkdir -p "${_CERT_DIR}/${_domain}"
     log_step "HTTP-01 standalone 签发证书（按 Let's Encrypt → ZeroSSL 轮换）..."
@@ -5374,6 +5439,10 @@ _check_tls_certificate() {
     local _label="$1" _domain="$2" _cert="$3" _key="$4" _cert_pub _key_pub
     [ -f "${_cert}" ] || { log_error "${_label} 证书文件不存在"; return 1; }
     [ -f "${_key}" ] || { log_error "${_label} 私钥文件不存在"; return 1; }
+    command -v openssl >/dev/null 2>&1 || {
+        log_error "校验证书需要 openssl，请先安装（Alpine 用 apk add openssl，Debian/Ubuntu 用 apt install openssl，RHEL 用 dnf install openssl）"
+        return 1
+    }
     # 以叶证书为本地信任锚，同时检查有效期和域名。由客户端或 CDN 校验完整证书链。
     openssl verify -partial_chain -trusted "${_cert}" -verify_hostname "${_domain}" "${_cert}" >/dev/null 2>&1 || {
         log_error "${_label} 证书不覆盖 ${_domain}，或证书有效期、格式有误"
@@ -5913,6 +5982,11 @@ _xray_upgrade_locked() {
         exit "${_exit_rc}"
     ' EXIT
     _update_wait_for_go "${_control}" "${_parent}" || exit 1
+    _xray_upgrade_no_pending_rollback || exit 1
+    _xray_upgrade_check_current "$_current" "$_current_hash" || exit 1
+    # 私有目录中下载并验证，取得部署锁后再复查部署和当前内核。
+    _stage=$(mktemp -d "${WORK_DIR}/.xray-upgrade.XXXXXX") || exit 1
+    _xray_upgrade_task _xray_stage_release "${_latest}" "${_stage}" || exit 1
     if ! _deployment_lock_in_scope; then
         mkdir -p "$(dirname "${_LOCK_FILE}")" || exit 1
         exec 9>"${_LOCK_FILE}" || exit 1
@@ -5920,8 +5994,6 @@ _xray_upgrade_locked() {
     fi
     _xray_upgrade_no_pending_rollback || exit 1
     _xray_upgrade_check_current "${_current}" "${_current_hash}" || exit 1
-    _stage=$(mktemp -d "${WORK_DIR}/.xray-upgrade.XXXXXX") || exit 1
-    _xray_upgrade_task _xray_stage_release "${_latest}" "${_stage}" || exit 1
     if ! _xray_upgrade_task _xray_upgrade_test_config "${_stage}/xray"; then
         log_error "新版 Xray 未通过现有配置检查，升级已取消"
         exit 1
@@ -6093,14 +6165,15 @@ _install_check_port_conflicts() {
             printf '    %s\n' "${_rule}"
         fi
         case "${_proto}" in
-            udp)
-                port_mgr_in_use_udp "${_port}" && \
-                    log_warn "UDP/${_port} 已被占用，相关模块可能无法启动" ;;
-            tcp)
-                port_mgr_in_use "${_port}" && \
-                    log_warn "TCP/${_port} 已被占用，相关模块可能无法启动" ;;
-            *) log_warn "未知端口协议: ${_rule}" ;;
+            tcp|udp) : ;;
+            *) log_warn "未知端口协议: ${_rule}"; continue ;;
         esac
+        if _port_mgr_in_use_proto "${_proto}" "${_port}"; then
+            log_warn "${_proto^^}/${_port} 已被占用，相关模块可能无法启动"
+        elif [ "$?" != 1 ]; then
+            log_error "无法确认 ${_proto^^}/${_port} 是否空闲"
+            return 1
+        fi
     done <<EOF
 ${_rules}
 EOF
@@ -6128,6 +6201,7 @@ module_xray_install_core() {
 
     download_xray || return 1
     [ "$(st_get '.argo.enabled')" = "true" ] && {
+        _transaction_snapshot_argo_binary || return 1
         download_cloudflared || return 1
     }
 
@@ -7054,13 +7128,8 @@ _menu_select_port() {
         fi
         val_port "${_port_input}" >/dev/null && break
     done
-    local _busy
-    case "${_proto}" in
-        udp)  port_mgr_in_use_udp "${_port_input}" && _busy=1 || _busy=0 ;;
-        both) _proto_label="TCP/UDP"; port_mgr_in_use_both "${_port_input}" && _busy=1 || _busy=0 ;;
-        *)    port_mgr_in_use "${_port_input}" && _busy=1 || _busy=0 ;;
-    esac
-    if [ "${_busy}" -eq 1 ]; then
+    [ "${_proto}" != both ] || _proto_label="TCP/UDP"
+    if _port_mgr_in_use_proto "${_proto}" "${_port_input}"; then
         if [ "${5:-confirm}" = confirm ]; then
             log_warn "${_proto_label}/${_port_input} 已被占用"
             local _a; prompt "仍然继续？(y/N): " _a || return 1
@@ -7068,6 +7137,9 @@ _menu_select_port() {
         else
             log_warn "${_proto_label}/${_port_input} 已被占用；当前不会自动更换，请手动确认端口"
         fi
+    elif [ "$?" != 1 ]; then
+        log_error "无法确认 ${_proto_label}/${_port_input} 是否空闲"
+        return 1
     fi
     if [ -n "${_outvar:-}" ]; then
         printf '%s' "${_outvar}" | grep -qE '^[A-Za-z_][A-Za-z0-9_]*$' \
@@ -7365,7 +7437,9 @@ _menu_node_formats() {
     done
 }
 
-_menu_nodes() {
+_menu_nodes() { _with_export_address _menu_nodes_inner "$@"; }
+
+_menu_nodes_inner() {
     local _filter="${1:-}" _module _links _link _name _kind _choice _index _count _total _outbound
     local -a _node_names=() _node_links=() _node_outbounds=() _node_kinds=() _unavailable=() _kinds=()
     for _module in "${_PLUGIN_REGISTRY[@]}"; do
@@ -7533,6 +7607,9 @@ reality_pick_default_tcp_port() {
         log_warn "TCP/${_preferred} 已被占用，Reality 预设自动改用随机端口: ${_fallback}"
         printf '%s' "${_fallback}"
         return 0
+    elif [ "$?" != 1 ]; then
+        log_error "无法确认 TCP/${_preferred} 是否空闲"
+        return 1
     fi
     printf '%s' "${_preferred}"
 }
@@ -8138,10 +8215,14 @@ install_plan_validate() {
 
 _install_issue_certs_and_start() {
     if [ "$(st_get '.cforigin.enabled')" = true ] && [ "${#_CFORIGIN_ISSUE[@]}" -gt 0 ]; then
-        "${_CFORIGIN_ISSUE[@]}" && _cforigin_check_ready || return 1
+        "${_CFORIGIN_ISSUE[@]}" || return 1
     fi
     if [ "$(st_get '.vlquic.enabled')" = true ]; then
         _vlquic_apply_cert || return 1
+    fi
+    # H3 签发可能替换共用的 PEM，最后再检查 CF Origin。
+    if [ "$(st_get '.cforigin.enabled')" = true ]; then
+        _cforigin_check_ready || return 1
     fi
     module_xray_install_core
 }
@@ -8372,8 +8453,12 @@ _argo_xhttp_check_split_port() {
         log_error "split.port：REALITY 上行端口 ${_port} 须与 Argo 回源和 Reality 端口不同"
         return 1
     fi
-    if [ "${_port}" != "${_old_port}" ] && port_mgr_in_use "${_port}"; then
+    [ "${_port}" != "${_old_port}" ] || return 0
+    if port_mgr_in_use "${_port}"; then
         log_error "split.port：REALITY 上行端口已被占用（${_port}）"
+        return 1
+    elif [ "$?" != 1 ]; then
+        log_error "split.port：无法确认 TCP/${_port} 是否空闲"
         return 1
     fi
 }

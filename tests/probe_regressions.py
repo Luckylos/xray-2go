@@ -938,6 +938,7 @@ PYZIP
                         printf 'SHA2-256= %s\n' "$(sha256sum "$fixture/release.zip" | cut -d' ' -f1)"
                     fi ;;
                 *'.zip')
+                    command flock -n "$_LOCK_FILE" true || return 125
                     printf 'download\n' >> "$fixture/events"
                     while [ "$1" != -o ]; do shift; done
                     cp "$fixture/release.zip" "$2" ;;
@@ -1308,7 +1309,7 @@ def test_xray_core_upgrade_rechecks_pending_record_and_identity_under_lock():
                 if [[ $boundary == latest ]]; then
                     [[ $(<"$events") == $'latest\nwait' ]]
                 else
-                    [[ $(<"$events") == $'latest\nprompt\nwait' ]]
+                    [[ $(<"$events") == $'latest\nprompt\ndownload\nwait' ]]
                 fi
                 if [[ $change == pending-record ]]; then
                     [[ $output == *'restore-binary'* && -f $record ]]
@@ -3288,6 +3289,26 @@ def test_firewall_sync_fails_closed_and_prefers_active_managers():
     assert_true('[[ "${_handle}" =~ ^[0-9]+$ ]] || return 1' in TEXT, "nft cleanup must preserve ambiguous duplicate rules and their ledger entry")
 
 
+def test_plugin_snapshot_batches_inbounds_in_plugin_order():
+    run_bash(r'''
+        source ./xray_2go.sh
+        set -e
+        st_init
+        _PLUGIN_REGISTRY=(one two)
+        _plg_one_ports() { :; }
+        _plg_two_ports() { :; }
+        _plg_one_inbound() { echo '[{"port":9002},{"port":9001}]'; }
+        _plg_two_inbound() { echo '{"port":9003}'; }
+        jq() {
+            [[ $* != *'--argjson ib '* ]] || echo append >> "$HOME.appends"
+            command jq "$@"
+        }
+        _plugin_snapshot_rebuild
+        jq -e 'map(.port) == [9002,9001,9003]' <<< "$_PLUGIN_SNAPSHOT_INBOUNDS"
+        [[ ! -s $HOME.appends ]]
+    ''')
+
+
 def test_config_detects_wildcard_listen_conflicts_by_transport():
     result = run_bash_result(r'''
         source ./xray_2go.sh
@@ -3313,6 +3334,23 @@ def test_config_detects_wildcard_listen_conflicts_by_transport():
     ''')
     assert result.returncode == 0, result.stdout
     assert 'LISTENER_CONFLICT_TESTS_PASSED' in result.stdout
+
+
+def test_firewall_append_after_unterminated_record_survives_cleanup():
+    run_bash(r'''
+        source ./xray_2go.sh
+        set -e
+        mkdir -p "$WORK_DIR"
+        printf 'ufw:443/tcp' > "$_FW_RULES_FILE"
+        fw_desired_rules() { printf '443/tcp\n8443/tcp\n'; }
+        _fw_select_backend() { echo ufw; }
+        _fw_rule_state() { if [[ $3 == 443 ]]; then echo 1; else echo 0; fi; }
+        _fw_apply_step() { :; }
+        _fw_close_port() { echo "$*" >> "$WORK_DIR/closed"; }
+        fw_reconcile
+        fw_force_cleanup
+        [[ $(<"$WORK_DIR/closed") == $'443 tcp ufw\n8443 tcp ufw' ]]
+    ''')
 
 
 def test_firewall_reconcile_warns_and_skips_invalid_managed_records():
@@ -3532,6 +3570,30 @@ def test_plugin_refresh_runtime_is_the_single_bootstrap_entry():
     main_body = TEXT[TEXT.index('main()'):TEXT.index('if [ "${BASH_SOURCE[0]}" = "$0" ]; then', TEXT.index('main()'))]
     assert_true('plugin_refresh_runtime' in install_core_body, 'install core should reuse plugin_refresh_runtime')
     assert_true('plugin_refresh_runtime' in main_body, 'main entry should reuse plugin_refresh_runtime')
+
+
+def test_links_lookup_public_address_once_per_export():
+    run_bash(r'''
+        source ./xray_2go.sh
+        set -e
+        _PLUGIN_REGISTRY=(one two)
+        plugin_filter_links() { cat; }
+        plugin_call() { [[ $1 == fixed ]] && { echo fixed; return; }; platform_get_realip; }
+        curl() {
+            echo request >> "$HOME.calls"
+            [[ $address ]] || return 1
+            if [[ $* == *api.ipify.org ]]; then echo "$address"; else echo example; fi
+        }
+        for address in 192.0.2.9 192.0.2.10 ''; do
+            : > "$HOME.calls"
+            output=$(plugin_collect_links)
+            [[ $(wc -l < "$HOME.calls") == 2 ]]
+            [[ -z $address || $output == "$address"$'\n'"$address" ]]
+        done
+        _PLUGIN_REGISTRY=(fixed)
+        plugin_collect_links
+        [[ $(wc -l < "$HOME.calls") == 2 ]]
+    ''')
 
 
 def test_plugin_collectors_drive_firewall_config_and_node_output():
@@ -4055,6 +4117,112 @@ def test_single_file_module_transaction_helpers():
         body = TEXT[TEXT.index(fn):TEXT.index('\n}\n', TEXT.index(fn))]
         assert_true('_module_save_fields' in body, f"{fn} should use the shared field transaction")
 
+def test_port_probe_drains_large_ss_and_netstat_outputs():
+    run_bash(r'''
+        source ./xray_2go.sh
+        set -e
+        large_table() {
+            awk 'BEGIN {print "LISTEN 0 128 [::]:443 *:*";
+                for (i=0; i<100000; i++) print "LISTEN 0 128 *:1443 *:*"}'
+        }
+        ss() { [[ $1 == -tlnH || $1 == -ulnH ]] && large_table; }
+        netstat() { [[ $1 == -tlnp || $1 == -ulnp ]] && large_table; }
+        command() {
+            if [[ $1 == -v && $2 == ss && $tool == netstat ]]; then return 1; fi
+            builtin command "$@"
+        }
+        for tool in ss netstat; do
+            for probe in port_mgr_in_use port_mgr_in_use_udp; do
+                "$probe" 443
+                if "$probe" 44; then exit 11; else [[ $? == 1 ]]; fi
+            done
+        done
+    ''')
+
+def test_port_probe_falls_back_on_query_failure_and_isolates_proc():
+    run_bash(r'''
+        source ./xray_2go.sh
+        set -e
+        ss() { printf 'LISTEN 0 128 *:1443 *:*\n'; return 1; }
+        netstat() { printf 'tcp 0 0 :::443 :::*\n'; return "$net_rc"; }
+        net_rc=0
+        for probe in port_mgr_in_use port_mgr_in_use_udp; do
+            "$probe" 443
+            if "$probe" 1443; then exit 12; else [[ $? == 1 ]]; fi
+        done
+        net_rc=1
+        root=$X2G_TEST_ROOT/proc/net
+        mkdir -p "$root"
+        for probe in port_mgr_in_use port_mgr_in_use_udp; do
+            if "$probe" 443; then exit 13; else [[ $? == 2 ]]; fi
+        done
+        for table in tcp tcp6 udp udp6; do printf 'sl local_address\n' > "$root/$table"; done
+        printf '0: 00000000:01BB 00000000:0000 0A\n' >> "$root/tcp"
+        printf '0: 00000000000000000000000000000000:01BC 00000000:0000 07\n' >> "$root/udp6"
+        port_mgr_in_use 443
+        port_mgr_in_use_udp 444
+        if port_mgr_in_use 444; then exit 14; else [[ $? == 1 ]]; fi
+        if port_mgr_in_use_udp 443; then exit 15; else [[ $? == 1 ]]; fi
+    ''')
+
+def test_port_probe_both_preserves_unknown_unless_either_busy():
+    run_bash(r'''
+        source ./xray_2go.sh
+        set -e
+        port_mgr_in_use() { return "$tcp"; }
+        port_mgr_in_use_udp() { return "$udp"; }
+        for tcp in 0 1 2; do
+            for udp in 0 1 2; do
+                rc=0
+                port_mgr_in_use_both 443 || rc=$?
+                case $tcp:$udp in
+                    0:*|*:0) [[ $rc == 0 ]] ;;
+                    1:1) [[ $rc == 1 ]] ;;
+                    *) [[ $rc == 2 ]] ;;
+                esac
+            done
+        done
+    ''')
+
+def test_port_probe_unknown_blocks_random_default_and_menu_selection():
+    run_bash(r'''
+        source ./xray_2go.sh
+        set -e
+        port_mgr_in_use() { return 2; }
+        port_mgr_in_use_udp() { return 2; }
+        shuf() { printf 24443; }
+        prompt() { IFS= read -r "$2"; }
+        if result=$(reality_pick_default_tcp_port); then exit 21; fi
+        [[ -z $result ]]
+        for proto in tcp udp both; do
+            if result=$(port_mgr_random_proto "$proto"); then exit 22; fi
+            [[ -z $result ]]
+            for mode in warn confirm; do
+                if _menu_select_port "$proto" selected '' '' "$mode" <<< $'24443\ny'; then exit 23; fi
+                [[ ! -v selected ]]
+            done
+        done
+    ''')
+
+def test_port_probe_unknown_blocks_http01_install_and_changed_split():
+    run_bash(r'''
+        source ./xray_2go.sh
+        set -e
+        port_mgr_in_use() { return 2; }
+        port_mgr_in_use_udp() { return 2; }
+        acme_install() { exit 31; }
+        if acme_issue_http01 test.example.com user@example.com; then exit 32; fi
+        if acme_issue_http01_to_state cforigin test.example.com user@example.com; then exit 33; fi
+        fw_desired_rules() { printf '24443/%s\n' "$proto"; }
+        for proto in udp tcp; do
+            if _install_check_port_conflicts preview; then exit 34; fi
+            if _install_check_port_conflicts; then exit 35; fi
+        done
+        port_of() { printf 443; }
+        if _argo_xhttp_check_split_port 24443 24442; then exit 36; fi
+        _argo_xhttp_check_split_port 24443 24443
+    ''')
+
 def test_protocol_links_and_udp_port_input_consistency():
     vltcp = TEXT[TEXT.index('_plg_vltcp_link()'):TEXT.index('PLUGIN_EOF', TEXT.index('_plg_vltcp_link()'))]
     assert_true('encryption=none' in vltcp, "VLESS-TCP link must include encryption=none")
@@ -4470,6 +4638,7 @@ def test_runtime_dispatch_supports_reality_and_vltcp_update_port():
         config_apply() { return 0; }
         st_persist() { return 0; }
         fw_reconcile() { return 0; }
+        port_mgr_in_use() { return 1; }
         prompt() { printf -v "$2" '%s' 2443; }
         module_dispatch reality update_port
         printf 'reality=%s\n' "$(port_of reality)"
@@ -5053,6 +5222,7 @@ def test_argo_xhttp_profiles_and_shared_reality_inbound():
         plugin_refresh_runtime
         links=$(plugin_collect_links argo)
         [[ "$links" == *Argo-XHTTP* && "$links" != *Argo-XHTTP-Split* ]]
+        port_mgr_in_use() { return 1; }
         _argo_xhttp_set_profile 0 '{"server":{},"client":{}}'
         links=$(plugin_collect_links argo)
         [[ "$links" != *extra=* ]]
@@ -5184,9 +5354,9 @@ def test_argo_xhttp_menu_and_runtime_rollback():
         printf '%s' original > "${CONFIG_FILE}"
         _pause() { :; }
         prompt() { IFS= read -r "$2"; }
+        port_mgr_in_use() { return 1; }
         _argo_xhttp_menu 0 <<< $'1\n3\n28443\n6\n0'
         st_get '.argo.xhttp' | jq -e '.server == {} and .client == {} and (has("split") | not)' >/dev/null
-        port_mgr_in_use() { return 1; }
         _commit_inner() {
             [ "$(st_get '.argo.xhttp.split.port')" = 28443 ] || return 1
             printf '%s' changed > "${CONFIG_FILE}"
@@ -5230,6 +5400,7 @@ def test_argo_split_default_preserves_legacy_and_rejects_false_port():
             .argo.domain="fixture.example.com" | .cfport=8443 |
             .reality.enabled=true | .reality.sni="fixture.example.com" |
             .reality.pbk="fixture-public" | .reality.sid="0123456789abcdef"'
+        port_mgr_in_use() { return 1; }
         _argo_xhttp_set_profile 0 '{"split":{"port":28443}}'
         [[ $(st_get '.argo.xhttp.split.mode') == stream-up ]]
         _argo_xhttp_link split | grep -q '&mode=stream-up&'
@@ -5262,6 +5433,7 @@ def test_mihomo_export_warns_for_unrepresentable_download_overrides():
             .argo.domain="edge.example.com" | .cfip="203.0.113.8" | .cfport=8443 |
             .reality.enabled=true | .reality.sni="edge.example.com" |
             .reality.pbk="fixture-public" | .reality.sid="0123456789abcdef"'
+        port_mgr_in_use() { return 1; }
         _argo_xhttp_set_profile 0 '{"server":{"xPaddingBytes":"100-200"},"split":{"port":28443,
             "download":{"sockopt":{},"xhttpSettings":{"extra":{"xPaddingBytes":"300-400","xmux":{"maxConnections":2}}}}}}'
         _argo_xhttp_mihomo_warn_differences
@@ -5644,6 +5816,35 @@ def test_concurrent_transactions_serialize_failure_and_commit():
     assert_true(proc_b.returncode == 0, f"waiting transaction must commit successfully: {out_b}")
     assert_true(timeline in (["A-start", "A-end", "B-start", "B-end"], ["B-start", "B-end", "A-start", "A-end"]), f"transactions must not overlap: {timeline}")
     assert_true(final_config.startswith("B") and final_config.endswith("\n"), f"later successful transaction must own final artifact: {final_config!r}")
+
+
+def test_transaction_only_snapshots_argo_binary_for_mutations():
+    run_bash(r'''
+        source ./xray_2go.sh
+        set -e
+        st_init
+        _G_INIT_SYS=openrc
+        svc_enabled_state() { printf disabled; }
+        svc_exec() { [[ $1 != status ]]; }
+        _svc_stop_and_disable() { :; }
+        _svc_remove_units() { :; }
+        _module_disable_commit() { return 1; }
+        download_cloudflared() { echo new > "$ARGO_BIN"; return 1; }
+        mkdir -p "$WORK_DIR"
+        echo old > "$ARGO_BIN"
+        chmod 600 "$ARGO_BIN"
+        ln "$ARGO_BIN" "$WORK_DIR/original"
+        fail_config() { touch "$WORK_DIR/attempted"; return 1; }
+        if _transaction_run config fail_config; then exit 1; fi
+        [[ -f $WORK_DIR/attempted && $ARGO_BIN -ef $WORK_DIR/original ]]
+        if module_argo_enable; then exit 1; fi
+        [[ $(<"$ARGO_BIN") == old && ! -x $ARGO_BIN ]]
+        if module_argo_uninstall; then exit 1; fi
+        [[ $(<"$ARGO_BIN") == old ]]
+        rm "$ARGO_BIN"
+        if module_argo_enable; then exit 1; fi
+        [[ ! -e $ARGO_BIN ]]
+    ''')
 
 
 def test_runtime_argo_disable_restores_service_state_after_commit_failure():
@@ -7598,6 +7799,27 @@ def test_argo_runtime_switch_requires_local_health_before_commit():
     assert 'RAW_TUNNEL_DIAGNOSTICS' not in out, out
 
 
+def test_first_deploy_rechecks_shared_certificate_after_last_issuer():
+    run_bash(r'''
+        source ./xray_2go.sh
+        set -e
+        st_init
+        st_set '.cforigin += {enabled:true,origin_tls:true,domain:"origin.example.org",protocol:"ws",path:"/edge",edge_port:443,listen:"0.0.0.0",cert:$c,key:$k} | .vlquic.enabled=true' \
+            --arg c "$WORK_DIR/fullchain.pem" --arg k "$WORK_DIR/privkey.pem"
+        issue() {
+            openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj "/CN=$1" \
+                -keyout "$WORK_DIR/privkey.pem" -out "$WORK_DIR/fullchain.pem" >/dev/null 2>&1
+        }
+        mkdir -p "$WORK_DIR"
+        issue origin.example.org
+        _cforigin_check_ready plan
+        _vlquic_apply_cert() { issue h3.example.org && touch "$WORK_DIR/issued"; }
+        module_xray_install_core() { touch "$WORK_DIR/started"; }
+        if _install_issue_certs_and_start; then exit 1; fi
+        [[ -f $WORK_DIR/issued && ! -e $WORK_DIR/started ]]
+    ''')
+
+
 def test_cforigin_plan_defers_certificate_issuance():
     out = run_bash(r'''
         source ./xray_2go.sh
@@ -7647,6 +7869,16 @@ def test_cforigin_plan_defers_certificate_issuance():
         install_wizard_confirm || exit 1
     ''', timeout=45)
     assert out.count('ISSUER_CALLED') == 2 and out.count('CORE_CALLED') == 1, out
+
+
+def test_certificate_check_reports_missing_openssl_before_invalid_certificate():
+    out = run_bash(r'''
+        source ./xray_2go.sh
+        mkdir -p "$WORK_DIR"
+        touch "$WORK_DIR/cert.pem" "$WORK_DIR/key.pem"
+        if PATH="$WORK_DIR" _check_tls_certificate H3 example.org "$WORK_DIR/cert.pem" "$WORK_DIR/key.pem"; then exit 1; fi
+    ''')
+    assert 'openssl' in out.lower() and '证书不覆盖' not in out, out
 
 
 def test_direct_h3_certificate_validation_and_rollback():
@@ -8854,6 +9086,21 @@ _SYSTEMD_SCOPE_FIXTURE = r'''
         if [[ $bits != "$1" ]]; then printf 'expected %s got %s\n' "$1" "$bits"; return 1; fi
     }
 '''
+
+
+def test_uninstall_systemd_clears_both_scopes_and_preserves_foreign_links():
+    for name in ('xray2go', 'tunnel2go'):
+        run_bash(f'name={name}\n' + _SYSTEMD_SCOPE_FIXTURE + r'''
+            for bits in 01 11; do
+                ln -s "$target" "$r"
+                [[ $bits == 01 ]] || ln -s "$target" "$p"
+                _svc_stop_and_disable "$name"
+                assert_scopes 00
+            done
+            ln -s /somewhere/else.service "$r"
+            ! _svc_stop_and_disable "$name" || exit 1
+            [[ $(readlink "$r") == /somewhere/else.service ]]
+        ''')
 
 
 def test_transaction_restores_systemd_enablement_scopes_with_real_systemctl():
