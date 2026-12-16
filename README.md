@@ -61,7 +61,7 @@ Shadowsocks 2022 通过 Xray-core 的 shadowsocks inbound 提供服务，不额�
 - RHEL 系发行版
 - Alpine Linux
 
-说明：Alpine / OpenRC 环境下，Argo / Cloudflare Tunnel 需要用户按 Cloudflare 官方文档预先安装 `cloudflared`。
+Alpine / OpenRC 启用 Argo 时会优先复用已有副本或系统安装的 `cloudflared`。若本机没有，脚本会从 Cloudflare 官方 GitHub Releases 下载对应架构的稳定版，校验 SHA256 和版本后安装到 `/etc/xray2go/argo`。无法访问 GitHub 或缺少对应架构的发布文件时，可手动预装 `cloudflared`。未启用 Argo 时不会下载。
 
 ## 快速使用
 
@@ -79,11 +79,15 @@ Shadowsocks 2022 通过 Xray-core 的 shadowsocks inbound 提供服务，不额�
 bash <(curl -Ls https://raw.githubusercontent.com/Luckylos/xray-2go/refs/heads/main/xray_2go.sh)
 ```
 
-如果新购的 Alpine VPS 已有 `curl` 但缺少 Bash，请以 root 身份在默认的 `ash` 中运行下面这一行。`apk` 会先安装 Bash，安装成功后再启动向导。脚本会在预检时尝试安装缺少的 `jq` 和 `unzip`。
+如果新购的 Alpine VPS 已有 `curl` 但缺少 Bash，请以 root 身份在默认的 `ash` 中运行下面这一行。`apk` 会先安装 Bash，安装成功后再启动向导。
 
 ```sh
 apk add --no-cache bash && bash <(curl -fsSL https://raw.githubusercontent.com/Luckylos/xray-2go/refs/heads/main/xray_2go.sh)
 ```
+
+普通启动会检查 `flock` 和 `jq`，缺少时尝试通过系统包管理器安装。无法加锁时停止写入。下载 Xray 时再检查 `curl`、`unzip` 和 `sha256sum`。系统自带的工具能完成操作就直接复用，生成随机值无需额外安装 `xxd`。使用 acme.sh 签发时会检查 `openssl` 和 `curl`，HTTP-01 独立签发还需要 `socat`。
+
+RHEL 系统会检查时间同步状态。遇到提示时请检查系统时钟和现有同步服务，脚本不会自动安装或启用 chrony。
 
 ### 非交互一键安装：Reality
 
@@ -133,11 +137,15 @@ sudo ./xray_2go.sh
 
 运行中的 Xray 会短暂重启。若新版启动或健康检查失败，脚本会恢复旧内核并尝试恢复服务。原本停止的服务升级后仍保持停止。
 
+### 小内存 VPS
+
+可以先选单个 Reality TCP 入站，按需启用 Argo。启用 Argo 后会额外运行 cloudflared。建议在空闲和高峰时分别运行 `xray2go doctor`，观察可用内存和两个进程的 RSS。管理脚本退出后不常驻。脚本保留 Go 默认运行参数，`GOMEMLIMIT` 是软目标，不能保证进程 RSS 低于指定值。
+
 ### 诊断和维护
 
-安装快捷命令后，可用 `sudo xray2go doctor` 只读检查状态文件、Xray 配置、服务、证书和本机监听。检查不会安装依赖或重启服务。端口有监听只能说明本机有进程使用它，外部连通性仍需单独确认。用 `xray2go check-update` 查询当前内核和官方最新稳定版。直接下载脚本的用户可将命令中的 `xray2go` 换成 `bash xray_2go.sh`。
+安装快捷命令后，可用 `sudo xray2go doctor` 只读检查状态文件、Xray 配置、服务、证书和本机监听。检查不会安装依赖或重启服务。系统支持时还会显示可用内存、磁盘空间、工作目录占用，以及与托管二进制匹配的进程常驻内存（RSS）和累计 CPU 时间。未显示进程数据时，请结合服务状态判断。端口有监听只能说明本机有进程使用它，外部连通性仍需单独确认。用 `xray2go check-update` 查询当前内核和官方最新稳定版。直接下载脚本的用户可将命令中的 `xray2go` 换成 `bash xray_2go.sh`。
 
-维护菜单的 `6` 查询内核版本，`7` 接受稳定版标签 `vX.Y.Z` 或 `reinstall`。降级可能丢失安全修复，安装前会用目标内核测试现有配置。`8` 显示系统和托管 cloudflared 的版本，确认后复制系统版本，运行中的 Tunnel 会短暂重启。
+维护菜单的 `6` 查询内核版本，`7` 接受稳定版标签 `vX.Y.Z` 或 `reinstall`。降级可能丢失安全修复，安装前会用目标内核测试现有配置。`8` 显示系统和托管 cloudflared 的版本，确认后复制系统版本。Alpine 上只有托管副本时，可从同一入口更新至官方稳定版。内容一致时跳过替换，实际更新时运行中的 Tunnel 会短暂重启。
 
 `9` 覆盖本机备份 `/etc/xray2go/local-backup.json`（权限 0600），`10` 从备份参数重新生成配置。备份包含证书路径和防火墙账本，恢复时会重新计算规则。请保留当前证书、密钥和凭据，恢复时会复用它们。Tunnel 身份、启用状态或证书路径变更时会拒绝恢复。备份可能包含自定义插件数据，请妥善保管，卸载后仍会保留。
 

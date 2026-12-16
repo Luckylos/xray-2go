@@ -25,6 +25,8 @@ jobs:
             done
             apk add --no-cache bash
             bash xray_2go.sh --help
+            if ! command -v flock; then apk add --no-cache cmd:flock; fi
+            bash -c 'source ./xray_2go.sh; _require_flock'
             apk add --no-cache jq python3 py3-pytest coreutils util-linux openrc
             command -v supervise-daemon
           else
@@ -34,5 +36,5 @@ jobs:
           bash -n xray_2go.sh
           bash xray_2go.sh --help
           python3 -B -m pytest -p no:cacheprovider -q tests/probe_regressions.py \
-            -k 'openrc_bounded or openrc_checks or keeps_running_legacy or systemd_prevents or certificate_schedule or doctor_is or core_target or argo_sync or reports_missing_openssl or required_dependency_failure'
+            -k 'lightweight or minimal_startup or alpine_cloudflared or openrc_bounded or openrc_checks or keeps_running_legacy or systemd_prevents or certificate_schedule or doctor_is or core_target or argo_sync or reports_missing_openssl or required_dependency_failure'
           SH

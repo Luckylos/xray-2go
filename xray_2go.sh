@@ -3,7 +3,7 @@
 # xray-2go — 插件化代理管理脚本
 # 安全基线：输入校验 · 敏感文件保护 · 原子写入 · 服务互斥 · 可回滚清理
 # 协议支持：Argo · FreeFlow · Reality · VLESS-TCP · SOCKS5 · HTTP · Shadowsocks 2022 · VLESS-XHTTP-H3（均以插件形式加载）
-# 平台支持：Debian/Ubuntu/RHEL系 (systemd) · Alpine (OpenRC；Argo/cloudflared 需用户预装官方 cloudflared)
+# 平台支持：Debian/Ubuntu/RHEL系 (systemd) · Alpine (OpenRC；按需下载 cloudflared)
 # ==============================================================================
 set -uo pipefail  # 交互菜单使用显式返回值处理，避免 set -e 造成误退出
 [ "${BASH_VERSINFO[0]}" -ge 4 ] \
@@ -301,18 +301,18 @@ platform_pkg_require() {
     log_step "安装依赖: ${_pkg}"
     local _rc=0
     if command -v apt-get >/dev/null 2>&1; then
-        if ! DEBIAN_FRONTEND=noninteractive apt-get install -y "${_pkg}" >/dev/null; then
+        if ! DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${_pkg}" >/dev/null; then
             log_step "刷新 APT 软件包索引后重试: ${_pkg}"
             if DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null; then
-                DEBIAN_FRONTEND=noninteractive apt-get install -y "${_pkg}" >/dev/null || _rc=$?
+                DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${_pkg}" >/dev/null || _rc=$?
             else
                 log_error "APT 软件包索引刷新失败"
                 _rc=1
             fi
         fi
-    elif command -v dnf >/dev/null 2>&1; then dnf install -y "${_pkg}" >/dev/null || _rc=$?
+    elif command -v dnf >/dev/null 2>&1; then dnf install -y --setopt=install_weak_deps=False "${_pkg}" >/dev/null || _rc=$?
     elif command -v yum >/dev/null 2>&1; then yum install -y "${_pkg}" >/dev/null || _rc=$?
-    elif command -v apk >/dev/null 2>&1; then apk add       "${_pkg}" >/dev/null || _rc=$?
+    elif command -v apk >/dev/null 2>&1; then apk add --no-cache "${_pkg}" >/dev/null || _rc=$?
     else
         log_error "未找到包管理器"
         return 1
@@ -323,13 +323,25 @@ platform_pkg_require() {
     log_ok "${_pkg} 已就绪"
 }
 
+_require_flock() {
+    if ! command -v flock >/dev/null 2>&1; then
+        [ -z "${_update_control:-}" ] || return 1
+        if command -v apk >/dev/null 2>&1; then
+            platform_pkg_require cmd:flock flock || return 1
+        else
+            platform_pkg_require util-linux flock || return 1
+        fi
+    fi
+    # 使用独立管道验证描述符加锁和解锁，避免碰触部署锁。
+    ( flock -x 9 && flock -u 9 ) 9<<<'' || {
+        log_error "flock 不支持所需的文件描述符锁"; return 1
+    }
+}
+
 platform_preflight() {
     log_step "依赖预检..."
-    local _d
-    for _d in curl unzip jq; do platform_pkg_require "${_d}" || return 1; done
-    command -v xxd    >/dev/null 2>&1 || platform_pkg_require "xxd" "xxd" 2>/dev/null \
-        || log_info "xxd 未安装，shortId 将使用内置随机源"
-    command -v openssl >/dev/null 2>&1 || log_info "openssl 未安装，shortId 将使用内置随机源"
+    platform_pkg_require jq || return 1
+    if [ -n "${_update_control:-}" ]; then platform_pkg_require curl || return 1; fi
     if [ -f "${XRAY_BIN}" ]; then
         [ -x "${XRAY_BIN}" ] || { chmod +x "${XRAY_BIN}"; log_warn "已设置 xray 可执行权限"; }
         if [ -n "${_update_control:-}" ]; then
@@ -381,13 +393,9 @@ platform_get_realip() {
 
 platform_fix_time_sync() {
     [ -f /etc/redhat-release ] || [ -f /etc/centos-release ] || return 0
-    local _pm; command -v dnf >/dev/null 2>&1 && _pm="dnf" || _pm="yum"
-    log_step "RHEL 系：修正时间同步..."
-    ${_pm} install -y chrony >/dev/null 2>&1 || true
-    systemctl enable --now chronyd >/dev/null 2>&1 || true
-    chronyc -a makestep >/dev/null 2>&1 || true
-    ${_pm} update -y ca-certificates >/dev/null 2>&1 || true
-    log_ok "时间同步已修正"
+    if [ "$(timedatectl show -p NTPSynchronized --value 2>/dev/null)" != yes ]; then
+        log_warn "未确认系统时间已同步，请检查时间同步服务（如 chronyd），时钟偏差会影响 TLS 和 Reality"
+    fi
 }
 
 check_root() { [ "${EUID:-$(id -u)}" -eq 0 ] || die "请在 root 下运行脚本"; }
@@ -583,8 +591,15 @@ atomic_write() {
     mv "${_t}" "${_dest}"              || { rm -f "${_t}"; return 1; }
 }
 
+_secret_unchanged() {
+    [ -f "$1" ] && [ ! -L "$1" ] &&
+        [ "$(stat -c '%u:%g:%a:%h' "$1")" = "$EUID:$(id -g):600:1" ] &&
+        printf '%s' "$2" | cmp -s - "$1"
+}
+
 atomic_write_with_backup() {
     local _dest="$1" _content="$2" _keep="${3:-3}"
+    _secret_unchanged "$_dest" "$_content" && return 0
     if [ -f "${_dest}" ]; then
         local _ts; _ts=$(date +%Y%m%d_%H%M%S 2>/dev/null || printf 'bak')
         cp -f "${_dest}" "${_dest}.${_ts}.bak" 2>/dev/null || true
@@ -610,6 +625,7 @@ atomic_write_secret() {
 
 atomic_write_secret_with_backup() {
     local _dest="$1" _content="$2" _keep="${3:-3}"
+    _secret_unchanged "$_dest" "$_content" && return 0
     if [ -f "${_dest}" ]; then
         local _ts; _ts=$(date +%Y%m%d_%H%M%S 2>/dev/null || printf 'bak')
         cp -f "${_dest}" "${_dest}.${_ts}.bak" 2>/dev/null || true
@@ -924,181 +940,82 @@ st_persist() {
 # State schema 规范化
 # 将可识别的既有字段归一到当前 schema，并补齐缺失默认值
 _st_normalize_schema() {
-
-    # 规范化端口字段到顶层 ports
-    local _ap _rp _vp _qp _fp _cp _sp _hp _ssp
-    _ap=$(st_get '.argo.port    // empty')
-    _rp=$(st_get '.reality.port // empty')
-    _vp=$(st_get '.vltcp.port   // empty')
-    _qp=$(st_get '.vlquic.port  // empty')
-    _fp=$(st_get '.ff.port      // empty')
-    _cp=$(st_get '.cforigin.port // empty')
-    _sp=$(st_get '.socks.port   // empty')
-    _hp=$(st_get '.http.port    // empty')
-    _ssp=$(st_get '.ss2022.port  // empty')
-
-    # 若 .ports 不存在则初始化
-    local _ports; _ports=$(st_get '.ports')
-    if [ -z "${_ports:-}" ] || [ "${_ports}" = "null" ]; then
-        st_set '.ports = {"argo":18888,"ff":8080,"reality":443,"vltcp":1234,"vlquic":443,"cforigin":28888,"socks":1080,"http":1081}'
-        st_set '.ports.ss2022 = 8388'
-    fi
-
-    _st_migrate_port() {
-        local _legacy_path="$1" _target_path="$2" _value="$3" _vp
-        [ -n "${_value:-}" ] && [ "${_value}" != "null" ] || return 0
-        if _vp=$(val_port "${_value}" 2>/dev/null); then
-            st_set "${_target_path} = (\$p|tonumber)" --arg p "${_vp}" || return 1
-        else
-            log_warn "legacy 端口字段非法，已忽略并使用默认值: ${_legacy_path}=${_value}"
-        fi
-        st_set "del(${_legacy_path})" 2>/dev/null || true
-    }
-
-    # 将分散端口字段归一到 .ports（仅当字段存在时；坏值显式告警并回退默认值）
-    _st_migrate_port '.argo.port' '.ports.argo' "${_ap}"
-    _st_migrate_port '.reality.port' '.ports.reality' "${_rp}"
-    _st_migrate_port '.vltcp.port' '.ports.vltcp' "${_vp}"
-    _st_migrate_port '.vlquic.port' '.ports.vlquic' "${_qp}"
-    _st_migrate_port '.ff.port' '.ports.ff' "${_fp}"
-    _st_migrate_port '.cforigin.port' '.ports.cforigin' "${_cp}"
-    _st_migrate_port '.socks.port' '.ports.socks' "${_sp}"
-    _st_migrate_port '.http.port' '.ports.http' "${_hp}"
-    _st_migrate_port '.ss2022.port' '.ports.ss2022' "$_ssp"
-
-    # 补全缺失/损坏端口字段，避免菜单显示 0 或修改端口后写入无效路径
-    local _c
-    _c=$(st_get '.ports.argo')
-    { [ -z "${_c:-}" ] || [ "${_c}" = "null" ] || [ "${_c}" = "0" ]; } && st_set '.ports.argo = 18888'
-    _c=$(st_get '.ports.ff')
-    { [ -z "${_c:-}" ] || [ "${_c}" = "null" ] || [ "${_c}" = "0" ]; } && st_set '.ports.ff = 8080'
-    _c=$(st_get '.ports.reality')
-    { [ -z "${_c:-}" ] || [ "${_c}" = "null" ] || [ "${_c}" = "0" ]; } && st_set '.ports.reality = 443'
-    _c=$(st_get '.ports.vltcp')
-    { [ -z "${_c:-}" ] || [ "${_c}" = "null" ] || [ "${_c}" = "0" ]; } && st_set '.ports.vltcp = 1234'
-    _c=$(st_get '.ports.vlquic')
-    { [ -z "${_c:-}" ] || [ "${_c}" = "null" ] || [ "${_c}" = "0" ]; } && st_set '.ports.vlquic = 443'
-    _c=$(st_get '.ports.cforigin')
-    { [ -z "${_c:-}" ] || [ "${_c}" = "null" ] || [ "${_c}" = "0" ]; } && st_set '.ports.cforigin = 28888'
-    _c=$(st_get '.ports.socks')
-    { [ -z "${_c:-}" ] || [ "${_c}" = "null" ] || [ "${_c}" = "0" ]; } && st_set '.ports.socks = 1080'
-    _c=$(st_get '.ports.http')
-    { [ -z "$_c" ] || [ "$_c" = "null" ] || [ "$_c" = "0" ]; } && st_set '.ports.http = 1081'
-    _c=$(st_get '.ports.ss2022')
-    { [ -z "$_c" ] || [ "$_c" = "null" ] || [ "$_c" = "0" ]; } && st_set '.ports.ss2022 = 8388'
-
-    _c=$(st_get '.reality.network')
-    { [ -z "${_c:-}" ] || [ "${_c}" = "null" ]; } && st_set '.reality.network = "tcp"'
-    _c=$(st_get '.cfip')
-    { [ -z "${_c:-}" ] || [ "${_c}" = "null" ]; } && st_set '.cfip = "cf.tencentapp.cn"'
-    _c=$(st_get '.cfport')
-    { [ -z "${_c:-}" ] || [ "${_c}" = "null" ]; } && st_set '.cfport = "443"'
-    _c=$(st_get '.argo.auth_protocol')
-    case "${_c:-}" in vless|trojan) : ;; *) st_set '.argo.auth_protocol = "vless"' ;; esac
-    _c=$(st_get '.argo.trojan_password')
-    if [ -z "${_c:-}" ] || [ "${_c}" = "null" ]; then
-        st_set '.argo.trojan_password = ""'
-    elif ! trojan_password_is_valid "${_c}"; then
-        # 非法存量密码会生成结构损坏的 trojan:// 链接，清空后回退使用 UUID
-        log_warn "检测到非法 Trojan 密码，已清空并回退为使用 UUID"
-        st_set '.argo.trojan_password = ""'
-    fi
-    # Trojan Argo 仅支持 WS：修复非法组合，避免 inbound fail-closed 锁死 config_apply
-    if [ "$(st_get '.argo.auth_protocol')" = "trojan" ] \
-       && [ "$(st_get '.argo.protocol')" != "ws" ]; then
-        log_warn "检测到非法组合 (Trojan + 非 WS)，已将 Argo 入站认证回落为 VLESS"
-        st_set '.argo.auth_protocol = "vless"'
-    fi
-    _c=$(st_get '.ff.host')
-    { [ -z "${_c:-}" ] || [ "${_c}" = "null" ]; } && st_set '.ff.host = ""'
-    # 规范化 xPadding 开关结构。
-    local _global_xpad
-    _global_xpad=$(printf '%s' "${_G_STATE}" | jq -r '
-        if .xpad.enabled == true then "true"
-        elif .xpad.enabled == false then "false"
-        else empty end
-    ' 2>/dev/null) || true
-    case "${_global_xpad}" in
-        true|false)
-            st_set '.xpad.argo = $v | .xpad.ff = $v | .xpad.reality = $v | del(.xpad.enabled)' --argjson v "${_global_xpad}" ;;
-    esac
-    printf '%s' "${_G_STATE}" | jq -e '.xpad.argo == null' >/dev/null 2>&1 && \
-        st_set '.xpad.argo = true'
-    printf '%s' "${_G_STATE}" | jq -e '.xpad.ff == null' >/dev/null 2>&1 && \
-        st_set '.xpad.ff = true'
-    printf '%s' "${_G_STATE}" | jq -e '.xpad.reality == null' >/dev/null 2>&1 && \
-        st_set '.xpad.reality = true'
-    _c=$(st_get '.vltcp.listen')
-    { [ -z "${_c:-}" ] || [ "${_c}" = "null" ]; } && st_set '.vltcp.listen = "0.0.0.0"'
-    _c=$(st_get '.socks.enabled')
-    { [ -z "${_c:-}" ] || [ "${_c}" = "null" ]; } && st_set '.socks.enabled = false'
-    _c=$(st_get '.socks.listen')
-    { [ -z "${_c:-}" ] || [ "${_c}" = "null" ]; } && st_set '.socks.listen = "0.0.0.0"'
-    _c=$(st_get '.socks.user')
-    { [ -z "${_c:-}" ] || [ "${_c}" = "null" ]; } && st_set '.socks.user = "xray2go"'
-    _c=$(st_get '.socks.pass')
-    { [ -z "${_c:-}" ] || [ "${_c}" = "null" ]; } && st_set '.socks.pass = "xray2go"'
-    _c=$(st_get '.http.enabled')
-    { [ -z "${_c:-}" ] || [ "${_c}" = "null" ]; } && st_set '.http.enabled = false'
-    _c=$(st_get '.http.listen')
-    { [ -z "${_c:-}" ] || [ "${_c}" = "null" ]; } && st_set '.http.listen = "0.0.0.0"'
-    _c=$(st_get '.http.user')
-    { [ -z "${_c:-}" ] || [ "${_c}" = "null" ]; } && st_set '.http.user = "xray2go"'
-    _c=$(st_get '.http.pass')
-    { [ -z "${_c:-}" ] || [ "${_c}" = "null" ]; } && st_set '.http.pass = "xray2go"'
-    _c=$(st_get '.ss2022.enabled')
-    { [ -z "$_c" ] || [ "$_c" = "null" ]; } && st_set '.ss2022.enabled = false'
-    _c=$(st_get '.ss2022.listen')
-    { [ -z "$_c" ] || [ "$_c" = "null" ]; } && st_set '.ss2022.listen = "0.0.0.0"'
-    _c=$(st_get '.ss2022.method')
-    ss2022_method_is_valid "$_c" || st_set '.ss2022.method = "2022-blake3-aes-256-gcm"'
-    case "$(st_get '.ss2022.key_mode')" in
-        single|dual) : ;;
-        *)
-            # 旧状态只支持双密钥。保留已有节点以及暂时禁用但仍有密钥的节点。
-            st_set '.ss2022 |= (.key_mode = (if .enabled == true or (.user_key // "") != "" then "dual" else "single" end))' ;;
-    esac
-    _c=$(st_get '.ss2022.server_key')
-    { [ "$_c" = "null" ] || [ -z "$_c" ]; } && st_set '.ss2022.server_key = ""'
-    _c=$(st_get '.ss2022.user_key')
-    { [ "$_c" = "null" ] || [ -z "$_c" ]; } && st_set '.ss2022.user_key = ""'
-    _c=$(st_get '.vlquic.listen')
-    { [ -z "${_c:-}" ] || [ "${_c}" = "null" ]; } && st_set '.vlquic.listen = "0.0.0.0"'
-    _c=$(st_get '.vlquic.domain')
-    { [ "${_c}" = "null" ]; } && st_set '.vlquic.domain = ""'
-    _c=$(st_get '.vlquic.cert')
-    { [ "${_c}" = "null" ]; } && st_set '.vlquic.cert = ""'
-    _c=$(st_get '.vlquic.key')
-    { [ "${_c}" = "null" ]; } && st_set '.vlquic.key = ""'
-    _c=$(st_get '.vlquic.acme_method')
-    { [ -z "${_c:-}" ] || [ "${_c}" = "null" ]; } && st_set '.vlquic.acme_method = "manual"'
-    _c=$(st_get '.ff.path')
-    { [ -z "${_c:-}" ] || [ "${_c}" = "null" ]; } && st_set '.ff.path = "/"'
-    _c=$(st_get '.ff.protocol')
-    { [ -z "${_c:-}" ] || [ "${_c}" = "null" ]; } && st_set '.ff.protocol = "none"'
-    _c=$(st_get '.cforigin.enabled')
-    { [ -z "${_c:-}" ] || [ "${_c}" = "null" ]; } && st_set '.cforigin.enabled = false'
-    _c=$(st_get '.cforigin.domain')
-    { [ "${_c}" = "null" ]; } && st_set '.cforigin.domain = ""'
-    _c=$(st_get '.cforigin.protocol')
-    case "${_c:-}" in ws|httpupgrade|xhttp) : ;; *) st_set '.cforigin.protocol = "ws"' ;; esac
-    _c=$(st_get '.cforigin.path')
-    { [ -z "${_c:-}" ] || [ "${_c}" = "null" ]; } && st_set '.cforigin.path = "/origin"'
-    _c=$(st_get '.cforigin.listen')
-    { [ -z "${_c:-}" ] || [ "${_c}" = "null" ]; } && st_set '.cforigin.listen = "::"'
-    _c=$(st_get '.cforigin.edge_port')
-    { [ -z "${_c:-}" ] || [ "${_c}" = "null" ] || [ "${_c}" = "0" ]; } && st_set '.cforigin.edge_port = 443'
-    _c=$(st_get '.cforigin.edge_h3')
-    { [ -z "${_c:-}" ] || [ "${_c}" = "null" ]; } && st_set '.cforigin.edge_h3 = false'
-    _c=$(st_get '.cforigin.origin_tls')
-    { [ -z "${_c:-}" ] || [ "${_c}" = "null" ]; } && st_set '.cforigin.origin_tls = true'
-    _c=$(st_get '.cforigin.cert')
-    { [ "${_c}" = "null" ]; } && st_set '.cforigin.cert = ""'
-    _c=$(st_get '.cforigin.key')
-    { [ "${_c}" = "null" ]; } && st_set '.cforigin.key = ""'
-    _c=$(st_get '.cforigin.acme_method')
-    { [ -z "${_c:-}" ] || [ "${_c}" = "null" ]; } && st_set '.cforigin.acme_method = "manual"'
-
+    # 一次转换保留插件字段和显式 false。首行仅返回迁移告警标记。
+    local _result _warnings
+    _result=$(jq -cr --argjson defaults "$_STATE_DEFAULT" '
+        def missing: . == null or . == "" or . == "null";
+        def default_value($v): if missing then $v else . end;
+        def port_default($v): if missing or . == 0 or . == "0" then $v else . end;
+        {state: ., warnings: []}
+        | reduce ($defaults.ports | keys[]) as $key (.;
+            .state[$key].port as $legacy
+            | if ($legacy | missing) or $legacy == false then .
+              elif ($legacy | tostring | test("^[0-9]+\\z")) and
+                   ($legacy | tonumber | . >= 1 and . <= 65535)
+              then .state.ports[$key] = ($legacy | tonumber)
+              else .warnings += [$key] end
+            | del(.state[$key].port)
+            | .state.ports[$key] |= port_default($defaults.ports[$key]))
+        | if (.state.argo.trojan_password | missing or
+                 (type == "string" and test("^[A-Za-z0-9._~-]{8,128}\\z"))) then .
+          else .warnings += ["password"] | .state.argo.trojan_password = "" end
+        | if .state.argo.auth_protocol == "trojan" and .state.argo.protocol != "ws"
+          then .warnings += ["protocol"] | .state.argo.auth_protocol = "vless" else . end
+        | (.warnings | join(" ")), (.state
+        | .argo.auth_protocol |= (if . == "trojan" then . else "vless" end)
+        | .argo.trojan_password |= default_value("")
+        | if (.xpad.enabled | type) == "boolean" then
+            .xpad.enabled as $flag | .xpad += {argo:$flag, ff:$flag, reality:$flag} | del(.xpad.enabled)
+          else reduce ["argo","ff","reality"][] as $key (.;
+            if .xpad[$key] == null then .xpad[$key] = true else . end) end
+        | .reality.network |= default_value("tcp")
+        | .cfip |= default_value("cf.tencentapp.cn")
+        | .cfport |= default_value("443")
+        | .ff.host |= default_value("")
+        | .vltcp.listen |= default_value("0.0.0.0")
+        | .socks.enabled |= default_value(false)
+        | .socks.listen |= default_value("0.0.0.0")
+        | .socks.user |= default_value("xray2go")
+        | .socks.pass |= default_value("xray2go")
+        | .http.enabled |= default_value(false)
+        | .http.listen |= default_value("0.0.0.0")
+        | .http.user |= default_value("xray2go")
+        | .http.pass |= default_value("xray2go")
+        | .ss2022.enabled |= default_value(false)
+        | .ss2022.listen |= default_value("0.0.0.0")
+        | .ss2022.server_key |= default_value("")
+        | .ss2022.user_key |= default_value("")
+        | .vlquic.listen |= default_value("0.0.0.0")
+        | .vlquic.domain |= default_value("")
+        | .vlquic.cert |= default_value("")
+        | .vlquic.key |= default_value("")
+        | .vlquic.acme_method |= default_value("manual")
+        | .ff.path |= default_value("/")
+        | .ff.protocol |= default_value("none")
+        | .cforigin.enabled |= default_value(false)
+        | .cforigin.domain |= default_value("")
+        | .cforigin.path |= default_value("/origin")
+        | .cforigin.listen |= default_value("::")
+        | .cforigin.edge_port |= port_default(443)
+        | .cforigin.edge_h3 |= default_value(false)
+        | .cforigin.origin_tls |= default_value(true)
+        | .cforigin.cert |= default_value("")
+        | .cforigin.key |= default_value("")
+        | .cforigin.acme_method |= default_value("manual")
+        | .ss2022.method |= (if . == "2022-blake3-aes-128-gcm" or . == "2022-blake3-chacha20-poly1305"
+                              then . else "2022-blake3-aes-256-gcm" end)
+        | .ss2022 |= (if .key_mode == "single" or .key_mode == "dual" then .
+                     elif .enabled == true or .user_key != "" then .key_mode = "dual"
+                     else .key_mode = "single" end)
+        | .cforigin.protocol |= (if . == "httpupgrade" or . == "xhttp" then . else "ws" end))
+    ' <<< "$_G_STATE") || return 1
+    _warnings=${_result%%$'\n'*}
+    [[ " $_warnings " != *" password "* ]] || log_warn "检测到非法 Trojan 密码，已清空并回退为使用 UUID"
+    [[ " $_warnings " != *" protocol "* ]] || log_warn "检测到非法组合 (Trojan + 非 WS)，已将 Argo 入站认证回落为 VLESS"
+    _warnings=${_warnings/password/}
+    _warnings=${_warnings/protocol/}
+    [[ -z ${_warnings// /} ]] || log_warn "legacy 端口字段非法，已忽略: $_warnings"
+    _G_STATE=${_result#*$'\n'}
     _st_track_managed_certificates
 }
 
@@ -1168,7 +1085,7 @@ _st_refresh_transaction_state() {
         return 1
     fi
     _G_STATE="${_disk}"
-    _st_normalize_schema
+    _st_normalize_schema || return 1
     if [ -z "$(st_get '.uuid')" ]; then
         local _uuid
         _uuid=$(crypto_gen_uuid) && st_set '.uuid = $u' --arg u "${_uuid}" || return 1
@@ -1185,7 +1102,7 @@ st_init() {
             _G_STATE=$(_st_read_object "${STATE_FILE}") || { log_error "无法读取恢复后的状态文件"; return 1; }
         fi
         _G_STATE_DISK="${_G_STATE}"
-        _st_normalize_schema
+        _st_normalize_schema || return 1
         _u=$(st_get '.uuid')
         if [ -z "${_u:-}" ]; then
             _u=$(crypto_gen_uuid) && st_set '.uuid = $u' --arg u "${_u}" || return 1
@@ -1195,7 +1112,7 @@ st_init() {
     fi
     _G_STATE_DISK=""
     _G_STATE="${_STATE_DEFAULT}"
-    _st_normalize_schema
+    _st_normalize_schema || return 1
     _u=$(st_get '.uuid')
     if [ -z "${_u:-}" ]; then
         _u=$(crypto_gen_uuid) && st_set '.uuid = $u' --arg u "${_u}" || return 1
@@ -1492,6 +1409,10 @@ plugin_install_builtins() {
         if [ -e "${_path}" ] || [ -L "${_path}" ]; then
             if ! _plugin_is_managed_builtin "${_path}" "${_name}"; then
                 log_warn "保留归属未确认的插件文件: ${_path}（内置实现仍可用）"
+                continue
+            fi
+            if [ "$(stat -c '%u:%g:%a:%h' "$_path")" = 0:0:644:1 ] &&
+               "_plugin_write_${_name}" | cmp -s - "$_path"; then
                 continue
             fi
             _replace=-fT
@@ -3247,21 +3168,22 @@ crypto_gen_reality_keypair() {
     log_ok "x25519 密钥对已生成 (pubkey: ${_pbk:0:16}...)"
 }
 
-crypto_gen_reality_sid() {
-    command -v openssl >/dev/null 2>&1 && { openssl rand -hex 8 2>/dev/null; return; }
-    command -v xxd    >/dev/null 2>&1 && { head -c 8 /dev/urandom | xxd -p | tr -d '\n'; return; }
-    od -An -N8 -tx1 /dev/urandom | tr -d ' \n'
+_crypto_random_hex() {
+    local _bytes="$1" _hex
+    if command -v openssl >/dev/null 2>&1; then
+        _hex=$(openssl rand -hex "$_bytes" 2>/dev/null) || return 1
+    elif command -v xxd >/dev/null 2>&1; then
+        _hex=$(head -c "$_bytes" /dev/urandom | xxd -p) || return 1
+    else
+        _hex=$(od -An -N"$_bytes" -tx1 /dev/urandom | tr -d ' \n') || return 1
+    fi
+    [[ $_hex =~ ^[0-9a-f]+$ && ${#_hex} -eq $((2 * _bytes)) ]] || return 1
+    printf '%s' "$_hex"
 }
 
-# Trojan 密码：32 位十六进制，字符集是 val_trojan_password 允许集合的子集，
-# 因此生成值永远不会破坏分享链接的 URI 结构。
-crypto_gen_trojan_password() {
-    command -v openssl >/dev/null 2>&1 && { openssl rand -hex 16 2>/dev/null; return; }
-    command -v xxd    >/dev/null 2>&1 && { head -c 16 /dev/urandom | xxd -p | tr -d '\n'; return; }
-    od -An -N16 -tx1 /dev/urandom | tr -d ' \n'
-}
+crypto_gen_reality_sid() { _crypto_random_hex 8; }
+crypto_gen_trojan_password() { _crypto_random_hex 16; }
 
-# ==============================================================================
 crypto_gen_ss2022_key() {
     local _method="${1}" _bytes _key
     _bytes=$(ss2022_key_bytes "${_method}") || {
@@ -3354,7 +3276,7 @@ _config_apply_inner() {
         rm -f -- "${_t}"
         log_error "config 写入失败"; return 1; }
     rm -f "${_t}" 2>/dev/null || true
-    log_ok "config.json 已原子更新"
+    log_ok "config.json 已就绪"
 
     # 管理菜单换证可强制加载新 TLS 材料，其他配置更新仍仅重启运行中的服务。
     if [ "${_reload}" = force ] || svc_exec status "${_SVC_XRAY}" >/dev/null 2>&1; then
@@ -3740,7 +3662,7 @@ _transaction_rollback() {
             _G_STATE_BASE="${_TXN_PRE_STATE_BASE}"
         else
             _G_STATE="${_restored_state}"
-            _st_normalize_schema
+            _st_normalize_schema || _failed=1
             _G_STATE_BASE="${_G_STATE}"
         fi
     else
@@ -3982,7 +3904,9 @@ _module_reality_enable_prepare() {
     if [ -z "${_pvk:-}" ] || [ "${_pvk}" = "null" ]; then
         log_step "生成 x25519 密钥对..."
         crypto_gen_reality_keypair || return 1
-        st_set '.reality.sid = $s' --arg s "$(crypto_gen_reality_sid)" || true
+        local _sid
+        _sid=$(crypto_gen_reality_sid) || return 1
+        st_set '.reality.sid = $s' --arg s "$_sid" || return 1
     fi
     local _split_was_active=0
     if _argo_xhttp_split_active; then _split_was_active=1; fi
@@ -4666,7 +4590,9 @@ module_reality_regenerate_keys() {
 
 _module_reality_regenerate_keys_inner() {
     crypto_gen_reality_keypair || return 1
-    _module_save_fields_inner reality '.reality.sid = $s' --arg s "$(crypto_gen_reality_sid)"
+    local _sid
+    _sid=$(crypto_gen_reality_sid) || return 1
+    _module_save_fields_inner reality '.reality.sid = $s' --arg s "$_sid"
 }
 
 _module_vlquic_enable_prepare() {
@@ -5067,6 +4993,8 @@ _module_cforigin_toggle_edge_h3_inner() {
 acme_install() {
     local _email="${1:-}"
     [ -n "${_email:-}" ] || { log_error "ACME 邮箱不能为空"; return 1; }
+    platform_pkg_require openssl && platform_pkg_require curl || return 1
+    if [ "${2:-}" = http01 ]; then platform_pkg_require socat || return 1; fi
     if [ ! -x "${HOME}/.acme.sh/acme.sh" ]; then
         log_step "安装 acme.sh..."
         curl -fsSL https://get.acme.sh | sh -s email="${_email}" >/dev/null 2>&1 \
@@ -5398,7 +5326,7 @@ acme_issue_http01() {
     val_domain "${_domain}" >/dev/null || return 1
     [ -n "${_email:-}" ] || { log_error "ACME 邮箱不能为空"; return 1; }
     _acme_check_http01_port || return 1
-    acme_install "${_email}" || return 1
+    acme_install "${_email}" http01 || return 1
     mkdir -p "${_CERT_DIR}/${_domain}"
     log_step "HTTP-01 standalone 签发证书（按 Let's Encrypt → ZeroSSL 轮换）..."
     acme_issue_with_ca_fallback "${_domain}" "${_email}" none "" "" http01 \
@@ -5411,7 +5339,7 @@ acme_issue_http01_to_state() {
     val_domain "${_domain}" >/dev/null || return 1
     [ -n "${_email:-}" ] || { log_error "ACME 邮箱不能为空"; return 1; }
     _acme_check_http01_port || return 1
-    acme_install "${_email}" || return 1
+    acme_install "${_email}" http01 || return 1
     mkdir -p "${_CERT_DIR}/${_domain}"
     log_step "HTTP-01 standalone 签发证书（按 Let's Encrypt → ZeroSSL 轮换）..."
     acme_issue_with_ca_fallback "${_domain}" "${_email}" none "" "" http01 \
@@ -5917,6 +5845,7 @@ _xray_stage_release() {
     if [ "$(_xray_binary_tag "${_stage}/xray")" != "${_tag}" ] || ! _xray_health_check "${_stage}/xray"; then
         log_error "Xray 二进制版本或健康检查未通过"; return 1
     fi
+    rm -f -- "$_z" || return 1
 }
 
 download_xray() (
@@ -5925,6 +5854,7 @@ download_xray() (
         _cur=$(_xray_binary_tag "${XRAY_BIN}")
         log_info "xray 已存在且健康 (${_cur:-unknown})，跳过下载"; return 0
     fi
+    platform_pkg_require curl && platform_pkg_require unzip || return 1
     _tag=$(_xray_latest_tag) || { log_error "无法获取 Xray 最新稳定版本号"; return 1; }
     mkdir -p "${WORK_DIR}" || return 1
     _stage=$(mktemp -d "${WORK_DIR}/.xray-install.XXXXXX") || return 1
@@ -6127,6 +6057,12 @@ _xray_upgrade_locked() {
         1) : ;;
         *) log_error "无法确认 Xray 服务正在运行或已停止，拒绝替换内核"; exit 1 ;;
     esac
+    local _available _bytes
+    _available=$(df -Pk "$_stage" | awk 'NR==2 {print $4}')
+    _bytes=$(stat -c %s "$XRAY_BIN") || exit 1
+    if [[ $_available =~ ^[0-9]+$ ]] && (( _available * 1024 < _bytes )); then
+        log_error "磁盘空间不足，无法保存回滚内核"; exit 1
+    fi
     cp -p -- "${XRAY_BIN}" "${_stage}/previous" || exit 1
     if [ "$(_xray_upgrade_hash "${_stage}/previous")" != "${_current_hash}" ]; then
         log_error "暂存的旧内核与升级前不符，拒绝替换内核"
@@ -6189,6 +6125,7 @@ module_xray_upgrade() {
     _current=$(_xray_binary_tag "${XRAY_BIN}")
     [ -n "${_current}" ] || { log_error "无法读取当前 Xray 版本"; return 1; }
     local _target="${1:-latest}"
+    platform_pkg_require curl || return 1
     _latest=$(_core_target "$_target" "$_current") || { log_error '无法确认目标稳定版本'; return 1; }
     log_info "当前 Xray 内核：$_current，目标版本：$_latest"
     if jq -en --arg current "${_current#v}" --arg latest "${_latest#v}" '
@@ -6204,6 +6141,7 @@ module_xray_upgrade() {
     prompt "确认安装目标内核？运行中的 Xray 将短暂重启 (y/N): " _answer || return 1
     [[ "${_answer:-}" == [yY] ]] || return 0
     _ensure_tmp_dir
+    platform_pkg_require unzip || return 1
     _control=$(mktemp -d "${_G_TMP_DIR}/core-handoff.XXXXXX") || return 1
     _hup_trap=$(trap -p HUP)
     trap '_trap_int HUP' HUP
@@ -6231,15 +6169,28 @@ _argo_version() {
 
 _argo_sync_apply() {
     local _src _temp _version
-    _src=$(type -P cloudflared) && _version=$(_argo_version "$_src") || return 1
+    if [ "${1:-}" = official ]; then
+        platform_detect_arch || return 1
+        _src=""
+    else
+        _src=$(type -P cloudflared) && _version=$(_argo_version "$_src") || return 1
+    fi
     [ "$_TXN_PRE_TUNNEL_ACTIVE" != 2 ] && [ ! -L "$ARGO_BIN" ] || return 1
     if [ "$_TXN_PRE_TUNNEL_ACTIVE" = 1 ]; then _uninstall_service_is_managed "$_SVC_TUNNEL" || return 1; fi
-    _transaction_snapshot_argo_binary || return 1
-    _temp=$(mktemp "$WORK_DIR/.argo.XXXXXX") || return 1
-    cp -- "$_src" "$_temp" && chmod 755 "$_temp" && cmp -s "$_src" "$_temp" &&
-        [ "$(_argo_version "$_temp")" = "$_version" ] && mv -fT -- "$_temp" "$ARGO_BIN" || {
-        rm -f -- "$_temp"; return 1
-    }
+    if [ -z "$_src" ]; then
+        local _rc=0
+        _alpine_download_cloudflared update || _rc=$?
+        [ "$_rc" != 3 ] || return 0
+        [ "$_rc" = 0 ] || return 1
+    else
+        if [ -x "$ARGO_BIN" ] && cmp -s "$_src" "$ARGO_BIN"; then return 0; fi
+        _transaction_snapshot_argo_binary || return 1
+        _temp=$(mktemp "$WORK_DIR/.argo.XXXXXX") || return 1
+        cp -- "$_src" "$_temp" && chmod 755 "$_temp" && cmp -s "$_src" "$_temp" &&
+            [ "$(_argo_version "$_temp")" = "$_version" ] && mv -fT -- "$_temp" "$ARGO_BIN" || {
+            rm -f -- "$_temp"; return 1
+        }
+    fi
     if [ "$_TXN_PRE_TUNNEL_ACTIVE" = 1 ]; then _argo_activate_tunnel restart; fi
 }
 
@@ -6248,10 +6199,56 @@ _menu_argo_sync() {
     _system=$(_argo_version "$(type -P cloudflared)") || _system=不可用
     _copy=$(_argo_version "$ARGO_BIN") || _copy=不可用
     echo "cloudflared 系统版 $_system，托管副本 $_copy"
-    [ "$_system" != 不可用 ] || return 1
+    if [ "$_system" = 不可用 ]; then
+        command -v apk >/dev/null && [ -x "$ARGO_BIN" ] || return 1
+        _menu_confirm_interrupt '从 Cloudflare 官方更新 Alpine 托管副本' || return 0
+        platform_pkg_require curl || return 1
+        _transaction_run '更新 cloudflared' _argo_sync_apply official || return 1
+        return 0
+    fi
     _menu_confirm_interrupt '同步系统 cloudflared 到托管副本' || return 0
     _transaction_run '同步 cloudflared' _argo_sync_apply || { log_error '同步失败'; return 1; }
     log_ok '已同步 cloudflared'
+}
+
+_alpine_download_cloudflared() {
+    local _asset="cloudflared-linux-$_G_ARCH_CF" _release _tag _digest _tmp _actual
+    command -v sha256sum >/dev/null || { log_error '缺少 sha256sum，无法校验 cloudflared'; return 1; }
+    log_step "正在获取 Cloudflare 官方稳定版 $_asset ..."
+    _release=$(curl -q -fsSL --proto '=https' --connect-timeout 10 --max-time 30 \
+        https://api.github.com/repos/cloudflare/cloudflared/releases/latest |
+        jq -er --arg asset "$_asset" 'select(.draft==false and .prerelease==false) |
+            [.tag_name, (.assets[] | select(.name==$asset) | .digest)] | @tsv') || {
+        log_error '无法获取 cloudflared 官方发布信息，请检查 GitHub 访问或预装 cloudflared'; return 1
+    }
+    read -r _tag _digest <<< "$_release"
+    if [[ ! $_tag =~ ^[0-9]+\.[0-9]+\.[0-9]+$ || ! $_digest =~ ^sha256:[a-f0-9]{64}$ ]]; then
+        log_error "官方发布缺少可验证的 $_asset，请预装 cloudflared 或关闭 Argo"; return 1
+    fi
+    if [ "${1:-}" = update ]; then
+        _actual=$(sha256sum "$ARGO_BIN") || return 1
+        if [ "${_actual%% *}" = "${_digest#sha256:}" ]; then
+            log_info "cloudflared 已是官方版本 $_tag"; return 3
+        fi
+        _transaction_snapshot_argo_binary || return 1
+    fi
+    (
+        _tmp=$(mktemp "$WORK_DIR/.cloudflared.XXXXXX") || return 1
+        trap 'rm -f -- "$_tmp"' EXIT
+        curl -q -fsSL --proto '=https' --connect-timeout 15 --max-time 120 -o "$_tmp" \
+            "https://github.com/cloudflare/cloudflared/releases/download/$_tag/$_asset" || {
+            log_error 'cloudflared 下载失败，请检查 GitHub 访问后重试'; return 1
+        }
+        _actual=$(sha256sum "$_tmp") || return 1
+        if [ "${_actual%% *}" != "${_digest#sha256:}" ]; then
+            log_error 'cloudflared SHA256 校验失败'; return 1
+        fi
+        chmod 755 "$_tmp" && [ "$(_argo_version "$_tmp")" = "$_tag" ] || {
+            log_error 'cloudflared 无法运行或版本不匹配'; return 1
+        }
+        mv -fT -- "$_tmp" "$ARGO_BIN" || return 1
+        log_ok "已安装 cloudflared $_tag 到 $ARGO_BIN"
+    )
 }
 
 download_cloudflared() {
@@ -6266,6 +6263,11 @@ download_cloudflared() {
         "${ARGO_BIN}" --version >/dev/null 2>&1 || { log_error "cloudflared --version 验证失败"; return 1; }
         log_ok "使用系统已安装的 cloudflared: ${_existing_cf}"
         return 0
+    fi
+    if command -v apk >/dev/null 2>&1; then
+        platform_pkg_require curl || return 1
+        _alpine_download_cloudflared
+        return $?
     fi
     rm -f "${ARGO_BIN}" 2>/dev/null || true
 
@@ -6282,7 +6284,7 @@ download_cloudflared() {
             > /etc/apt/sources.list.d/cloudflared.list
         DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null 2>&1 \
             || { log_error "cloudflared 官方仓库 apt update 失败"; return 1; }
-        DEBIAN_FRONTEND=noninteractive apt-get install -y cloudflared >/dev/null 2>&1 \
+        DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends cloudflared >/dev/null 2>&1 \
             || { log_error "cloudflared 包安装失败"; return 1; }
     elif command -v dnf >/dev/null 2>&1 || command -v yum >/dev/null 2>&1; then
         local _pm; command -v dnf >/dev/null 2>&1 && _pm="dnf" || _pm="yum"
@@ -6294,7 +6296,9 @@ enabled=1
 gpgcheck=1
 gpgkey=https://pkg.cloudflare.com/cloudflare-main.gpg
 EOF
-        ${_pm} install -y cloudflared >/dev/null 2>&1 \
+        local -a _opts=()
+        if [ "$_pm" = dnf ]; then _opts+=(--setopt=install_weak_deps=False); fi
+        "${_pm}" install -y "${_opts[@]}" cloudflared >/dev/null 2>&1 \
             || { log_error "cloudflared 包安装失败"; return 1; }
     else
         log_error "当前系统无 Cloudflare 官方包仓库自动安装路径；请先按 Cloudflare 官方文档安装 cloudflared 后重试，或先在菜单中关闭 Argo"
@@ -6356,7 +6360,6 @@ EOF
 
 module_xray_install_core() {
     clear; log_title "══════════ 安装 Xray-2go ══════════"
-    platform_preflight || return 1
     mkdir -p "${WORK_DIR}" && chmod 750 "${WORK_DIR}"
     # 确保现有敏感文件权限正确
     [ -f "${STATE_FILE}" ]    && chmod 600 "${STATE_FILE}"    2>/dev/null || true
@@ -6382,7 +6385,9 @@ module_xray_install_core() {
     if [ "$(st_get '.reality.enabled')" = "true" ]; then
         log_step "生成 Reality x25519 密钥对..."
         crypto_gen_reality_keypair || return 1
-        st_set '.reality.sid = $s' --arg s "$(crypto_gen_reality_sid)" || return 1
+        local _sid
+        _sid=$(crypto_gen_reality_sid) || return 1
+        st_set '.reality.sid = $s' --arg s "$_sid" || return 1
     fi
 
     config_apply || return 1
@@ -6892,6 +6897,7 @@ _install_main_script() {
 }
 
 module_config_update_shortcut() {
+    platform_pkg_require curl || return 1
     local _rc=0 _control _launch_signal='' _stop_old_menu=0 _hup_trap _parent="${BASHPID}"
     _ensure_tmp_dir
     _control=$(mktemp -d "${_G_TMP_DIR}/script-handoff.XXXXXX") || return 1
@@ -7772,72 +7778,18 @@ install_plan_reset_defaults() {
     _VLQUIC_ISSUE=()
     local _uuid _reset
     _uuid=$(st_get '.uuid')
-    # 只重置核心认识的设置，保留扩展插件的状态和端口。
-    _reset=$(jq -c --argjson defaults "${_STATE_DEFAULT}" '
+    if ! val_uuid "$_uuid" >/dev/null 2>&1; then
+        _uuid=$(crypto_gen_uuid) || return 1
+    fi
+    # 重置内置方案，只保留身份、扩展插件的状态和端口。
+    _reset=$(jq -c --argjson defaults "$_STATE_DEFAULT" --arg uuid "$_uuid" '
         def extras($known): with_entries(select(.key as $k | $known | has($k) | not));
         ((.ports // {}) | extras($defaults.ports)) as $ports
         | $defaults + extras($defaults) | .ports += $ports
-    ' <<< "${_G_STATE}") || return 1
-    _G_STATE="${_reset}"
-    _st_normalize_schema
-    if [ -n "${_uuid:-}" ] && val_uuid "${_uuid}" >/dev/null 2>&1; then
-        st_set '.uuid = $u' --arg u "${_uuid}" || return 1
-    else
-        st_set '.uuid = $u' --arg u "$(crypto_gen_uuid)" || return 1
-    fi
-    st_set '
-        .argo.enabled = false |
-        .argo.protocol = "ws" |
-        .argo.mode = "fixed" |
-        .argo.domain = null |
-        .argo.token = null |
-        .ff.enabled = false |
-        .ff.protocol = "none" |
-        .ff.path = "/" |
-        .ff.host = "" |
-        .reality.enabled = false |
-        .reality.sni = "addons.mozilla.org" |
-        .reality.network = "tcp" |
-        .reality.pbk = null |
-        .reality.pvk = null |
-        .reality.sid = null |
-        .vltcp.enabled = false |
-        .vltcp.listen = "0.0.0.0" |
-        .socks.enabled = false |
-        .socks.listen = "0.0.0.0" |
-        .socks.user = "xray2go" |
-        .socks.pass = "xray2go" |
-        .http.enabled = false |
-        .http.listen = "0.0.0.0" |
-        .http.user = "xray2go" |
-        .http.pass = "xray2go" |
-        .ss2022.enabled = false |
-        .ss2022.listen = "0.0.0.0" |
-        .ss2022.method = "2022-blake3-aes-256-gcm" |
-        .ss2022.key_mode = "single" |
-        .ss2022.server_key = "" |
-        .ss2022.user_key = "" |
-        .vlquic.enabled = false |
-        .vlquic.listen = "0.0.0.0" |
-        .vlquic.domain = "" |
-        .vlquic.cert = "" |
-        .vlquic.key = "" |
-        .vlquic.acme_method = "manual" |
-        .cforigin.enabled = false |
-        .cforigin.domain = "" |
-        .cforigin.protocol = "ws" |
-        .cforigin.path = "/origin" |
-        .cforigin.listen = "::" |
-        .cforigin.edge_port = 443 |
-        .cforigin.edge_h3 = false |
-        .cforigin.origin_tls = true |
-        .cforigin.cert = "" |
-        .cforigin.key = "" |
-        .cforigin.acme_method = "manual" |
-        .xpad.argo = true |
-        .xpad.ff = true |
-        .xpad.reality = true
-    ' || return 1
+        | .uuid = $uuid | .argo.enabled = false
+    ' <<< "$_G_STATE") || return 1
+    _G_STATE="$_reset"
+    _st_track_managed_certificates
 }
 
 reality_pick_default_tcp_port() {
@@ -9693,7 +9645,6 @@ install_wizard_argo() {
 
 install_wizard_menu() {
     local _c _menu_redraw _result _MENU_ACTION_PAUSES=1
-    install_plan_reset_defaults || return 1
     while true; do
         install_wizard_render
         _menu_redraw=0
@@ -9702,7 +9653,8 @@ install_wizard_menu() {
         case "${_c:-1}" in
             1) install_wizard_reality || _result=$? ;;
             2) install_wizard_argo || _result=$? ;;
-            3) install_plan_menu || _result=$?
+            3) install_plan_reset_defaults || return 1
+               install_plan_menu || _result=$?
                [ "${_menu_redraw}" -eq 0 ] || continue ;;
             0) return 0 ;;
             *) log_error "无效选项，请输入 0-3"; continue ;;
@@ -9783,7 +9735,37 @@ menu() {
     done
 }
 
+_doctor_resources() {
+    local _proc="$_X2G_ROOT/proc" _exe _label _rss _hz _cpu
+    _hz=$(getconf CLK_TCK 2>/dev/null) || _hz=""
+    if [ -r "$_proc/meminfo" ]; then
+        awk '/^MemTotal:/ {printf "系统内存 %.0f MiB\n",$2/1024}
+             /^MemAvailable:/ {printf "可用内存 %.0f MiB\n",$2/1024}' "$_proc/meminfo"
+    fi
+    [ -d "$WORK_DIR" ] || return 0
+    df -Pk "$WORK_DIR" 2>/dev/null | awk 'NR==2 && $4~/^[0-9]+$/ {printf "磁盘可用 %.0f MiB\n",$4/1024}' || :
+    du -sk "$WORK_DIR" 2>/dev/null | awk 'NR==1 {printf "工作目录 %.1f MiB\n",$1/1024}' || :
+    # 仅统计与托管文件相同 inode 的进程，不读命令行和环境变量。
+    for _exe in "$_proc"/[0-9]*/exe; do
+        if [[ $_exe -ef $XRAY_BIN ]]; then _label=Xray
+        elif [[ $_exe -ef $ARGO_BIN ]]; then _label=cloudflared
+        else continue; fi
+        _rss=$(awk '/^VmRSS:/ {printf "%.0f",$2/1024}' "${_exe%/exe}/status" 2>/dev/null) || continue
+        [ -n "$_rss" ] || continue
+        _cpu=""
+        if [[ $_hz =~ ^[1-9][0-9]*$ ]]; then
+            _cpu=$(awk -v hz="$_hz" '
+                {sub(/^.*\) /, "")}
+                $12~/^[0-9]+$/ && $13~/^[0-9]+$/ {printf "，累计 CPU %.1f s",($12+$13)/hz}
+            ' "${_exe%/exe}/stat" 2>/dev/null) || _cpu=""
+        fi
+        echo "$_label RSS $_rss MiB$_cpu"
+    done
+    return 0
+}
+
 _doctor() {
+    _doctor_resources || :
     local _rc=0 _status=0 _ports _port _proto _id _G_STATE
     platform_detect_init >/dev/null 2>&1 && svc_status "$_SVC_XRAY" >/dev/null 2>&1 || _status=$?
     case $_status in
@@ -9918,6 +9900,7 @@ main() {
     fi
     platform_detect_init || return 1
     if [ -z "${_update_control}" ]; then
+        _require_flock || return 1
         _transaction_lock_acquire || { log_error "启动初始化需要可用的部署写锁"; return 1; }
     fi
     local _startup_rc=0

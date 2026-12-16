@@ -692,7 +692,7 @@ HOOKS
             fi
             builtin command "$@"
         }
-        apt-get() { [[ $* == 'install -y fixture-package' ]] || return 1; installed=1; }
+        apt-get() { [[ $* == 'install -y --no-install-recommends fixture-package' ]] || return 1; installed=1; }
         platform_pkg_require fixture-package fixture-bin || exit 100
         [[ $installed == 1 ]] || exit 101
     ''')
@@ -2058,6 +2058,71 @@ def test_core_target_selection():
     ''')
 
 
+def test_alpine_cloudflared_verified_download():
+    run_bash(r'''
+        source ./xray_2go.sh
+        set -e
+        mkdir -p "$WORK_DIR"
+        _G_INIT_SYS=openrc; _G_ARCH_XRAY=64; _G_ARCH_CF=amd64
+        command() {
+            if [[ $1 == -v ]]; then
+                case $2 in cloudflared|apt-get|dnf|yum) return 1 ;; apk) return 0 ;; esac
+            fi
+            builtin command "$@"
+        }
+        printf '%s\n' '#!/bin/sh' 'touch "$HOME/ran"' 'echo cloudflared version 2026.1.1' > "$WORK_DIR/source"
+        mkdir -p "$HOME"
+        curl() {
+            local dest=''
+            while [[ $# -gt 1 ]]; do
+                if [[ $1 == -o ]]; then shift; dest=$1; fi
+                shift
+            done
+            case $1 in
+                https://api.github.com/repos/cloudflare/cloudflared/releases/latest)
+                    case ${failure:-} in
+                        api) return 1 ;;
+                        missing) echo '{"draft":false,"prerelease":false,"assets":[]}'; return ;;
+                    esac
+                    printf '{"tag_name":"2026.1.1","draft":false,"prerelease":false,"assets":[{"name":"cloudflared-linux-%s","digest":"sha256:%s"}]}' "$_G_ARCH_CF" "$digest" ;;
+                https://github.com/cloudflare/cloudflared/releases/download/2026.1.1/cloudflared-linux-* )
+                    [[ ${failure:-} != interrupted ]] || return 1
+                    [[ $1 == */cloudflared-linux-"$_G_ARCH_CF" ]] && cp "$WORK_DIR/source" "$dest" ;;
+                *) return 1 ;;
+            esac
+        }
+        printf original > "$ARGO_BIN"
+        for digest in '' "$(printf '%064d' 0)"; do
+            if download_cloudflared; then exit 1; fi
+            [[ ! -e $HOME/ran && $(<"$ARGO_BIN") == original ]]
+        done
+        for failure in api missing interrupted version; do
+            printf '%s\n' '#!/bin/sh' 'echo cloudflared version 2025.1.1' > "$WORK_DIR/source"
+            digest=$(sha256sum "$WORK_DIR/source"); digest=${digest%% *}
+            if download_cloudflared; then exit 1; fi
+            [[ $(<"$ARGO_BIN") == original ]]
+        done
+        unset failure
+        printf '%s\n' '#!/bin/sh' 'touch "$HOME/ran"' 'echo cloudflared version 2026.1.1' > "$WORK_DIR/source"
+        digest=$(sha256sum "$WORK_DIR/source"); digest=${digest%% *}
+        for _G_ARCH_CF in amd64 arm64; do
+            download_cloudflared
+            [[ -x $ARGO_BIN && -e $HOME/ran ]]
+            mv "$ARGO_BIN" "$WORK_DIR/$_G_ARCH_CF"
+        done
+        [[ -z $(find "$WORK_DIR" -name '.cloudflared.*') ]]
+        _TXN_PRE_TUNNEL_ACTIVE=0
+        _transaction_snapshot_argo_binary() { echo 1 >> "$HOME/snapshot"; }
+        cp "$WORK_DIR/amd64" "$ARGO_BIN"
+        _argo_sync_apply official
+        [[ ! -e $HOME/snapshot ]]
+        echo outdated > "$ARGO_BIN"
+        _argo_sync_apply official
+        [[ $(<"$HOME/snapshot") == 1 ]]
+        cmp "$WORK_DIR/source" "$ARGO_BIN"
+    ''')
+
+
 def test_argo_sync_uses_validated_copy():
     run_bash(r'''
         source ./xray_2go.sh
@@ -2068,6 +2133,7 @@ def test_argo_sync_uses_validated_copy():
         PATH="$WORK_DIR:$PATH"
         _TXN_PRE_TUNNEL_ACTIVE=0
         _argo_sync_apply
+        ( _transaction_snapshot_argo_binary() { exit 89; }; _argo_sync_apply )
         [[ $(_argo_version "$ARGO_BIN") == 2026.1.1 ]]
         printf '%s\n' '#!/bin/sh' 'echo invalid' > "$WORK_DIR/cloudflared"
         if _argo_sync_apply; then exit 1; fi
@@ -3455,7 +3521,11 @@ def test_cforigin_edge_h3_toggle_and_link():
 
 
 def test_state_migrates_legacy_cforigin_port():
-    assert_true('.cforigin.port // empty' in TEXT and "_st_migrate_port '.cforigin.port' '.ports.cforigin'" in TEXT and 'del(${_legacy_path})' in TEXT, "legacy cforigin.port must migrate into ports.cforigin")
+    run_bash(r'''
+        source ./xray_2go.sh
+        _G_STATE='{"cforigin":{"port":"3333"}}'
+        _st_normalize_schema && jq -e '.ports.cforigin == 3333 and (.cforigin | has("port") | not)' <<< "$_G_STATE"
+    ''')
 
 
 def test_firewall_sync_fails_closed_and_prefers_active_managers():
@@ -4422,9 +4492,13 @@ def test_protocol_links_and_udp_port_input_consistency():
 
 
 def test_state_schema_and_plugin_permission_hardening():
-    assert_true('.ports = {"argo":18888,"ff":8080,"reality":443,"vltcp":1234,"vlquic":443,"cforigin":28888,"socks":1080,"http":1081}' in TEXT, "ports schema initialization must include cforigin, socks, and http")
+    out = run_bash(r'''
+        source ./xray_2go.sh
+        _G_STATE='{"argo":{"port":"bad"}}'
+        _st_normalize_schema && jq -e '.ports == {"argo":18888,"ff":8080,"reality":443,"vltcp":1234,"vlquic":443,"cforigin":28888,"socks":1080,"http":1081,"ss2022":8388}' <<< "$_G_STATE"
+    ''')
     assert_true('_plugin_path_safe()' in TEXT and 'stat -c' in TEXT and '_plugin_path_safe "${PLUGIN_DIR}"' in TEXT, "plugin loader must enforce ownership/mode before source")
-    assert_true('val_port "${_value}"' in TEXT and 'legacy 端口字段非法' in TEXT, "legacy port migration must validate bad values explicitly")
+    assert_true('legacy 端口字段非法' in out, "legacy port migration must validate bad values explicitly")
 
 
 def test_commit_helpers_fail_closed_on_firewall_reconcile():
@@ -5351,6 +5425,153 @@ def test_apt_dependency_retries_with_refreshed_index():
     assert_true(out.count('fixture_dependency 已就绪') == 1, out)
 
 
+def test_minimal_startup_flock_bootstrap():
+    run_bash(r'''
+        source ./xray_2go.sh
+        set -e
+        command() {
+            if [[ $1 == -v ]]; then
+                case $2 in flock) return 1 ;; apk) return 0 ;; esac
+            fi
+            builtin command "$@"
+        }
+        platform_pkg_require() { echo "$*"; }
+        [[ $(_require_flock) == 'cmd:flock flock' ]]
+        _update_control=handoff
+        if _require_flock; then exit 1; fi
+    ''')
+
+
+def test_lightweight_state_roundtrip():
+    run_bash(r'''
+        source ./xray_2go.sh
+        set -e
+        jq() { echo 1 >> "$HOME/count"; command jq "$@"; }
+        mkdir -p "$HOME"
+        st_init
+        [[ $(wc -l < "$HOME/count") -le 6 ]]
+        : > "$HOME/count"
+        install_plan_reset_defaults
+        [[ $(wc -l < "$HOME/count") -le 5 ]]
+        command jq -e --argjson defaults "$_STATE_DEFAULT" 'del(.uuid) == ($defaults | del(.uuid) | .argo.enabled=false)' <<< "$_G_STATE"
+        _G_STATE='{"ports":{"extra":2000},"extra":{"foo":1},"argo":{"port":"0456"},"http":{"port":"65536"},"xpad":{"enabled":false},"cforigin":{"origin_tls":false}}'
+        _st_normalize_schema
+        command jq -e '.ports.argo==456 and .ports.http==1081 and .ports.extra==2000 and .extra.foo==1 and .xpad.ff==false and .cforigin.origin_tls==false' <<< "$_G_STATE"
+    ''')
+
+
+def test_lightweight_wizard_initializes_once():
+    run_bash(r'''
+        source ./xray_2go.sh
+        set -e
+        n=0
+        install_plan_reset_defaults() { ((++n)); }
+        prompt() { _c=1; }
+        preset_apply_reality_tcp_default() { install_plan_reset_defaults; }
+        install_wizard_confirm() { :; }
+        _pause() { :; }
+        install_wizard_menu
+        [[ $n == 1 ]]
+    ''')
+
+
+def test_lightweight_plugin_reuse():
+    run_bash(r'''
+        source ./xray_2go.sh
+        set -e
+        plugin_install_builtins
+        before=$(stat -c '%i' "$PLUGIN_DIR"/*.sh)
+        plugin_install_builtins
+        [[ $(stat -c '%i' "$PLUGIN_DIR"/*.sh) == "$before" ]]
+    ''')
+
+
+def test_lightweight_stage_releases_zip():
+    run_bash(r'''
+        source ./xray_2go.sh
+        set -e
+        mkdir -p "$WORK_DIR"
+        platform_detect_arch() { _G_ARCH_XRAY=64; }
+        _xray_download_from_mirrors() { echo dummy > "$2"; }
+        curl() { echo "SHA2-256= $(sha256sum "$WORK_DIR/Xray-linux-64.zip" | cut -d' ' -f1)"; }
+        unzip() { echo binary; }
+        _xray_binary_tag() { echo v1.2.3; }
+        _xray_health_check() { :; }
+        _xray_stage_release v1.2.3 "$WORK_DIR"
+        [[ ! -e $WORK_DIR/Xray-linux-64.zip && -x $WORK_DIR/xray ]]
+    ''')
+
+
+def test_lightweight_clock_and_acme_packages():
+    clock = TEXT.split('platform_fix_time_sync() {', 1)[1].split('\n}', 1)[0]
+    assert 'install -y' not in clock and 'enable --now' not in clock
+    run_bash(r'''
+        source ./xray_2go.sh
+        set -e
+        mkdir -p "$HOME/.acme.sh"
+        touch "$HOME/.acme.sh/acme.sh"; chmod +x "$HOME/.acme.sh/acme.sh"
+        platform_pkg_require() { echo "$1"; }
+        acme_update_account_email() { :; }
+        [[ $(acme_install example@example.org) == $'openssl\ncurl' ]]
+        [[ $(acme_install example@example.org http01) == $'openssl\ncurl\nsocat' ]]
+    ''')
+
+
+def test_lightweight_identical_secret_and_config():
+    run_bash(r'''
+        source ./xray_2go.sh
+        set -e
+        mkdir -p "$WORK_DIR"
+        for fn in atomic_write_with_backup atomic_write_secret_with_backup; do
+            file="$WORK_DIR/$fn"
+            "$fn" "$file" abc
+            id=$(stat -c %i "$file")
+            "$fn" "$file" abc
+            [[ $(stat -c %i "$file") == "$id" ]]
+            ! compgen -G "$file.*.bak"
+            "$fn" "$file" def
+            compgen -G "$file.*.bak"
+        done
+    ''')
+
+
+def test_lightweight_doctor_resources():
+    out = run_bash(r'''
+        source ./xray_2go.sh
+        set -e
+        mkdir -p "$WORK_DIR" "$_X2G_ROOT/proc/123" "$_X2G_ROOT/proc/234"
+        printf 'MemTotal: 262144 kB\nMemAvailable: 65536 kB\n' > "$_X2G_ROOT/proc/meminfo"
+        touch "$XRAY_BIN"
+        ln -s "$XRAY_BIN" "$_X2G_ROOT/proc/123/exe"
+        echo 'VmRSS: 20480 kB' > "$_X2G_ROOT/proc/123/status"
+        echo '123 (xray) S 1 1 1 0 0 0 0 0 0 0 150 50' > "$_X2G_ROOT/proc/123/stat"
+        getconf() { echo 100; }
+        echo 'VmRSS: 99999 kB' > "$_X2G_ROOT/proc/234/status"
+        echo 'private-token' > "$_X2G_ROOT/proc/123/cmdline"
+        _doctor_resources
+    ''')
+    assert '256 MiB' in out and '64 MiB' in out and 'Xray RSS 20 MiB' in out
+    assert 'private-token' not in out and '99999' not in out and 'CPU 2.0 s' in out
+
+
+def test_lightweight_random_source_and_busybox():
+    run_bash(r'''
+        source ./xray_2go.sh
+        set -e
+        command() {
+            if [[ $1 == -v && ( $2 == openssl || $2 == xxd ) ]]; then return 1; fi
+            builtin command "$@"
+        }
+        [[ $(crypto_gen_reality_sid) =~ ^[0-9a-f]{16}$ ]]
+        [[ $(crypto_gen_trojan_password) =~ ^[0-9a-f]{32}$ ]]
+        od() { echo 'a3'; }
+        if crypto_gen_reality_sid; then exit 1; fi
+        if crypto_gen_trojan_password; then exit 1; fi
+        flock() { return 1; }
+        if _require_flock; then exit 1; fi
+    ''')
+
+
 def test_optional_dependency_failure_does_not_abort_preflight():
     out = run_bash(r'''
         source ./xray_2go.sh
@@ -5362,10 +5583,11 @@ def test_optional_dependency_failure_does_not_abort_preflight():
         curl() { :; }
         unzip() { :; }
         jq() { :; }
-        apt-get() { return 100; }
-        platform_preflight
+        apt-get() { touch "$HOME/attempted"; return 100; }
+        mkdir -p "$HOME"; platform_preflight
+        [[ ! -e $HOME/attempted ]]
     ''')
-    assert_true('xxd 未安装' in out and '依赖预检通过' in out, out)
+    assert_true('attempted' not in out and '依赖预检通过' in out, out)
 
 
 def test_required_dependency_failure_stops_before_state_setup():
@@ -5377,14 +5599,14 @@ def test_required_dependency_failure_stops_before_state_setup():
         platform_detect_arch() { :; }
         platform_pkg_require() {
             printf 'dependency=%s\n' "$1"
-            [ "$1" != unzip ]
+            [ "$1" != jq ]
         }
         st_init() { printf '%s\n' 'state setup called'; }
         main
     ''')
     assert_true(cp.returncode != 0, cp.stdout)
-    assert_true('dependency=unzip' in cp.stdout, cp.stdout)
-    assert_true('dependency=jq' not in cp.stdout and 'state setup called' not in cp.stdout, cp.stdout)
+    assert_true('dependency=jq' in cp.stdout, cp.stdout)
+    assert_true('dependency=unzip' not in cp.stdout and 'dependency=curl' not in cp.stdout and 'state setup called' not in cp.stdout, cp.stdout)
 
 
 def test_argo_xhttp_profiles_and_shared_reality_inbound():
