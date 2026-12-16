@@ -1,0 +1,38 @@
+name: Linux compatibility
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ['alpine:3.21', 'alpine:3.22', 'alpine:latest', 'debian:12', 'ubuntu:24.04']
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check minimal image and sandbox probes
+        env:
+          IMAGE: ${{ matrix.image }}
+        run: |
+          docker run --rm -i -v "$PWD:/src:ro" -w /src "$IMAGE" sh -eu <<'SH'
+          if [ -f /etc/alpine-release ]; then
+            for tool in bash jq openssl cloudflared; do
+              if command -v "$tool"; then exit 1; fi
+            done
+            apk add --no-cache bash
+            bash xray_2go.sh --help
+            apk add --no-cache jq python3 py3-pytest coreutils util-linux openrc
+            command -v supervise-daemon
+          else
+            apt-get update
+            apt-get install -y --no-install-recommends jq python3-pytest util-linux
+          fi
+          bash -n xray_2go.sh
+          bash xray_2go.sh --help
+          python3 -B -m pytest -p no:cacheprovider -q tests/probe_regressions.py \
+            -k 'openrc_bounded or openrc_checks or keeps_running_legacy or systemd_prevents or certificate_schedule or doctor_is or core_target or argo_sync or reports_missing_openssl or required_dependency_failure'
+          SH

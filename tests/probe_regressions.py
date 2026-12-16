@@ -1937,6 +1937,184 @@ def test_plugin_ports_and_links_preserve_module_boundaries():
     assert_true('plugin boundaries verified' in out, out)
 
 
+def test_xray_systemd_prevents_config_error_restart():
+    unit = run_bash('source ./xray_2go.sh; _svc_tpl_xray_systemd')
+    assert 'RestartPreventExitStatus=23' in unit.splitlines()
+    assert 'Restart=always' in unit.splitlines()
+
+
+def test_openrc_checks_xray_before_start():
+    run_bash(r'''
+        source ./xray_2go.sh
+        set -e
+        mkdir -p "$WORK_DIR"
+        _svc_tpl_xray_openrc > "$WORK_DIR/init"
+        sh -n "$WORK_DIR/init"
+        printf '%s\n' '#!/bin/sh' 'test "$*" = "run -test -c '"$CONFIG_FILE"'" || exit 2' 'exit "$test_rc"' > "$XRAY_BIN"
+        chmod +x "$XRAY_BIN"
+        test_rc=0 sh -c '. "$1"; start_pre' sh "$WORK_DIR/init"
+        if test_rc=23 sh -c '. "$1"; start_pre' sh "$WORK_DIR/init"; then exit 1; fi
+    ''')
+
+
+def test_certificate_schedule_is_read_only_and_redacted():
+    out = run_bash(r'''
+        source ./xray_2go.sh
+        set -e
+        HOME=$WORK_DIR/home
+        mkdir -p "$HOME/.acme.sh"
+        touch "$HOME/.acme.sh/acme.sh"; chmod +x "$HOME/.acme.sh/acme.sh"
+        crontab() { [[ $1 == -l ]] && printf '%s\n' "$job"; }
+        job='# 0 1 * * * /root/.acme.sh/acme.sh --cron'; _cert_schedule_status http01
+        job="0 1 * * * \"$HOME/.acme.sh/acme.sh\" --cron --home secret"; _cert_schedule_status dns_cf_key
+        _cert_schedule_status manual
+    ''')
+    assert 'secret' not in out and '未确认' in out and '已发现' in out and '手动' in out
+
+
+def test_renewal_stages_and_restores_certificate_pair_on_failure():
+    cp = run_bash_result(r'''
+        source ./xray_2go.sh
+        set -e
+        domain=test.invalid; dir=$_CERT_DIR/$domain; _G_INIT_SYS=openrc
+        mkdir -p "$dir" "$HOME/.acme.sh"
+        mkdir -p "$(dirname "$SELF_DEST")"; cp ./xray_2go.sh "$SELF_DEST"; chmod +x "$SELF_DEST"
+        st_init
+        printf old > "$dir/fullchain.pem"; printf key > "$dir/privkey.pem"
+        cat > "$HOME/.acme.sh/acme.sh" <<'SH'
+#!/bin/sh
+while [ $# -gt 0 ]; do
+    case $1 in
+        --fullchain-file) shift; printf new > "$1" ;;
+        --key-file) shift; printf next > "$1" ;;
+        --reloadcmd) shift; echo "$1" > "$HOME/hook"; sh -c "$1" || exit 1 ;;
+    esac
+    shift
+done
+SH
+        chmod +x "$HOME/.acme.sh/acme.sh"
+        _check_tls_certificate() { [[ $(<"$3") == new && $(<"$4") == next ]]; }
+        acme_install_cert_to_state vlquic "$domain" http01
+        grep -q -- --_renew-cert "$HOME/hook"
+        [[ $(<"$dir/fullchain.pem") == new ]]
+        st_set '.vlquic.enabled=true'; st_persist
+        svc_status() { [[ $1 == xray2go ]]; }
+        svc_enabled_state() { printf disabled; }
+        svc_exec() { return 0; }
+        svc_exec_mut() { printf '%s\n' "$1" >> "$WORK_DIR/calls"; }
+        svc_verify_health() { return 1; }
+        _xray_upgrade_test_config() { return 0; }
+        printf old > "$dir/fullchain.pem"; printf key > "$dir/privkey.pem"
+        if _renew_certificate "$domain"; then exit 20; fi
+        [[ $(<"$dir/fullchain.pem") == old && $(<"$dir/privkey.pem") == key ]]
+        [[ $(grep -c restart "$WORK_DIR/calls") == 2 ]]
+        svc_verify_health() { return 0; }
+        _renew_certificate "$domain"
+        [[ $(<"$dir/fullchain.pem") == new && $(<"$dir/privkey.pem") == next ]]
+        if _renew_certificate '../outside'; then exit 21; fi
+    ''')
+    assert cp.returncode == 0, cp.stdout
+
+
+def test_openrc_bounded_supervision():
+    run_bash(r'''
+        source ./xray_2go.sh
+        set -e
+        tpl=$(_svc_tpl_xray_openrc)
+        sh -n <<< "$tpl"
+        eval "$tpl"
+        [[ $supervisor == supervise-daemon && $respawn_max == 2 && $respawn_delay == 5 && $respawn_period == 600 ]]
+        [[ -z ${command_background:-} && -z ${pidfile:-} ]]
+    ''')
+
+
+def test_doctor_is_read_only():
+    out = run_bash(r'''
+        source ./xray_2go.sh
+        set -e
+        mkdir -p "$WORK_DIR"
+        printf '{"uuid":"secret"}' > "$STATE_FILE"
+        printf '{"inbounds":[{"port":443,"streamSettings":{"network":"xhttp","tlsSettings":{"alpn":["h3"]}}}]}' > "$CONFIG_FILE"
+        platform_detect_init() { return 0; }
+        svc_status() { return 0; }
+        _port_mgr_probe() { return 2; }
+        _xray_upgrade_test_config() { echo secret; return 0; }
+        if main doctor; then exit 5; fi
+        [[ ! -e $_LOCK_FILE && $(<"$STATE_FILE") == '{"uuid":"secret"}' ]]
+    ''')
+    assert 'secret' not in out and 'udp/443 监听未确认' in out and '配置通过' in out
+
+
+def test_core_target_selection():
+    run_bash(r'''
+        source ./xray_2go.sh
+        set -e
+        _xray_latest_tag() { echo v2.1.0; }
+        curl() { echo '{"tag_name":"v1.0.0","draft":false,"prerelease":false}'; }
+        [[ $(_core_target reinstall v2.0.0) == v2.0.0 ]]
+        [[ $(_core_target latest v2.0.0) == v2.1.0 ]]
+        [[ $(_core_target v1.0.0 v2.0.0) == v1.0.0 ]]
+        if _core_target v1.0.0-beta v2.0.0 || _core_target v3.0.0 v2.0.0; then exit 1; fi
+    ''')
+
+
+def test_argo_sync_uses_validated_copy():
+    run_bash(r'''
+        source ./xray_2go.sh
+        set -e
+        mkdir -p "$WORK_DIR"
+        printf '%s\n' '#!/bin/sh' 'echo cloudflared version 2026.1.1' > "$WORK_DIR/cloudflared"
+        chmod +x "$WORK_DIR/cloudflared"
+        PATH="$WORK_DIR:$PATH"
+        _TXN_PRE_TUNNEL_ACTIVE=0
+        _argo_sync_apply
+        [[ $(_argo_version "$ARGO_BIN") == 2026.1.1 ]]
+        printf '%s\n' '#!/bin/sh' 'echo invalid' > "$WORK_DIR/cloudflared"
+        if _argo_sync_apply; then exit 1; fi
+        [[ $(_argo_version "$ARGO_BIN") == 2026.1.1 ]]
+    ''')
+
+
+def test_local_backup_preserves_keys_and_rejects_invalid_snapshot():
+    run_bash(r'''
+        source ./xray_2go.sh
+        set -e
+        mkdir -p "$WORK_DIR"
+        st_init
+        st_set '.reality.pvk="secret" | .argo.token="secret" | .ports.reality=444'
+        st_persist
+        printf '{"privateKey":"secret"}' > "$CONFIG_FILE"
+        _backup_local
+        [[ $(stat -c %a "$_LOCAL_BACKUP") == 600 ]]
+        if grep -q secret "$_LOCAL_BACKUP"; then exit 1; fi
+        st_set '.reality.pvk="current" | .ports.reality=555'
+        _restore_local_read
+        [[ $(st_get '.ports.reality') == 444 && $(st_get '.reality.pvk') == current ]]
+        printf '{"format":999}' > "$_LOCAL_BACKUP"
+        if _restore_local_read; then exit 1; fi
+        mv "$_LOCAL_BACKUP" "$WORK_DIR/other"; ln -s "$WORK_DIR/other" "$_LOCAL_BACKUP"
+        if _backup_local; then exit 1; fi
+    ''')
+
+
+def test_openrc_keeps_running_legacy_supervisor():
+    run_bash(r'''
+        source ./xray_2go.sh
+        set -e
+        _G_INIT_SYS=openrc
+        mkdir -p "$_SVC_OPENRC_DIR" "$WORK_DIR"
+        f=$_SVC_OPENRC_DIR/$_SVC_XRAY
+        _svc_tpl_xray_openrc_legacy > "$f"
+        svc_status() { return 0; }
+        svc_apply_xray
+        grep -q '^command_background=true' "$f"
+        grep -q '^start_pre' "$f"
+        svc_status() { return 1; }
+        svc_apply_xray
+        grep -q '^supervisor=supervise-daemon' "$f"
+    ''')
+
+
 def test_uninstall_preserves_unowned_units_and_scripts_without_service_mutation():
     for init in ('systemd', 'openrc'):
         for kind in ('external', 'symlink', 'directory', 'partial_signature', 'absent'):

@@ -3075,9 +3075,19 @@ _svc_tpl_xray_systemd() {
         "${WORK_DIR}" "${XRAY_BIN}" "${CONFIG_FILE}"
 }
 
-_svc_tpl_xray_openrc() {
+_svc_tpl_xray_openrc_legacy() {
     printf '#!/sbin/openrc-run\ndescription="Xray2go service"\ncommand="%s"\ncommand_args="run -c %s"\ncommand_background=true\noutput_log="/dev/null"\nerror_log="/dev/null"\npidfile="/var/run/xray2go.pid"\n' \
         "${XRAY_BIN}" "${CONFIG_FILE}"
+}
+
+_svc_tpl_xray_openrc() {
+    if [ "${1:-}" = legacy ]; then
+        _svc_tpl_xray_openrc_legacy
+    else
+        _svc_tpl_xray_openrc_legacy | sed '/^command_background=/d; /^pidfile=/d'
+        printf '%s\n' 'supervisor=supervise-daemon' 'respawn_delay=5' 'respawn_max=2' 'respawn_period=600'
+    fi
+    printf 'start_pre() { "$command" run -test -c "%s" >/dev/null 2>&1; }\n' "${CONFIG_FILE}"
 }
 
 # tunnel 服务：按 Cloudflare 官方两类运行方式区分：
@@ -3128,7 +3138,13 @@ svc_apply_xray() {
         _svc_write_file "${_SVC_SYSTEMD_DIR}/${_SVC_XRAY}.service" "$(_svc_tpl_xray_systemd)" || return 1
     else
         local _f="${_SVC_OPENRC_DIR}/${_SVC_XRAY}"
-        _svc_write_file "${_f}" "$(_svc_tpl_xray_openrc)" || return 1
+        local _mode='' _status=0
+        # 活跃的旧服务仍需原 pidfile 才能可靠停止，待停服后再切换监督方式。
+        if [ -f "$_f" ] && grep -qx 'command_background=true' "$_f"; then
+            svc_status "$_SVC_XRAY" || _status=$?
+            if [ "$_status" != 1 ]; then _mode=legacy; fi
+        fi
+        _svc_write_file "${_f}" "$(_svc_tpl_xray_openrc "$_mode")" || return 1
         chmod +x "${_f}" 2>/dev/null || true
     fi
 }
@@ -4907,6 +4923,30 @@ _workbench_certificates() {
     fi
 }
 
+_cert_schedule_status() {
+    local _tool _jobs _acme="${HOME}/.acme.sh/acme.sh"
+    case "$1" in
+        http01|dns_cf_token|dns_cf_key) ;;
+        *) printf '  手动证书 · 由用户管理续期\n'; return 0 ;;
+    esac
+    if [ ! -x "$_acme" ]; then
+        printf '  自动续期未确认 · acme.sh 不可用\n'
+        return 0
+    fi
+    for _tool in crontab fcrontab; do
+        _jobs=$("$_tool" -l 2>/dev/null) || continue
+        if awk -v acme="$_acme" '
+            /^[[:space:]]*#/ {next}
+            { i = ($1 ~ /^@/ ? 2 : 6); gsub(/[\042\047]/,"",$i)
+              if ($i == acme && $(i+1) == "--cron") found=1 }
+            END {exit !found}' <<< "$_jobs"; then
+            printf '  已发现 acme.sh 续期任务 · 执行结果未确认\n'
+            return 0
+        fi
+    done
+    printf '  自动续期未确认 · 未检测到可读的 acme.sh 定时任务\n'
+}
+
 _menu_certificates() {
     local _module="$1" _runtime="$2" _cert_draft='' _cert_source='' _expires _path _domain _choice _confirm
     local _affected _id _rc
@@ -4918,6 +4958,8 @@ _menu_certificates() {
         if [ -n "${_path}" ]; then
             _expires=$(LC_ALL=C openssl x509 -noout -enddate -in "${_path}" 2>/dev/null) || _expires='有效期无法读取'
             printf '  %s · 到期时间 %s\n' "${_domain}" "${_expires#notAfter=}"
+            _cert_schedule_status "$(st_get '.[$id].acme_method' --arg id "${_module}")"
+
             if ! openssl x509 -noout -checkend 0 -in "${_path}" >/dev/null 2>&1; then
                 log_warn '证书已过期或无法读取'
             fi
@@ -4928,12 +4970,19 @@ _menu_certificates() {
         fi
         _menu_print_action 1 '配置证书'
         if [ -n "${_cert_draft}" ]; then _menu_print_action 2 '重试刚才的配置'; fi
+        if [ "$_runtime" = 1 ] && [ -n "$_path" ]; then _menu_print_action 3 '启用受控续期并应用 ACME 证书'; fi
         _menu_print_back
         prompt '选择证书操作: ' _choice || return 0
         case "${_choice}" in
             0) return 0 ;;
             1) _cert_read_draft "${_module}" || continue ;;
             2) [ -n "${_cert_draft}" ] || { log_error '没有待重试的配置'; continue; } ;;
+            3) [ "$_runtime" = 1 ] && [ -n "$_path" ] || continue
+               _cert_hook_available || { log_error '请先在维护中更新脚本'; continue; }
+               _menu_confirm_interrupt '重新安装 ACME 证书并注册续期回调' || continue
+               _renew_certificate "$_domain" 1 || log_error '启用失败，请确认当前域名使用脚本管理的 ACME 证书'
+               continue ;;
+
             *) log_error '无效证书操作'; continue ;;
         esac
         _domain=$(jq -r '.domain' <<< "${_cert_draft}")
@@ -5081,6 +5130,7 @@ acme_ca_label() {
 }
 
 acme_issue_with_ca_fallback() {
+    local -x X2G_INSTALLING_CERT=1
     local _domain="$1" _email="$2" _auth_mode="$3" _auth_a="${4:-}" _auth_b="${5:-}" _issue_mode="${6:-dns_cf}"
     local _ca _label _issue_out _issue_rc _last_out=""
     for _ca in $(acme_ca_list); do
@@ -5242,15 +5292,88 @@ acme_install_cert() {
     acme_install_cert_to_state vlquic "$@"
 }
 
+# acme.sh 在写文件后才调用 reloadcmd。签发时已有部署锁，由当前事务直接应用。
+_cert_hook_available() {
+    [ -x "$SELF_DEST" ] && _uninstall_script_is_managed "$SELF_DEST" &&
+        grep -Fqx '_renew_certificate() {' "$SELF_DEST"
+}
+
+_cert_stage_acme() {
+    local _domain="$1" _stage="$HOME/.acme.sh/xray2go-$1" _file
+    [[ $_domain =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]*$ ]] || return 1
+    [ ! -L "$_stage" ] && mkdir -p -m 700 "$_stage" && chmod 700 "$_stage" || return 1
+    for _file in fullchain.pem privkey.pem; do
+        _cert_check_destination "$_stage/$_file" || return 1
+    done
+    X2G_INSTALLING_CERT=1 "$HOME/.acme.sh/acme.sh" --install-cert -d "$_domain" --ecc \
+        --fullchain-file "$_stage/fullchain.pem" --key-file "$_stage/privkey.pem" \
+        --reloadcmd "if [ x\$X2G_INSTALLING_CERT != x1 ]; then '$SELF_DEST' --_renew-cert '$_domain'; fi"
+}
+
+_cert_publish_pair() {
+    local _domain="$1" _dir="$_CERT_DIR/$1" _stage="$HOME/.acme.sh/xray2go-$1" _file _temp
+    [ ! -L "$_CERT_DIR" ] && [ ! -L "$_dir" ] && [ ! -L "$_stage" ] || return 1
+    for _file in fullchain.pem privkey.pem; do
+        _cert_check_destination "$_dir/$_file" && _cert_check_destination "$_stage/$_file" || return 1
+    done
+    _check_tls_certificate ACME "$_domain" "$_stage/fullchain.pem" "$_stage/privkey.pem" || return 1
+    for _file in fullchain.pem privkey.pem; do
+        _temp=$(mktemp "$_dir/.renew.XXXXXX") || return 1
+        cp -- "$_stage/$_file" "$_temp" && chmod 0600 "$_temp" && mv -fT -- "$_temp" "$_dir/$_file" || {
+            rm -f -- "$_temp"; return 1
+        }
+    done
+    chmod 644 "$_dir/fullchain.pem" && _check_tls_certificate ACME "$_domain" "$_dir/fullchain.pem" "$_dir/privkey.pem"
+}
+
+_renew_certificate_check() {
+    [ ! -L "$STATE_FILE" ] && _G_STATE=$(_st_read_object "$STATE_FILE") || return 1
+    jq -e --arg domain "$_renew_domain" --arg dir "$_CERT_DIR/$_renew_domain" '
+        [.vlquic,.cforigin] | any(.domain==$domain and .cert==($dir+"/fullchain.pem") and
+          .key==($dir+"/privkey.pem") and (.acme_method | IN("http01","dns_cf_key","dns_cf_token")))' \
+        <<< "$_G_STATE" >/dev/null || return 1
+    [ ! -L "$_CERT_DIR" ] && [ ! -L "$_CERT_DIR/$_renew_domain" ] || return 1
+    local _file
+    for _file in "${_cert_artifacts[@]}"; do _cert_check_destination "$_file" || return 1; done
+}
+
+_renew_certificate_apply() {
+    local _affected _id
+    [ "$_TXN_PRE_XRAY_ACTIVE" != 2 ] || return 1
+    _affected=$(_cert_affected_inbounds '' 1) || return 1
+    if [ "$_register" = 1 ]; then _cert_stage_acme "$_renew_domain" || return 1; fi
+    _cert_publish_pair "$_renew_domain" || return 1
+    for _id in $_affected; do
+        _check_tls_certificate "$_id" "$(st_get ".$_id.domain")" "$(st_get ".$_id.cert")" "$(st_get ".$_id.key")" || return 1
+    done
+    [ -n "$_affected" ] || return 0
+    _xray_upgrade_test_config "$XRAY_BIN" || return 1
+    [ "$_TXN_PRE_XRAY_ACTIVE" = 1 ] || return 0
+    _TXN_XRAY_RESTART_ATTEMPTED=1
+    svc_exec_mut restart "$_SVC_XRAY" && svc_verify_health "$_SVC_XRAY" 6
+}
+
+_renew_certificate() {
+    local _renew_domain="$1" _register="${2:-0}"
+    [[ $_renew_domain =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]*$ ]] || return 1
+    local -a _cert_artifacts=("$_CERT_DIR/$1/fullchain.pem" "$_CERT_DIR/$1/privkey.pem")
+    _transaction_run '应用续期证书' --check _renew_certificate_check _renew_certificate_apply
+}
+
 acme_install_cert_to_state() {
     local _module="$1" _domain="$2" _method="${3:-manual}" _dir
     case "${_module}" in vlquic|cforigin) : ;; *) return 1 ;; esac
     val_domain "${_domain}" >/dev/null || return 1
     _dir="${_CERT_DIR}/${_domain}"
-    # Config is applied only after the certificate and state have both been prepared.
-    "${HOME}/.acme.sh/acme.sh" --install-cert -d "${_domain}" --ecc \
-        --fullchain-file "${_dir}/fullchain.pem" --key-file "${_dir}/privkey.pem" \
-        || { log_error "证书安装失败"; return 1; }
+    if _cert_hook_available; then
+        _cert_stage_acme "$_domain" && _cert_publish_pair "$_domain" || { log_error '暂存或校验证书失败'; return 1; }
+    else
+        log_warn '管理脚本未安装或不支持回调，使用原有文件续期。更新脚本后可在证书菜单启用受控续期。'
+        # Config is applied only after the certificate and state have both been prepared.
+        "${HOME}/.acme.sh/acme.sh" --install-cert -d "${_domain}" --ecc \
+            --fullchain-file "${_dir}/fullchain.pem" --key-file "${_dir}/privkey.pem" \
+            || { log_error "证书安装失败"; return 1; }
+    fi
     chmod 700 "${_dir}" 2>/dev/null || true
     chmod 600 "${_dir}/privkey.pem" 2>/dev/null || true
     chmod 644 "${_dir}/fullchain.pem" 2>/dev/null || true
@@ -6037,6 +6160,23 @@ _xray_upgrade_already_latest_locked() {
     log_info "当前内核已达到最新稳定版，无需升级"
 }
 
+_core_target() {
+    case "$1" in
+        latest) _xray_latest_tag ;;
+        reinstall) printf '%s' "$2" ;;
+        *) [[ $1 =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
+           curl -q -fsSL --max-time 15 "https://api.github.com/repos/XTLS/Xray-core/releases/tags/$1" 2>/dev/null |
+               jq -er --arg tag "$1" 'select(.tag_name==$tag and .draft==false and .prerelease==false) | .tag_name' ;;
+    esac
+}
+
+_core_check() {
+    local _current _latest
+    _current=$(_xray_binary_tag "$XRAY_BIN") && [ -n "$_current" ] || { log_error '无法读取当前版本'; return 1; }
+    _latest=$(_xray_latest_tag) || { log_error '无法获取最新稳定版'; return 1; }
+    echo "当前内核 $_current，最新稳定版 $_latest"
+}
+
 module_xray_upgrade() {
     local _current _current_hash _latest _answer _rc=0 _launch_signal='' _control _hup_trap _parent="${BASHPID}"
     _xray_upgrade_no_pending_rollback || return 1
@@ -6048,16 +6188,20 @@ module_xray_upgrade() {
     _current_hash=$(_xray_upgrade_hash "${XRAY_BIN}") || { log_error "无法计算当前 Xray 内核的 SHA256"; return 1; }
     _current=$(_xray_binary_tag "${XRAY_BIN}")
     [ -n "${_current}" ] || { log_error "无法读取当前 Xray 版本"; return 1; }
-    _latest=$(_xray_latest_tag) || { log_error "无法获取 Xray 最新稳定版本号"; return 1; }
-    log_info "当前 Xray 内核：${_current}，官方最新稳定版：${_latest}"
+    local _target="${1:-latest}"
+    _latest=$(_core_target "$_target" "$_current") || { log_error '无法确认目标稳定版本'; return 1; }
+    log_info "当前 Xray 内核：$_current，目标版本：$_latest"
     if jq -en --arg current "${_current#v}" --arg latest "${_latest#v}" '
         def version: split(".") | map(tonumber);
         ($current | version) >= ($latest | version)
     ' >/dev/null; then
-        with_lock _xray_upgrade_already_latest_locked "${_current}" "${_current_hash}"
-        return $?
+        if [ "$_target" = latest ]; then
+            with_lock _xray_upgrade_already_latest_locked "$_current" "$_current_hash"
+            return $?
+        fi
+        if [ "$_current" != "$_latest" ]; then log_warn '降级可能缺少安全修复或不兼容当前配置'; fi
     fi
-    prompt "确认升级内核？运行中的 Xray 将短暂重启 (y/N): " _answer || return 1
+    prompt "确认安装目标内核？运行中的 Xray 将短暂重启 (y/N): " _answer || return 1
     [[ "${_answer:-}" == [yY] ]] || return 0
     _ensure_tmp_dir
     _control=$(mktemp -d "${_G_TMP_DIR}/core-handoff.XXXXXX") || return 1
@@ -6078,6 +6222,36 @@ module_xray_upgrade() {
     rm -rf -- "${_control}"
     if [ -n "${_hup_trap}" ]; then eval "${_hup_trap}"; else trap - HUP; fi
     return "${_rc}"
+}
+
+_argo_version() {
+    [ -f "$1" ] && [ -x "$1" ] || return 1
+    "$1" --version 2>/dev/null | awk 'NR==1 && $1=="cloudflared" && $2=="version" && $3~/^[0-9]+\.[0-9]+\.[0-9]+$/ {print $3; ok=1} END {exit !ok}'
+}
+
+_argo_sync_apply() {
+    local _src _temp _version
+    _src=$(type -P cloudflared) && _version=$(_argo_version "$_src") || return 1
+    [ "$_TXN_PRE_TUNNEL_ACTIVE" != 2 ] && [ ! -L "$ARGO_BIN" ] || return 1
+    if [ "$_TXN_PRE_TUNNEL_ACTIVE" = 1 ]; then _uninstall_service_is_managed "$_SVC_TUNNEL" || return 1; fi
+    _transaction_snapshot_argo_binary || return 1
+    _temp=$(mktemp "$WORK_DIR/.argo.XXXXXX") || return 1
+    cp -- "$_src" "$_temp" && chmod 755 "$_temp" && cmp -s "$_src" "$_temp" &&
+        [ "$(_argo_version "$_temp")" = "$_version" ] && mv -fT -- "$_temp" "$ARGO_BIN" || {
+        rm -f -- "$_temp"; return 1
+    }
+    if [ "$_TXN_PRE_TUNNEL_ACTIVE" = 1 ]; then _argo_activate_tunnel restart; fi
+}
+
+_menu_argo_sync() {
+    local _system _copy
+    _system=$(_argo_version "$(type -P cloudflared)") || _system=不可用
+    _copy=$(_argo_version "$ARGO_BIN") || _copy=不可用
+    echo "cloudflared 系统版 $_system，托管副本 $_copy"
+    [ "$_system" != 不可用 ] || return 1
+    _menu_confirm_interrupt '同步系统 cloudflared 到托管副本' || return 0
+    _transaction_run '同步 cloudflared' _argo_sync_apply || { log_error '同步失败'; return 1; }
+    log_ok '已同步 cloudflared'
 }
 
 download_cloudflared() {
@@ -6346,7 +6520,8 @@ _uninstall_service_is_managed() {
     [ -f "${_path}" ] && [ ! -L "${_path}" ] || return 1
     _content=$(< "${_path}")
     case "${_name}" in
-        "${_SVC_XRAY}") [ "${_content}" = "$("_svc_tpl_xray_${_init}")" ] || return 1 ;;
+        "${_SVC_XRAY}") [ "${_content}" = "$("_svc_tpl_xray_${_init}")" ] ||
+            { [ "$_init" = openrc ] && { [ "${_content}" = "$(_svc_tpl_xray_openrc_legacy)" ] || [ "$_content" = "$(_svc_tpl_xray_openrc legacy)" ]; }; } || return 1 ;;
         "${_SVC_TUNNEL}")
             if [ "${_init}" = systemd ]; then
                 [ "${_content}" = "$(_svc_tpl_tunnel_systemd token)" ] ||
@@ -7371,8 +7546,55 @@ _menu_confirm_interrupt() {
     esac
 }
 
+readonly _LOCAL_BACKUP="$WORK_DIR/local-backup.json"
+
+_backup_local() {
+    local _ledger=/dev/null _snapshot
+    _st_check_disk_state && [ ! -L "$_LOCAL_BACKUP" ] && [ ! -L "$STATE_FILE" ] || return 1
+    if [ -e "$_FW_PORTS_FILE" ]; then
+        [ -f "$_FW_PORTS_FILE" ] && [ ! -L "$_FW_PORTS_FILE" ] || return 1
+        _ledger=$_FW_PORTS_FILE
+    fi
+    _snapshot=$(jq -ce --rawfile ledger "$_ledger" --arg root "$WORK_DIR" '
+        select(type=="object" and (.ports|type=="object")) |
+        {format:1,root:$root,ledger:$ledger,state:del(.uuid,.reality.pvk,.reality.pbk,.reality.sid,
+         .argo.token,.argo.trojan_password,.ss2022.server_key,.ss2022.user_key,.http.pass,.socks.pass,
+         ._managed_cert_domains)}' "$STATE_FILE") || return 1
+    atomic_write_secret "$_LOCAL_BACKUP" "$_snapshot"
+}
+
+_restore_local_read() {
+    local _next
+    [ -f "$_LOCAL_BACKUP" ] && [ ! -L "$_LOCAL_BACKUP" ] &&
+        [ "$(stat -c '%u:%a:%h' "$_LOCAL_BACKUP")" = "$EUID:600:1" ] || return 1
+    _st_read_object "$_LOCAL_BACKUP" >/dev/null || return 1
+    # 只允许本机恢复。保留当前密钥、Tunnel 身份和归属记录，不导入旧规则所有权。
+    _next=$(jq -ec --arg root "$WORK_DIR" --slurpfile saved "$_LOCAL_BACKUP" '
+        . as $now | $saved[0] | select(.format==1 and .root==$root and (.ledger|type=="string")) |
+        .state | select((.ports|type=="object") and (.ports|keys)==($now.ports|keys) and
+            all(.ports[]; type=="number" and floor==. and .>0 and .<=65535) and
+            .argo.domain==$now.argo.domain and .argo.mode==$now.argo.mode and .argo.enabled==$now.argo.enabled and
+            .vlquic.cert==$now.vlquic.cert and .vlquic.key==$now.vlquic.key and
+            .cforigin.cert==$now.cforigin.cert and .cforigin.key==$now.cforigin.key) |
+        del(.uuid,.reality.pvk,.reality.pbk,.reality.sid,.argo.token,.argo.trojan_password,
+            .ss2022.server_key,.ss2022.user_key,.http.pass,.socks.pass,._managed_cert_domains) |
+        $now * .' <<< "$_G_STATE") || return 1
+    _G_STATE=$_next
+}
+
+_restore_local_apply() {
+    [ -x "$XRAY_BIN" ] && [ ! -L "$XRAY_BIN" ] && _restore_local_read || return 1
+    local _id
+    for _id in vlquic cforigin; do
+        [ "$(st_get ".$_id.enabled")" = true ] || continue
+        if [ "$_id" = cforigin ] && [ "$(st_get '.cforigin.origin_tls')" != true ]; then continue; fi
+        _check_tls_certificate "$_id" "$(st_get ".$_id.domain")" "$(st_get ".$_id.cert")" "$(st_get ".$_id.key")" || return 1
+    done
+    _commit_inner
+}
+
 _menu_maintenance() {
-    local _choice _MENU_ACTION_PAUSES=1
+    local _target _choice _MENU_ACTION_PAUSES=1
     while true; do
         ! _uninstall_pending || return 0
         log_title '维护'
@@ -7381,6 +7603,13 @@ _menu_maintenance() {
         _menu_print_action 3 '更新 Xray 内核'
         _menu_print_action 4 '更新 UUID'
         _menu_print_action 5 '卸载整套 Xray-2go' "${C_RED}"
+        _menu_print_action 6 '检查内核更新'
+        _menu_print_action 7 '指定稳定版或重装内核'
+        _menu_print_action 8 '查看和同步 cloudflared 版本'
+
+        _menu_print_action 9 '备份本机配置（覆盖上次备份）'
+        _menu_print_action 10 '恢复本机配置（沿用当前密钥）'
+
         _menu_print_back
         prompt '选择维护操作: ' _choice || return 0
         case "${_choice}" in
@@ -7393,6 +7622,17 @@ _menu_maintenance() {
             5) module_dispatch xray uninstall
                _pause
                return 0 ;;
+            6) _core_check ;;
+            7) prompt '输入版本 vX.Y.Z 或 reinstall 重装当前版本: ' _target || continue
+               [ -n "$_target" ] || continue
+               module_xray_upgrade "$_target" ;;
+
+            8) _menu_argo_sync ;;
+
+            9) with_lock _backup_local && log_ok "备份已保存到 $_LOCAL_BACKUP" || log_error '备份失败' ;;
+            10) _menu_confirm_interrupt '恢复配置并重新计算防火墙规则' || continue
+                _transaction_run '恢复本机配置' _restore_local_apply && log_ok '已恢复配置' || log_error '恢复失败，请检查备份及本机证书和 Tunnel 设置' ;;
+
             *) log_error '无效维护编号'; continue ;;
         esac
         _pause
@@ -9543,11 +9783,50 @@ menu() {
     done
 }
 
+_doctor() {
+    local _rc=0 _status=0 _ports _port _proto _id _G_STATE
+    platform_detect_init >/dev/null 2>&1 && svc_status "$_SVC_XRAY" >/dev/null 2>&1 || _status=$?
+    case $_status in
+        0) echo 'Xray 服务运行中' ;;
+        1) echo 'Xray 服务未运行'; _rc=1 ;;
+        *) echo 'Xray 服务未确认'; _rc=2 ;;
+    esac
+    if _G_STATE=$(_st_read_object "$STATE_FILE"); then
+        for _id in vlquic cforigin; do
+            [ "$(st_get ".$_id.enabled")" = true ] || continue
+            if [ "$_id" = cforigin ] && [ "$(st_get '.cforigin.origin_tls')" != true ]; then continue; fi
+            _check_tls_certificate "$_id" "$(st_get ".$_id.domain")" "$(st_get ".$_id.cert")" "$(st_get ".$_id.key")" >/dev/null 2>&1 || {
+                echo "$_id 证书校验失败"; _rc=1
+            }
+            _cert_schedule_status "$(st_get ".$_id.acme_method")"
+        done
+    else
+        echo '状态文件不可读'; _rc=1
+    fi
+    if _xray_upgrade_test_config "$XRAY_BIN" >/dev/null 2>&1; then echo 'Xray 配置通过'
+    else echo 'Xray 配置检查失败'; _rc=1; fi
+    _ports=$(jq -r '.inbounds[] | select(.port|type=="number") |
+        [.port, (if .streamSettings.tlsSettings.alpn==["h3"] or .streamSettings.network=="quic" or .streamSettings.network=="hysteria" then "udp" else "tcp" end)] | @tsv' "$CONFIG_FILE" 2>/dev/null) || return 1
+    while read -r _port _proto; do
+        [ -n "$_port" ] || continue
+        _status=0
+        _port_mgr_probe "$_proto" "$_port" >/dev/null 2>&1 || _status=$?
+        case $_status in
+            0) echo "$_proto/$_port 本机有监听（进程归属未确认）" ;;
+            1) echo "$_proto/$_port 未监听"; _rc=1 ;;
+            *) echo "$_proto/$_port 监听未确认"; if [ "$_rc" = 0 ]; then _rc=2; fi ;;
+        esac
+    done <<< "$_ports"
+    return "$_rc"
+}
+
 usage() {
     cat <<'EOF'
 用法:
   xray2go                 进入交互菜单
   xray2go --help          显示帮助
+  xray2go doctor          只读检查本机运行状态
+  xray2go check-update    查询内核版本
   xray2go reality
   xray2go reality -p <port>
   xray_2go.sh reality
@@ -9611,6 +9890,13 @@ cli_dispatch() {
 # Entrypoint
 # ==============================================================================
 main() {
+    if [ "$#" = 1 ] && [ "$1" = check-update ]; then _core_check; return $?; fi
+
+    if [ "$#" = 1 ] && [ "$1" = doctor ]; then _doctor; return $?; fi
+    if [ "${1:-}" = --_renew-cert ]; then
+        [ "$#" -eq 2 ] && check_root && platform_detect_init && _renew_certificate "$2"
+        return $?
+    fi
     local _update_control=''
     if [ "${1:-}" = --_xray-update-start ]; then
         [ "$#" -eq 2 ] && [ -d "$2" ] && [ "/proc/${BASHPID}/fd/9" -ef "${_LOCK_FILE}" ] || return 1
