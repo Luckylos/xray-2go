@@ -1654,10 +1654,15 @@ _reality_site_probe() {
     [[ $_port =~ ^[1-9][0-9]{0,4}$ && $_port -le 65535 ]] || return 1
     command -v curl >/dev/null 2>&1 || { log_warn "缺少 curl，无法确认本机 HTTPS 网站"; return 2; }
     # 保留外部 Host 和 SNI，不使用代理、用户 curl 配置、重定向或不安全证书选项。
-    _code=$(curl -q --noproxy '*' --connect-to "$_domain:443:127.0.0.1:$_port" \
+    local -a _headers=()
+    if [ "${3:-}" = doctor ]; then _headers=(-D -); fi
+    _code=$(curl -q "${_headers[@]}" --noproxy '*' --connect-to "$_domain:443:127.0.0.1:$_port" \
         --tlsv1.3 --connect-timeout 3 --max-time 6 -s -o /dev/null -w '%{http_code}' \
-        "https://$_domain/" 2>/dev/null) && [[ $_code =~ ^[23][0-9]{2}$ ]] ||
+        "https://$_domain/" 2>/dev/null) && [[ ${_code##*$'\n'} =~ ^[23][0-9]{2}$ ]] ||
         { log_error "本机网站检查失败，请检查 HTTPS 端口、TLS 1.3、证书链和首页状态"; return 1; }
+    if [ "${3:-}" = doctor ]; then
+        _doctor_site_headers "$_port" <<< "$_code" || return 3
+    fi
 }
 
 _argo_xhttp_split_inbound() {
@@ -4916,7 +4921,7 @@ _reality_site_check() {
         log_error "网站不能指向 Reality 或分离上行自身的监听端口"
         return 1
     fi
-    _reality_site_probe "$(st_get '.reality.sni')" "$_site"
+    _reality_site_probe "$(st_get '.reality.sni')" "$_site" "${1:-}"
 }
 
 _reality_site_apply() {
@@ -10245,6 +10250,46 @@ _doctor_resources() {
     return 0
 }
 
+_doctor_site_listeners() {
+    local _port="$1" _rows _scope
+    if _rows=$(ss -ltnH 2>/dev/null) || _rows=$(netstat -ltn 2>/dev/null); then
+        _scope=$(awk -v p="$_port" '
+            ($1=="LISTEN" || $1 ~ /^tcp/) && $4 ~ (":" p "$") {
+                addr=$4; sub(/:[0-9]+$/, "", addr)
+                if (addr=="127.0.0.1") target=1
+                if (addr !~ /^127\./ && addr!="[::1]" && addr!="::1" && addr!="[::ffff:127.0.0.1]") wide=1
+            }
+            END { print wide ? "wide" : target ? "local" : "missing" }' <<< "$_rows") || _scope=''
+        case $_scope in
+            local) echo "TCP/$_port 仅回环监听（含 127.0.0.1）"; return 0 ;;
+            wide) echo "TCP/$_port 存在非回环监听，请核对同端口服务和防火墙"; return 1 ;;
+            missing) echo "TCP/$_port 未发现 127.0.0.1 监听"; return 1 ;;
+        esac
+    fi
+    echo "TCP/$_port 监听范围未确认"
+    return 2
+}
+
+# 只分析最终响应的 Alt-Svc 目标，不回显响应头、主机名或参数。
+_doctor_site_headers() {
+    awk -v backend="$1" '
+        /^HTTP\// { other=internal=0 }
+        tolower($0) ~ /^alt-svc:/ {
+            sub(/^[^:]+:[[:space:]]*/, "")
+            while (match($0, /(^|,)[[:space:]]*[^,;=[:space:]]+[[:space:]]*=[[:space:]]*"[^"]*:[0-9]+"/)) {
+                dest=substr($0,RSTART,RLENGTH); sub(/^.*:/,"",dest); sub(/"$/,"",dest)
+                if (dest+0==backend) internal=1
+                else if (dest+0!=443) other=1
+                $0=substr($0,RSTART+RLENGTH)
+            }
+        }
+        END {
+            if (internal) { print "Alt-Svc 通告后端端口 " backend; exit 1 }
+            if (other) { print "Alt-Svc 通告其他非 443 端口，请核对"; exit 1 }
+            print "Alt-Svc 未发现非预期端口通告"
+        }'
+}
+
 _doctor() {
     _doctor_resources || :
     local _rc=0 _status=0 _ports _port _proto _id _G_STATE
@@ -10265,9 +10310,15 @@ _doctor() {
         fi
         if jq -e '(.reality.enabled == true or .web!=null) and (.reality | has("site_port"))' <<< "$_G_STATE" >/dev/null; then
             _status=0
-            _reality_site_check || _status=$?
+            if _port=$(_reality_site_port) && [ -n "$_port" ]; then
+                _doctor_site_listeners "$_port" || _status=$?
+                if [ "$_status" = 1 ] || [ "$_rc" = 0 ]; then _rc=$_status; fi
+            fi
+            _status=0
+            _reality_site_check doctor || _status=$?
             case $_status in
                 0) echo "Reality 本机 HTTPS 网站正常（$_owner）" ;;
+                3) echo "Reality 本机 HTTPS 可达（$_owner），请检查 Alt-Svc"; _rc=1 ;;
                 2) echo 'Reality 本机 HTTPS 网站未确认'; if [ "$_rc" = 0 ]; then _rc=2; fi ;;
                 *) echo 'Reality 本机 HTTPS 网站异常'; _rc=1 ;;
             esac

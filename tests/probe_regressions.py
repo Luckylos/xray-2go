@@ -5931,6 +5931,41 @@ def test_reality_site_workbench_and_checked_changes():
     ''')
 
 
+def test_reality_site_doctor_scope_and_headers():
+    out = run_bash(r'''
+        source ./xray_2go.sh
+        set -e
+        st_init
+        st_set '.reality.enabled=true | .reality.site_port=8443 | .reality.sni="web.example.com"'
+        st_persist
+        platform_detect_init() { :; }
+        svc_status() { :; }
+        _doctor_resources() { :; }
+        _xray_upgrade_test_config() { :; }
+        echo '{"inbounds":[]}' > "$CONFIG_FILE"
+        ss() { printf 'LISTEN 0 8 127.0.0.1:8443 *:*\nLISTEN 0 8 %s:8443 *:*\nLISTEN 0 8 *:18443 *:*\n' "$bind"; }
+        curl() {
+            [[ $* == *'-D -'* && $* == *'web.example.com:443:127.0.0.1:8443'* ]] || return 1
+            echo call >> "$TMPDIR/count"
+            printf 'HTTP/2 200\r\nSet-Cookie: private-token\r\n%b\r\n\r\n200' "$headers"
+        }
+        bind='[::1]'; headers='Alt-Svc: h3=":443"; ma=3600'
+        _doctor
+        headers='Alt-Svc: clear\r\naLt-sVc: h3=":443", h3-29="private-token:8443"; ma=60'
+        rc=0; _doctor || rc=$?; [[ $rc == 1 ]]
+        headers=''; bind='[::]'
+        rc=0; _doctor || rc=$?; [[ $rc == 1 ]]
+        [[ $(wc -l < "$TMPDIR/count") == 3 ]]
+        ss() { return 1; }
+        netstat() { echo 'tcp 0 0 0.0.0.0:8443 0.0.0.0:* LISTEN'; }
+        rc=0; _doctor_site_listeners 8443 || rc=$?; [[ $rc == 1 ]]
+        netstat() { return 1; }
+        rc=0; _doctor_site_listeners 8443 || rc=$?; [[ $rc == 2 ]]
+    ''')
+    assert '仅回环' in out and '非回环' in out and '监听范围未确认' in out
+    assert 'Alt-Svc 通告后端端口 8443' in out and 'private-token' not in out
+
+
 def test_reality_site_doctor_reads_only_the_configured_endpoint():
     out = run_bash(r'''
         source ./xray_2go.sh
@@ -5944,6 +5979,7 @@ def test_reality_site_doctor_reads_only_the_configured_endpoint():
         _doctor_resources() { :; }
         _xray_upgrade_test_config() { :; }
         echo '{"inbounds":[]}' > "$CONFIG_FILE"
+        ss() { echo "LISTEN 0 8 127.0.0.1:8443 *:*"; }
         _reality_site_probe() { [[ $1 == web.example.com && $2 == 8443 ]] || exit 44; return "$rc"; }
         for rc in 0 1 2; do
             status=0
