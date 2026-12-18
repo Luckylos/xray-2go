@@ -5931,6 +5931,119 @@ def test_reality_site_workbench_and_checked_changes():
     ''')
 
 
+def test_reality_site_doctor_mapped_loopback():
+    run_bash(r'''
+        source ./xray_2go.sh
+        set -e
+        ss() { echo 'LISTEN 0 8 [::ffff:127.0.0.1]:8443 *:*'; }
+        _doctor_site_listeners 8443
+        ss() { return 1; }
+        netstat() { echo "tcp 0 0 ::ffff:$addr:8443 :::* LISTEN"; }
+        addr=127.0.0.1
+        _doctor_site_listeners 8443
+        addr=192.0.2.1
+        [[ $(_doctor_site_listeners 8443) == *非回环* ]]
+    ''')
+
+
+def test_reality_site_doctor_standard_alt_svc():
+    run_bash(r'''
+        source ./xray_2go.sh
+        set -e
+        curl() { printf 'HTTP/2 200\r\nAlt-Svc: h3=":443"\r\n\r\n200'; }
+        _reality_site_probe web.example.test 443 doctor
+    ''')
+
+
+def test_reality_site_doctor_parser_failure():
+    run_bash(r'''
+        source ./xray_2go.sh
+        set -e
+        curl() { printf 'HTTP/2 200\r\n\r\n200'; }
+        awk() { return 2; }
+        rc=0; _reality_site_probe web.example.test 8443 doctor || rc=$?
+        [[ $rc == 2 ]]
+    ''')
+
+
+def test_reality_site_doctor_partial_listener_query():
+    run_bash(r'''
+        source ./xray_2go.sh
+        set -e
+        ss() { echo 'LISTEN 0 8 *:8443 *:*'; return 1; }
+        netstat() { echo 'tcp 0 0 127.0.0.1:8443 0.0.0.0:* LISTEN'; }
+        _doctor_site_listeners 8443
+        netstat() { echo 'tcp 0 0 127.0.0.1:8443 0.0.0.0:* LISTEN'; return 1; }
+        rc=0; _doctor_site_listeners 8443 || rc=$?; [[ $rc == 2 ]]
+    ''')
+
+
+def test_doctor_is_batching_only_same_protocol():
+    out = run_bash(r'''
+        source ./xray_2go.sh
+        set -e
+        mkdir -p "$WORK_DIR"
+        echo '{}' > "$STATE_FILE"
+        echo '{"inbounds":[{"port":443},{"port":1443},{"port":443,"streamSettings":{"network":"quic"}},{"port":1443,"streamSettings":{"network":"quic"}}]}' > "$CONFIG_FILE"
+        platform_detect_init() { :; }
+        svc_status() { :; }
+        _doctor_resources() { :; }
+        _xray_upgrade_test_config() { :; }
+        ss() {
+            echo "$1" >> "$TMPDIR/calls"
+            case $1 in
+                *t*) echo 'LISTEN 0 8 127.0.0.1:443 *:*' ;;
+                *u*) echo 'UNCONN 0 0 *:1443 *:*' ;;
+            esac
+        }
+        rc=0; _doctor || rc=$?
+        [[ $rc == 1 && $(wc -l < "$TMPDIR/calls") == 2 ]]
+        ss() { echo 'LISTEN 0 8 *:443 *:*'; return 1; }
+        netstat() { return 1; }
+        _port_mgr_probe() { return 2; }
+        rc=0; _doctor || rc=$?; [[ $rc == 2 ]]
+    ''')
+    assert 'tcp/443 本机有监听' in out and 'udp/1443 本机有监听' in out
+    assert 'tcp/1443 未监听' in out and 'udp/443 未监听' in out
+
+
+def test_reality_site_doctor_streamed_headers():
+    out = run_bash(r'''
+        source ./xray_2go.sh
+        set -e
+        curl() {
+            printf 'HTTP/1.1 103 Early Hints\r\nAlt-Svc: h3=":8443"\r\n\r\n'
+            printf 'HTTP/2 200\r\nSet-Cookie: private-token\r\n\r\n200'
+            return "$curl_rc"
+        }
+        curl_rc=0
+        _reality_site_probe web.example.test 8443 doctor
+        curl_rc=28
+        rc=0; _reality_site_probe web.example.test 8443 doctor || rc=$?; [[ $rc == 1 ]]
+        curl_rc=0
+        curl() { printf 'HTTP/2 503\r\n\r\n503'; }
+        rc=0; _reality_site_probe web.example.test 8443 doctor || rc=$?; [[ $rc == 1 ]]
+        [[ $(_doctor_site_headers 8443 <<< '503') == failed ]]
+    ''')
+    assert 'private-token' not in out and '未发现非预期' in out
+
+
+def test_reality_site_doctor_busybox_awk():
+    run_bash(r'''
+        source ./xray_2go.sh
+        set -e
+        command -v busybox >/dev/null || exit 0
+        awk() { busybox awk "$@"; }
+        ss() { return 1; }
+        netstat() { echo 'tcp 0 0 ::ffff:127.0.0.1:8443 :::* LISTEN'; }
+        _doctor_site_listeners 8443
+        [[ $(_doctor_listening_ports tcp '443 8443') == 8443 ]]
+        curl() { printf 'HTTP/2 200\r\naLt-SvC: h3=":443", h3-29=":8443"\r\n\r\n200'; }
+        rc=0; _reality_site_probe web.example.test 8443 doctor || rc=$?
+        [[ $rc == 3 ]]
+    ''')
+
+
 def test_reality_site_doctor_scope_and_headers():
     out = run_bash(r'''
         source ./xray_2go.sh

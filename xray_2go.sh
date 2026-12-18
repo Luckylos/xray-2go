@@ -1654,15 +1654,32 @@ _reality_site_probe() {
     [[ $_port =~ ^[1-9][0-9]{0,4}$ && $_port -le 65535 ]] || return 1
     command -v curl >/dev/null 2>&1 || { log_warn "缺少 curl，无法确认本机 HTTPS 网站"; return 2; }
     # 保留外部 Host 和 SNI，不使用代理、用户 curl 配置、重定向或不安全证书选项。
-    local -a _headers=()
-    if [ "${3:-}" = doctor ]; then _headers=(-D -); fi
-    _code=$(curl -q "${_headers[@]}" --noproxy '*' --connect-to "$_domain:443:127.0.0.1:$_port" \
-        --tlsv1.3 --connect-timeout 3 --max-time 6 -s -o /dev/null -w '%{http_code}' \
-        "https://$_domain/" 2>/dev/null) && [[ ${_code##*$'\n'} =~ ^[23][0-9]{2}$ ]] ||
-        { log_error "本机网站检查失败，请检查 HTTPS 端口、TLS 1.3、证书链和首页状态"; return 1; }
+    local -a _request=(-q --noproxy '*' --connect-to "$_domain:443:127.0.0.1:$_port"
+        --tlsv1.3 --connect-timeout 3 --max-time 6 -s -o /dev/null -w '%{http_code}' "https://$_domain/")
     if [ "${3:-}" = doctor ]; then
-        _doctor_site_headers "$_port" <<< "$_code" || return 3
+        # 只返回分类。分别检查解析器与 curl，避免把断流或解析失败误报为端口通告。
+        _code=$(
+            local -a _status
+            curl "${_request[@]}" -D - 2>/dev/null | _doctor_site_headers "$_port"
+            _status=("${PIPESTATUS[@]}")
+            [ "${_status[1]}" = 0 ] || exit 2
+            [ "${_status[0]}" = 0 ]
+        ) || {
+            if [ "$?" = 2 ]; then log_warn "Alt-Svc 未确认"; return 2; fi
+            _code=failed
+        }
+        case $_code in
+            backend) echo "Alt-Svc 通告后端端口 $_port"; return 3 ;;
+            other) echo "Alt-Svc 通告其他非 443 端口，请核对"; return 3 ;;
+            ok) echo "Alt-Svc 未发现非预期端口通告"; return 0 ;;
+            failed) ;;
+            *) return 2 ;;
+        esac
+    elif _code=$(curl "${_request[@]}" 2>/dev/null) && [[ $_code =~ ^[23][0-9]{2}$ ]]; then
+        return 0
     fi
+    log_error "本机网站检查失败，请检查 HTTPS 端口、TLS 1.3、证书链和首页状态"
+    return 1
 }
 
 _argo_xhttp_split_inbound() {
@@ -10250,22 +10267,41 @@ _doctor_resources() {
     return 0
 }
 
+# 仅在本次诊断内按协议合并查询，保留配置中关心的端口。
+_doctor_listening_ports() {
+    local _proto="$1" _wanted="$2" _tool _flags _matches
+    for _tool in ss netstat; do
+        _flags="-${_proto:0:1}ln"
+        [ "$_tool" != ss ] || _flags+=H
+        _matches=$("$_tool" "$_flags" 2>/dev/null | awk -v ports="$_wanted" '
+            BEGIN { n=split(ports,p," "); for(i=1;i<=n;i++) wanted[p[i]]=1 }
+            { sub(/^.*:/,"",$4); if ($4 in wanted) { print $4; delete wanted[$4] } }') || continue
+        printf '%s\n' "$_matches"
+        return 0
+    done
+    return 2
+}
+
 _doctor_site_listeners() {
-    local _port="$1" _rows _scope
-    if _rows=$(ss -ltnH 2>/dev/null) || _rows=$(netstat -ltn 2>/dev/null); then
-        _scope=$(awk -v p="$_port" '
+    local _port="$1" _tool _flags _scope
+    for _tool in ss netstat; do
+        _flags=-ltn
+        [ "$_tool" != ss ] || _flags=-ltnH
+        _scope=$("$_tool" "$_flags" 2>/dev/null | awk -v p="$_port" '
             ($1=="LISTEN" || $1 ~ /^tcp/) && $4 ~ (":" p "$") {
                 addr=$4; sub(/:[0-9]+$/, "", addr)
+                sub(/^\[/,"",addr); sub(/\]$/,"",addr)
+                sub(/^::ffff:/,"",addr)
                 if (addr=="127.0.0.1") target=1
-                if (addr !~ /^127\./ && addr!="[::1]" && addr!="::1" && addr!="[::ffff:127.0.0.1]") wide=1
+                if (addr !~ /^127\./ && addr!="::1") wide=1
             }
-            END { print wide ? "wide" : target ? "local" : "missing" }' <<< "$_rows") || _scope=''
+            END { print wide ? "wide" : target ? "local" : "missing" }') || continue
         case $_scope in
             local) echo "TCP/$_port 仅回环监听（含 127.0.0.1）"; return 0 ;;
             wide) echo "TCP/$_port 存在非回环监听，请核对同端口服务和防火墙"; return 1 ;;
             missing) echo "TCP/$_port 未发现 127.0.0.1 监听"; return 1 ;;
         esac
-    fi
+    done
     echo "TCP/$_port 监听范围未确认"
     return 2
 }
@@ -10278,15 +10314,14 @@ _doctor_site_headers() {
             sub(/^[^:]+:[[:space:]]*/, "")
             while (match($0, /(^|,)[[:space:]]*[^,;=[:space:]]+[[:space:]]*=[[:space:]]*"[^"]*:[0-9]+"/)) {
                 dest=substr($0,RSTART,RLENGTH); sub(/^.*:/,"",dest); sub(/"$/,"",dest)
-                if (dest+0==backend) internal=1
+                if (dest+0==backend && backend!=443) internal=1
                 else if (dest+0!=443) other=1
                 $0=substr($0,RSTART+RLENGTH)
             }
         }
         END {
-            if (internal) { print "Alt-Svc 通告后端端口 " backend; exit 1 }
-            if (other) { print "Alt-Svc 通告其他非 443 端口，请核对"; exit 1 }
-            print "Alt-Svc 未发现非预期端口通告"
+            if ($0 !~ /^[23][0-9][0-9]$/) print "failed"
+            else print internal ? "backend" : other ? "other" : "ok"
         }'
 }
 
@@ -10338,10 +10373,24 @@ _doctor() {
     else echo 'Xray 配置检查失败'; _rc=1; fi
     _ports=$(jq -r '.inbounds[] | select(.port|type=="number") |
         [.port, (if .streamSettings.tlsSettings.alpn==["h3"] or .streamSettings.network=="quic" or .streamSettings.network=="hysteria" then "udp" else "tcp" end)] | @tsv' "$CONFIG_FILE" 2>/dev/null) || return 1
+    local -A _wanted=() _listening=()
+    while read -r _port _proto; do
+        [ -n "$_port" ] || continue
+        val_port "$_port" >/dev/null || return 1
+        _wanted[$_proto]+="$_port "
+    done <<< "$_ports"
+    for _proto in "${!_wanted[@]}"; do
+        [[ ${_wanted[$_proto]} == *' '*' '* ]] || continue
+        _listening[$_proto]=$(_doctor_listening_ports "$_proto" "${_wanted[$_proto]}") || unset '_listening[$_proto]'
+    done
     while read -r _port _proto; do
         [ -n "$_port" ] || continue
         _status=0
-        _port_mgr_probe "$_proto" "$_port" >/dev/null 2>&1 || _status=$?
+        if [[ -v _listening[$_proto] ]]; then
+            [[ $'\n'${_listening[$_proto]}$'\n' == *$'\n'"$_port"$'\n'* ]] || _status=1
+        else
+            _port_mgr_probe "$_proto" "$_port" >/dev/null 2>&1 || _status=$?
+        fi
         case $_status in
             0) echo "$_proto/$_port 本机有监听（进程归属未确认）" ;;
             1) echo "$_proto/$_port 未监听"; _rc=1 ;;
