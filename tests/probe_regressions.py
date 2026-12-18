@@ -5609,6 +5609,389 @@ def test_required_dependency_failure_stops_before_state_setup():
     assert_true('dependency=unzip' not in cp.stdout and 'dependency=curl' not in cp.stdout and 'state setup called' not in cp.stdout, cp.stdout)
 
 
+def test_managed_web_templates_and_ownership():
+    run_bash(r'''
+        source ./xray_2go.sh
+        set -e
+        st_init
+        mkdir -p "$WORK_DIR" "$_SVC_OPENRC_DIR" "$_SVC_SYSTEMD_DIR"
+        _G_INIT_SYS=openrc
+        _web_config site.example.com 8443 > "$_WEB_CONF"
+        grep -q 'listen 127.0.0.1:8443 ssl' "$_WEB_CONF"
+        grep -q 'ssl_protocols TLSv1.3' "$_WEB_CONF"
+        if grep -E 'include |listen .*0.0.0.0|/etc/nginx' "$_WEB_CONF"; then exit 1; fi
+        if _web_config 'bad;include' 8443 || _web_config site.example.com 70000; then exit 1; fi
+        _svc_tpl_web_openrc > "$_SVC_OPENRC_DIR/$_SVC_WEB"
+        sh -n "$_SVC_OPENRC_DIR/$_SVC_WEB"
+        _uninstall_service_is_managed "$_SVC_WEB"
+        _svc_tpl_web_systemd | grep -Fq "ExecStart=$_WEB_BIN -p"
+        _web_owned site.example.com 8443
+        echo custom >> "$_WEB_CONF"
+        if _web_owned site.example.com 8443; then exit 1; fi
+        echo custom >> "$_SVC_OPENRC_DIR/$_SVC_WEB"
+        if _uninstall_service_is_managed "$_SVC_WEB"; then exit 1; fi
+    ''')
+
+
+def test_managed_web_transaction_service_rollback():
+    run_bash(r'''
+        source ./xray_2go.sh
+        set -e
+        st_init
+        st_persist
+        _G_INIT_SYS=openrc
+        mkdir -p "$_SVC_OPENRC_DIR"
+        _uninstall_service_is_managed() { [[ -f "$_SVC_OPENRC_DIR/$1" ]] || return 2; }
+        svc_status() { [[ -f "$TMPDIR/$1.running" ]]; }
+        svc_enabled_state() { if [[ -f "$TMPDIR/$1.enabled" ]]; then echo enabled; else echo disabled; fi; }
+        svc_exec_mut() {
+            [[ $2 == "$_SVC_WEB" ]] || return 1
+            case $1 in
+                stop) rm -f "$TMPDIR/$2.running" ;;
+                disable) rm -f "$TMPDIR/$2.enabled" ;;
+                start) touch "$TMPDIR/$2.running" ;;
+                enable) touch "$TMPDIR/$2.enabled" ;;
+            esac
+        }
+        mutate() {
+            _web_snapshot create || return 1
+            echo new > "$_WEB_CONF"
+            echo unit > "$_SVC_OPENRC_DIR/$_SVC_WEB"
+            svc_exec_mut enable "$_SVC_WEB"
+            svc_exec_mut start "$_SVC_WEB"
+            touch "$TMPDIR/changed"
+            return 1
+        }
+        if _transaction_run web mutate; then exit 1; fi
+        [[ -f "$TMPDIR/changed" && ! -e "$_WEB_CONF" && ! -e "$_SVC_OPENRC_DIR/$_SVC_WEB" ]]
+        [[ ! -e "$TMPDIR/$_SVC_WEB.running" && ! -e "$TMPDIR/$_SVC_WEB.enabled" ]]
+        echo foreign > "$_WEB_CONF"
+        if _transaction_run web mutate; then exit 1; fi
+        [[ $(cat "$_WEB_CONF") == foreign ]]
+    ''')
+
+
+def test_managed_web_debian_extract_and_checksum():
+    run_bash(r'''
+        source ./xray_2go.sh
+        set -e
+        st_init
+        mkdir -p "$WORK_DIR"
+        apt-cache() {
+            if [[ $1 == policy ]]; then echo ' Candidate: 1.0'; else echo "SHA256: $digest"; fi
+        }
+        apt-get() { [[ $1 == download && $2 == nginx=1.0 ]] && printf pkg > nginx.deb; }
+        dpkg-deb() {
+            [[ $1 == -x ]] || return 1
+            mkdir -p "$3/usr/sbin"
+            printf '#!/bin/sh\nexit 0\n' > "$3/usr/sbin/nginx"
+            chmod 755 "$3/usr/sbin/nginx"
+        }
+        digest=$(printf bad | sha256sum); digest=${digest%% *}
+        if _web_deb_binary "$WORK_DIR/result"; then exit 1; fi
+        [[ ! -e "$WORK_DIR/result" ]]
+        digest=$(printf pkg | sha256sum); digest=${digest%% *}
+        _web_deb_binary "$WORK_DIR/result"
+        [[ -x "$WORK_DIR/result" ]]
+    ''')
+
+
+def test_managed_web_create_remove_and_restore():
+    run_bash(r'''
+        source ./xray_2go.sh
+        set -e
+        st_init
+        st_set '.argo.enabled=false | .reality.enabled=true | .reality.pvk="fixture"'
+        st_persist
+        _G_INIT_SYS=openrc
+        mkdir -p "$_SVC_OPENRC_DIR"
+        rc-service() { return 1; }
+        svc_status() { [[ -f "$TMPDIR/$1.running" ]]; }
+        svc_enabled_state() { if [[ -f "$TMPDIR/$1.enabled" ]]; then echo enabled; else echo disabled; fi; }
+        svc_exec_mut() {
+            [[ $2 == "$_SVC_WEB" ]] || return 1
+            case $1 in
+                stop) rm -f "$TMPDIR/$2.running" ;;
+                disable) rm -f "$TMPDIR/$2.enabled" ;;
+                start) touch "$TMPDIR/$2.running" ;;
+                enable) touch "$TMPDIR/$2.enabled" ;;
+            esac
+        }
+        svc_verify_health() { svc_status "$1"; }
+        _commit_inner() { st_persist; }
+        _web_hook_available() { :; }
+        _web_prepare_binary() { :; }
+        port_mgr_in_use() { [[ $1 != 8443 && $1 != 80 ]]; }
+        acme_issue_http01_to_state() {
+            [[ $1 == web && $2 == site.example.com ]] || return 1
+            st_set '.web.domain=$domain | .web.acme_method="http01"' --arg domain "$2"
+        }
+        _reality_site_probe() { [[ $1 == site.example.com && $2 == 8443 ]] && svc_status "$_SVC_WEB"; }
+        _backup_local
+        prompt() { read -r "$2"; }
+        _reality_site_menu 1 <<< $'4\nsite.example.com\n8443\nuser@domain.test\nn'
+        [[ ! -e "$_WEB_CONF" && -z $(st_get '.web') ]]
+        _reality_site_menu 1 <<< $'4\nsite.example.com\n8443\nuser@domain.test\ny'
+        _web_owned site.example.com 8443
+        [[ $(st_get '.reality.site_port') == 8443 && $(st_get '.web.port') == 8443 ]]
+        if _restore_local_read || _reality_site_apply 1 other.example.com ""; then exit 1; fi
+        _backup_local
+        svc_exec() { [[ $1 == status ]] && svc_status "$2"; }
+        _commit_inner() { st_persist && touch "$TMPDIR/attempted"; return 1; }
+        if _transaction_run remove _web_remove; then exit 1; fi
+        [[ -f "$TMPDIR/attempted" && $(st_get '.web.port') == 8443 ]]
+        _web_owned site.example.com 8443
+        svc_status "$_SVC_WEB"
+        [[ $(svc_enabled_state "$_SVC_WEB") == enabled ]]
+        _commit_inner() { st_persist; }
+        _transaction_run remove _web_remove
+        [[ ! -e "$_WEB_CONF" && ! -e "$_SVC_OPENRC_DIR/$_SVC_WEB" ]]
+        [[ $(st_get '.reality.pvk') == fixture && -z $(st_get '.web') && -z $(st_get '.reality.site_port') ]]
+        if _restore_local_read; then exit 1; fi
+    ''', timeout=45)
+
+
+def test_managed_web_renewal_restarts_only_owned_active_site():
+    run_bash(r'''
+        source ./xray_2go.sh
+        set -e
+        st_init
+        _renew_domain=site.example.com
+        _register=0
+        _TXN_PRE_XRAY_ACTIVE=0
+        _cert_artifacts=("$_CERT_DIR/$_renew_domain/fullchain.pem" "$_CERT_DIR/$_renew_domain/privkey.pem")
+        st_set '.web={domain:$d,port:8443,acme_method:"http01",cert:$c,key:$k} | .reality.sni=$d | .reality.site_port=8443' \
+            --arg d "$_renew_domain" --arg c "${_cert_artifacts[0]}" --arg k "${_cert_artifacts[1]}"
+        st_persist
+        _renew_certificate_check
+        _web_snapshot() { _TXN_WEB_ACTIVE=$active; }
+        _cert_publish_pair() { echo publish >> "$TMPDIR/events"; }
+        svc_exec_mut() { echo "$*" >> "$TMPDIR/events"; }
+        svc_verify_health() { [[ $1 == "$_SVC_WEB" ]]; }
+        _reality_site_check() { echo check >> "$TMPDIR/events"; }
+        active=0
+        _renew_certificate_apply
+        active=1
+        _renew_certificate_apply
+        [[ $(cat "$TMPDIR/events") == $'publish\npublish\nrestart xray2go-web\ncheck' ]]
+    ''')
+
+
+def test_managed_web_uninstall_checks_files_and_resumes():
+    run_bash(r'''
+        source ./xray_2go.sh
+        set -e
+        _G_INIT_SYS=openrc
+        rc-service() { return 1; }
+        _svc_stop_and_disable() { echo "$1" >> "$TMPDIR/stops"; }
+        fw_force_cleanup() { :; }
+        lifecycle_rollback_sysctl() { :; }
+        lifecycle_rollback_hosts() { :; }
+        st_init
+        st_set '.web={domain:"site.example.com",port:8443}'
+        st_persist
+        mkdir -p "$_SVC_OPENRC_DIR"
+        _svc_tpl_web_openrc > "$_SVC_OPENRC_DIR/$_SVC_WEB"
+        echo custom > "$_WEB_CONF"
+        if _module_xray_uninstall_locked; then exit 1; fi
+        [[ -e "$STATE_FILE" && -e "$_WEB_CONF" && ! -e "$TMPDIR/stops" ]]
+        _web_config site.example.com 8443 > "$_WEB_CONF"
+        rm() {
+            if [[ $* == *"$_WEB_CONF"* ]]; then return 1; fi
+            command rm "$@"
+        }
+        if _module_xray_uninstall_locked; then exit 1; fi
+        [[ -e "$STATE_FILE" && -e "$_UNINSTALL_PENDING" && ! -e "$_SVC_OPENRC_DIR/$_SVC_WEB" ]]
+        unset -f rm
+        _module_xray_uninstall_locked
+        [[ ! -e "$STATE_FILE" && ! -e "$_WEB_CONF" && ! -e "$_UNINSTALL_PENDING" ]]
+        [[ $(cat "$TMPDIR/stops") == "$_SVC_WEB" ]]
+    ''', timeout=35)
+
+
+def test_managed_web_failed_issuance_keeps_destination_unused():
+    run_bash(r'''
+        source ./xray_2go.sh
+        set -e
+        st_init
+        port_mgr_in_use() { return 1; }
+        acme_install() { :; }
+        acme_issue_with_ca_fallback() { touch "$TMPDIR/attempt"; return 1; }
+        if acme_issue_http01_to_state web site.example.com user@domain.test; then exit 1; fi
+        [[ -f "$TMPDIR/attempt" && ! -e "$_CERT_DIR/site.example.com" ]]
+    ''')
+
+
+def test_reality_site_shared_targets_and_private_port():
+    run_bash(r'''
+        source ./xray_2go.sh
+        set -e
+        st_init
+        plugin_refresh_runtime
+        st_set '.argo.protocol="xhttp" | .argo.domain="tunnel.example.com" |
+            .argo.xhttp.split={"port":28443} | .reality.enabled=true |
+            .reality.sni="site.example.com" | .reality.pvk="fixture" | .reality.sid="0123456789abcdef"'
+        check_targets() {
+            config_build_inbounds | jq -e --arg t "$1" '
+              [.[] | .streamSettings.realitySettings | objects] |
+              length==2 and all(.[]; (.target // .dest)==$t and .serverNames==["site.example.com"])' >/dev/null
+        }
+        check_targets site.example.com:443
+        st_set '.reality.site_port=8443'
+        for net in tcp xhttp; do
+            st_set '.reality.network=$n' --arg n "$net"
+            check_targets 127.0.0.1:8443
+        done
+        rules=$(fw_desired_rules)
+        grep -qx 28443/tcp <<< "$rules"
+        if grep -qx 8443/tcp <<< "$rules"; then exit 1; fi
+        for value in '0' '65536' '1.5' '"8443"' 'false'; do
+            st_set '.reality.site_port=$p' --argjson p "$value"
+            if _reality_site_port >/dev/null 2>&1; then exit 1; fi
+        done
+        for value in 443 28443 18888; do
+            st_set '.reality.site_port=$p' --argjson p "$value"
+            if config_build_inbounds >/dev/null 2>&1; then exit 1; fi
+        done
+    ''', timeout=55)
+
+
+def test_reality_site_legacy_restore_clears_port():
+    run_bash(r'''
+        source ./xray_2go.sh
+        set -e
+        mkdir -p "$WORK_DIR"
+        st_init
+        st_persist
+        _backup_local
+        st_set '.reality.site_port=8443 | .reality.sni="site.example.com"'
+        _restore_local_read
+        jq -e '.reality | has("site_port") | not' <<< "$_G_STATE"
+        before=$_G_STATE
+        jq '.state.reality.site_port=8443 | del(.state.reality.sni)' "$_LOCAL_BACKUP" > "$TMPDIR/bad"
+        cat "$TMPDIR/bad" > "$_LOCAL_BACKUP"
+        if _restore_local_read; then exit 1; fi
+        [[ $_G_STATE == "$before" ]]
+    ''')
+
+
+def test_reality_site_https_probe_is_local_and_redacted():
+    out = run_bash(r'''
+        source ./xray_2go.sh
+        set -e
+        curl() {
+            [[ $1 == -q && $* == *"--noproxy *"* && $* == *"--tlsv1.3"* &&
+               $* == *"--connect-to site.example.com:443:127.0.0.1:8443"* &&
+               $* == *"https://site.example.com/"* && $* != *"--insecure"* &&
+               $* != *"--location"* ]] || exit 45
+            echo private-token >&2
+            printf '%s' "$response"
+        }
+        response=200
+        _reality_site_probe site.example.com 8443
+        response=503
+        if _reality_site_probe site.example.com 8443; then exit 1; fi
+        curl() { touch "$TMPDIR/unexpected"; }
+        for domain in localhost 127.0.0.1 'a..b' 'a.example/evil' 'user@host.test' $'good.test\nbad'; do
+            if _reality_site_probe "$domain" 8443; then exit 1; fi
+        done
+        [[ ! -e "$TMPDIR/unexpected" ]]
+    ''')
+    assert 'private-token' not in out
+
+
+def test_reality_site_workbench_and_checked_changes():
+    run_bash(r'''
+        source ./xray_2go.sh
+        set -e
+        st_init
+        st_set '.argo.enabled=false | .reality.enabled=true | .reality.pvk="fixture"'
+        _reality_site_probe() { [[ $1 == site.example.com && $2 == 8443 ]]; }
+        prompt() { read -r "$2"; }
+        _pause() { :; }
+        unified_menu_reality install <<< $'5\n2\nsite.example.com\n8443\n0'
+        [[ $(st_get '.reality.site_port') == 8443 && $(st_get '.reality.sni') == site.example.com ]]
+        before=$_G_STATE
+        if install_plan_reality_update_sni <<< bad.example.com; then exit 1; fi
+        [[ $_G_STATE == "$before" ]]
+        if _reality_site_menu 0 <<< $'2\nsite.example.com\n443'; then exit 1; fi
+        [[ $_G_STATE == "$before" ]]
+        _reality_site_menu 0 <<< $'1\n'
+        [[ -z $(st_get '.reality.site_port') && $(st_get '.reality.sni') == addons.mozilla.org ]]
+        [[ $(st_get '.reality.pvk') == fixture ]]
+        _transaction_run() { echo "$2" > "$TMPDIR/txn"; shift; "$@"; }
+        _commit_inner() { echo applied > "$TMPDIR/applied"; }
+        _reality_site_menu 1 <<< $'2\nsite.example.com\n8443'
+        [[ -s $TMPDIR/txn && -s $TMPDIR/applied ]]
+        before=$_G_STATE
+        if module_reality_update_sni <<< expired.example.com; then exit 1; fi
+        [[ $_G_STATE == "$before" ]]
+        _reality_site_probe() { return 1; }
+        if _module_reality_enable_prepare; then exit 1; fi
+    ''')
+
+
+def test_reality_site_doctor_reads_only_the_configured_endpoint():
+    out = run_bash(r'''
+        source ./xray_2go.sh
+        set -e
+        st_init
+        st_set '.reality.enabled=true | .reality.site_port=8443 | .reality.sni="web.example.com"'
+        st_persist
+        cp "$STATE_FILE" "$TMPDIR/before"
+        platform_detect_init() { :; }
+        svc_status() { :; }
+        _doctor_resources() { :; }
+        _xray_upgrade_test_config() { :; }
+        echo '{"inbounds":[]}' > "$CONFIG_FILE"
+        _reality_site_probe() { [[ $1 == web.example.com && $2 == 8443 ]] || exit 44; return "$rc"; }
+        for rc in 0 1 2; do
+            status=0
+            _doctor || status=$?
+            [[ $status == "$rc" ]]
+        done
+        cmp "$STATE_FILE" "$TMPDIR/before"
+    ''')
+    assert '网站正常' in out and '网站异常' in out and '网站未确认' in out
+
+
+def test_reality_site_transaction_rollback_and_uninstall():
+    run_bash(r'''
+        source ./xray_2go.sh
+        set -e
+        st_init
+        st_set '.argo.enabled=false | .reality.enabled=true | .reality.pvk="fixture"'
+        st_persist
+        echo original > "$CONFIG_FILE"
+        svc_status() { return 1; }
+        svc_enabled_state() { printf disabled; }
+        svc_daemon_reload() { :; }
+        prompt() { read -r "$2"; }
+        _reality_site_probe() { [[ $1 == site.example.com && $2 == 8443 ]]; }
+        if _reality_site_menu 0 <<< $'2\nsite.example.com\nkeep'; then exit 1; fi
+        _commit_inner() {
+            [[ $_TXN_ACTIVE == 1 ]] || return 1
+            echo changed > "$CONFIG_FILE"
+            st_persist || return 1
+            touch "$TMPDIR/applied"
+            return 1
+        }
+        if _reality_site_menu 1 <<< $'2\nsite.example.com\n8443'; then exit 1; fi
+        [[ -e "$TMPDIR/applied" && $(cat "$CONFIG_FILE") == original ]]
+        [[ $(st_get '.reality.sni') == addons.mozilla.org && -z $(st_get '.reality.site_port') ]]
+        jq -e '.reality.pvk=="fixture" and (.reality|has("site_port")|not)' "$STATE_FILE"
+        _commit_inner() { st_persist; }
+        _reality_site_menu 1 <<< $'2\nsite.example.com\n8443'
+        _backup_local
+        _reality_site_menu 1 <<< '1'
+        _restore_local_read
+        [[ $(st_get '.reality.site_port') == 8443 ]]
+        _module_disable_commit() { st_persist; }
+        module_reality_uninstall
+        [[ $(st_get '.reality.sni') == addons.mozilla.org && -z $(st_get '.reality.site_port') ]]
+    ''')
+
+
 def test_argo_xhttp_profiles_and_shared_reality_inbound():
     out = run_bash(r'''
         source ./xray_2go.sh

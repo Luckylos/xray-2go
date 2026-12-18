@@ -67,6 +67,12 @@ readonly _ACME_ENV_FILE="${WORK_DIR}/.acme_env"
 readonly _CERT_DIR="${WORK_DIR}/certs"
 
 readonly _SVC_XRAY="xray2go"
+readonly _SVC_WEB="xray2go-web"
+readonly _WEB_BIN="${_X2G_ROOT}/usr/sbin/nginx"
+readonly _WEB_PRIVATE="$WORK_DIR/web-nginx"
+readonly _WEB_CONF="$WORK_DIR/web.conf"
+readonly _WEB_RUN="${_X2G_ROOT}/run/$_SVC_WEB"
+_TXN_WEB="" _TXN_WEB_ACTIVE=0 _TXN_WEB_ENABLED=""
 readonly _SVC_TUNNEL="tunnel2go"
 
 readonly _XRAY_MIRRORS=(
@@ -1294,6 +1300,13 @@ _plugin_snapshot_rebuild() {
         log_error "UUID 格式异常，拒绝生成插件快照: ${_uuid_check}"
         return 1
     fi
+    # 内部网站只参与 TCP 冲突检查，不向防火墙申报，也不要求它空闲。
+    local _site
+    _site=$(_reality_site_port) || return 1
+    if [ -n "$_site" ] && [ "$(st_get '.reality.enabled')" = true ]; then
+        _reality_site_domain "$(st_get '.reality.sni')" || return 1
+        _used_wild_ports["$_site/tcp"]=1
+    fi
     _PLUGIN_SNAPSHOT_PORTS=""
 
     for _name in "${_PLUGIN_REGISTRY[@]}"; do
@@ -1611,17 +1624,55 @@ _xhttp_link_from_outbound() {
     ' <<< "${2}"
 }
 
+# 缺少 site_port 的历史配置仍按 SNI 选择第三方网站。只接受本机 TCP 端口。
+_reality_site_port() {
+    [[ $_G_STATE == *'"site_port"'* ]] || return 0
+    jq -er '.reality | if has("site_port") then
+        .site_port | select(type=="number" and floor==. and .>=1 and .<=65535)
+        else "" end' <<< "$_G_STATE" || { log_error "Reality 网站端口无效"; return 1; }
+}
+
+_reality_target() {
+    local _site
+    _site=$(_reality_site_port) || return 1
+    if [ -n "$_site" ]; then
+        printf '127.0.0.1:%s' "$_site"
+    else
+        printf '%s:443' "$1"
+    fi
+}
+
+_reality_site_domain() {
+    local _label='[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?'
+    [[ ${#1} -le 253 && $1 =~ ^($_label\.)+$_label$ && $1 =~ \.[a-zA-Z][^.]*$ ]] ||
+        { log_error "请填写有效的 HTTPS 网站域名"; return 1; }
+}
+
+_reality_site_probe() {
+    local _domain="$1" _port="$2" _code
+    _reality_site_domain "$_domain" || return 1
+    [[ $_port =~ ^[1-9][0-9]{0,4}$ && $_port -le 65535 ]] || return 1
+    command -v curl >/dev/null 2>&1 || { log_warn "缺少 curl，无法确认本机 HTTPS 网站"; return 2; }
+    # 保留外部 Host 和 SNI，不使用代理、用户 curl 配置、重定向或不安全证书选项。
+    _code=$(curl -q --noproxy '*' --connect-to "$_domain:443:127.0.0.1:$_port" \
+        --tlsv1.3 --connect-timeout 3 --max-time 6 -s -o /dev/null -w '%{http_code}' \
+        "https://$_domain/" 2>/dev/null) && [[ $_code =~ ^[23][0-9]{2}$ ]] ||
+        { log_error "本机网站检查失败，请检查 HTTPS 端口、TLS 1.3、证书链和首页状态"; return 1; }
+}
+
 _argo_xhttp_split_inbound() {
-    local _private
+    local _private _target _sni
     _private=$(st_get '.reality.pvk')
     [ -n "${_private}" ] && [ "${_private}" != null ] || return 0
-    jq -n --argjson port "$(st_get '.argo.xhttp.split.port')" \
+    _sni=$(st_get '.reality.sni')
+    _target=$(_reality_target "$_sni") || return 1
+    jq -n --arg target "$_target" --argjson port "$(st_get '.argo.xhttp.split.port')" \
         --arg dest "127.0.0.1:$(port_of argo)" --arg uuid "$(st_get '.uuid')" \
-        --arg sni "$(st_get '.reality.sni')" --arg private "${_private}" --arg sid "$(st_get '.reality.sid')" '
+        --arg sni "$_sni" --arg private "${_private}" --arg sid "$(st_get '.reality.sid')" '
         {listen:"::",port:$port,protocol:"vless",
          settings:{clients:[{id:$uuid}],decryption:"none",fallbacks:[{dest:$dest,xver:0}]},
          streamSettings:{network:"raw",security:"reality",
-             realitySettings:{target:($sni+":443"),serverNames:[$sni],privateKey:$private,shortIds:[$sid]}}}'
+             realitySettings:{target:$target,serverNames:[$sni],privateKey:$private,shortIds:[$sid]}}}'
 }
 
 _plugin_write_argo() {
@@ -1826,9 +1877,10 @@ _plg_reality_inbound() {
     if [ -z "${_pvk:-}" ] || [ "${_pvk}" = "null" ]; then
         log_warn "Reality 密钥未就绪，已跳过"; return 0
     fi
-    local _port _sni _sid _net _uuid _mode _extra
+    local _port _sni _sid _net _uuid _mode _extra _target
     _port=$(port_of reality)
     _sni=$(st_get '.reality.sni')
+    _target=$(_reality_target "$_sni") || return 1
     _sid=$(st_get '.reality.sid')
     _net=$(st_get '.reality.network'); _net="${_net:-tcp}"
     _uuid=$(st_get '.uuid')
@@ -1837,21 +1889,21 @@ _plg_reality_inbound() {
             _mode=$(st_get '.reality.xhttp.mode // "stream-one"') || return 1
             _extra=$(_xhttp_server_extra reality) || return 1
             jq -n --argjson port "${_port}" --arg uuid "${_uuid}" \
-                   --arg sni "${_sni}" --arg pvk "${_pvk}" --arg sid "${_sid}" \
+                   --arg target "$_target" --arg sni "$_sni" --arg pvk "${_pvk}" --arg sid "${_sid}" \
                    --arg mode "${_mode}" --argjson x "${_extra}" '{
                 port:$port, listen:"::", protocol:"vless",
                 settings:{clients:[{id:$uuid}], decryption:"none"},
                 streamSettings:{network:"xhttp", security:"reality",
-                    realitySettings:{dest:($sni+":443"),
+                    realitySettings:{dest:$target,
                         serverNames:[$sni], privateKey:$pvk, shortIds:[$sid]},
                     xhttpSettings:($x + {path:"/", mode:$mode})}}' ;;
         *)
             jq -n --argjson port "${_port}" --arg uuid "${_uuid}" \
-                   --arg sni "${_sni}" --arg pvk "${_pvk}" --arg sid "${_sid}" '{
+                   --arg target "$_target" --arg sni "$_sni" --arg pvk "${_pvk}" --arg sid "${_sid}" '{
                 port:$port, listen:"::", protocol:"vless",
                 settings:{clients:[{id:$uuid, flow:"xtls-rprx-vision"}], decryption:"none"},
                 streamSettings:{network:"tcp", security:"reality",
-                    realitySettings:{dest:($sni+":443"),
+                    realitySettings:{dest:$target,
                         serverNames:[$sni], privateKey:$pvk, shortIds:[$sid]}}}' ;;
     esac
 }
@@ -2991,6 +3043,191 @@ svc_reload_xray() {
 
 # ── 服务单元模板 ──────────────────────────────────────────────────────────────
 
+# Debian 的安装脚本可能启用默认 80 站点。仅从已签名索引指定的包提取程序。
+_web_deb_binary() (
+    local _out="$1" _dir _version _sum _actual
+    _dir=$(mktemp -d "$WORK_DIR/.nginx.XXXXXX") || return 1
+    trap 'rm -rf -- "$_dir"' EXIT
+    cd "$_dir" || return 1
+    _version=$(LC_ALL=C apt-cache policy nginx | awk '$1=="Candidate:" {print $2}') || return 1
+    [[ $_version =~ ^[0-9][a-zA-Z0-9.:+~-]*$ ]] || return 1
+    _sum=$(apt-cache show "nginx=$_version" | awk '/^SHA256: / {print $2; exit}') || return 1
+    [[ $_sum =~ ^[a-f0-9]{64}$ ]] && apt-get download "nginx=$_version" || return 1
+    set -- ./*.deb
+    [ "$#" = 1 ] && _actual=$(sha256sum "$1") && [ "${_actual%% *}" = "$_sum" ] || return 1
+    dpkg-deb -x "$1" extracted && [ ! -L extracted/usr/sbin/nginx ] &&
+        [ -f extracted/usr/sbin/nginx ] && extracted/usr/sbin/nginx -v &&
+        mv -T -- extracted/usr/sbin/nginx "$_out"
+)
+
+_web_binary_snapshot() {
+    _transaction_snapshot_file "$_WEB_PRIVATE" "${#_TXN_ARTIFACT_PATHS[@]}" || return 1
+    _TXN_ARTIFACT_PATHS+=("$_WEB_PRIVATE")
+}
+
+_web_prepare_binary() {
+    local _sum
+    if [ -e "$_WEB_PRIVATE" ] || [ -L "$_WEB_PRIVATE" ]; then
+        log_error "发现未确认归属的独立 Nginx 程序"; return 1
+    fi
+    if [ ! -x "$_WEB_BIN" ]; then
+        if command -v apt-get >/dev/null; then
+            _web_binary_snapshot && _web_deb_binary "$_WEB_PRIVATE" || {
+                log_error "提取 Nginx 失败，请检查软件源、软件包结构和动态库，或预装 Nginx"; return 1;
+            }
+            _sum=$(sha256sum "$_WEB_PRIVATE") || return 1
+            st_set '.web.sha256=$sum' --arg sum "${_sum%% *}" || return 1
+        else
+            platform_pkg_require nginx "$_WEB_BIN" || return 1
+        fi
+    fi
+    return 0
+}
+
+_web_binary_owned() {
+    local _sum
+    _sum=$(st_get '.web.sha256')
+    if [ -z "$_sum" ]; then
+        [ ! -e "$_WEB_PRIVATE" ] && [ ! -L "$_WEB_PRIVATE" ]
+    else
+        [[ $_sum =~ ^[0-9a-f]{64}$ ]] && [ -f "$_WEB_PRIVATE" ] && [ ! -L "$_WEB_PRIVATE" ] &&
+            [ "$(stat -c '%u:%h' "$_WEB_PRIVATE")" = "$EUID:1" ] &&
+            [ "$(sha256sum "$_WEB_PRIVATE")" = "$_sum  $_WEB_PRIVATE" ]
+    fi
+}
+
+# 独立实例只使用自己的配置、PID 和临时目录。静态首页内联，不映射磁盘目录。
+_web_config() {
+    local _domain="$1" _port="$2"
+    _reality_site_domain "$_domain" || return 1
+    [[ $_port =~ ^[1-9][0-9]{0,4}$ && $_port -le 65535 ]] || return 1
+    cat <<NGINX
+daemon off;
+worker_processes 1;
+pid $_WEB_RUN/nginx.pid;
+error_log stderr warn;
+events { worker_connections 256; }
+http {
+    access_log off;
+    server_tokens off;
+    client_body_temp_path $_WEB_RUN/body;
+    proxy_temp_path $_WEB_RUN/proxy;
+    fastcgi_temp_path $_WEB_RUN/fastcgi;
+    uwsgi_temp_path $_WEB_RUN/uwsgi;
+    scgi_temp_path $_WEB_RUN/scgi;
+    server {
+        listen 127.0.0.1:$_port ssl;
+        server_name $_domain;
+        ssl_protocols TLSv1.3;
+        ssl_certificate $_CERT_DIR/$_domain/fullchain.pem;
+        ssl_certificate_key $_CERT_DIR/$_domain/privkey.pem;
+        default_type text/html;
+        location = / { return 200 '<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>$_domain</title><main><h1>$_domain</h1><p>This site is online.</p></main></html>'; }
+        location / { return 404; }
+    }
+}
+NGINX
+}
+
+_svc_tpl_web_systemd() {
+    local _bin="$_WEB_BIN"
+    if [ -e "$_WEB_PRIVATE" ]; then _bin=$_WEB_PRIVATE; fi
+    cat <<UNIT
+[Unit]
+Description=Xray2go HTTPS site
+After=network.target
+[Service]
+Type=simple
+RuntimeDirectory=$_SVC_WEB
+RuntimeDirectoryMode=0700
+ExecStartPre=$_bin -p $_WEB_RUN/ -c $_WEB_CONF -e stderr -t
+ExecStart=$_bin -p $_WEB_RUN/ -c $_WEB_CONF -e stderr
+Restart=on-failure
+RestartSec=5
+[Install]
+WantedBy=multi-user.target
+UNIT
+}
+
+_svc_tpl_web_openrc() {
+    local _bin="$_WEB_BIN"
+    if [ -e "$_WEB_PRIVATE" ]; then _bin=$_WEB_PRIVATE; fi
+    cat <<UNIT
+#!/sbin/openrc-run
+description="Xray2go HTTPS site"
+command="$_bin"
+command_args="-p $_WEB_RUN/ -c $_WEB_CONF -e stderr"
+supervisor=supervise-daemon
+respawn_delay=5
+respawn_max=2
+respawn_period=600
+depend() { need net; }
+start_pre() {
+    checkpath -d -m 0700 -o root:root "$_WEB_RUN" &&
+        "$_bin" -p "$_WEB_RUN/" -c "$_WEB_CONF" -e stderr -t
+}
+UNIT
+}
+
+_web_owned() {
+    _web_config_owned "$@" && _uninstall_service_is_managed "$_SVC_WEB"
+}
+
+_web_config_owned() {
+    local _text
+    [ -f "$_WEB_CONF" ] && [ ! -L "$_WEB_CONF" ] &&
+        [ "$(stat -c '%u:%h' "$_WEB_CONF")" = "$EUID:1" ] || return 1
+    _web_binary_owned && _text=$(_web_config "$1" "$2") || return 1
+    printf '%s\n' "$_text" | cmp -s - "$_WEB_CONF"
+}
+
+_web_unit() {
+    if is_systemd; then printf '%s' "$_SVC_SYSTEMD_DIR/$_SVC_WEB.service"
+    elif is_openrc; then printf '%s' "$_SVC_OPENRC_DIR/$_SVC_WEB"
+    else return 1; fi
+}
+
+# 仅在触及本站时扩展事务。先核对归属，再将文件加入现有恢复清单。
+_web_snapshot() {
+    local _mode="$1" _path _unit _rc=0
+    [ "$_TXN_ACTIVE" = 1 ] && [ -z "$_TXN_WEB" ] && _unit=$(_web_unit) || return 1
+    if [ "$_mode" = create ]; then
+        [ ! -L "$_WEB_RUN" ] || return 1
+        if [ -e "$_WEB_RUN" ]; then
+            [ -d "$_WEB_RUN" ] && [ "$(stat -c '%u:%a' "$_WEB_RUN")" = "$EUID:700" ] || return 1
+        fi
+        [ ! -e "$_WEB_CONF" ] && [ ! -L "$_WEB_CONF" ] &&
+            [ ! -e "$_unit" ] && [ ! -L "$_unit" ] || return 1
+        _uninstall_service_is_managed "$_SVC_WEB" || _rc=$?
+        [ "$_rc" = 2 ] || return 1
+    else
+        _web_owned "$(st_get '.web.domain')" "$(st_get '.web.port')" || {
+            log_error "网站模板或服务归属无法确认，已保留"; return 1;
+        }
+    fi
+    _TXN_WEB_ACTIVE=$(_transaction_service_snapshot svc_status "$_SVC_WEB")
+    _TXN_WEB_ENABLED=$(_transaction_enablement_snapshot "$_SVC_WEB")
+    [[ $_TXN_WEB_ACTIVE != 2 && $_TXN_WEB_ENABLED != unknown ]] || return 1
+    if [ "$_mode" = create ]; then
+        [[ $_TXN_WEB_ACTIVE == 0 && ( $_TXN_WEB_ENABLED == disabled || $_TXN_WEB_ENABLED == 00:absent ) ]] || return 1
+    fi
+    for _path in "$_WEB_CONF" "$_unit"; do
+        _transaction_snapshot_file "$_path" "${#_TXN_ARTIFACT_PATHS[@]}" || return 1
+        _TXN_ARTIFACT_PATHS+=("$_path")
+    done
+    _TXN_WEB=$_mode
+}
+
+_web_start() {
+    local _unit _template _text
+    _unit=$(_web_unit) && _template=$("_svc_tpl_web_$_G_INIT_SYS") &&
+        _text=$(_web_config "$1" "$2") || return 1
+    atomic_write "$_WEB_CONF" "$_text"$'\n' && _svc_write_file "$_unit" "$_template" || return 1
+    if is_openrc; then chmod 755 "$_unit" || return 1
+    else chmod 644 "$_unit" && svc_reload_daemon || return 1; fi
+    _web_owned "$1" "$2" && svc_enable_start_verify "$_SVC_WEB" 6
+}
+
 _svc_tpl_xray_systemd() {
     printf '[Unit]\nDescription=Xray2go Service\nDocumentation=https://github.com/XTLS/Xray-core\nAfter=network.target nss-lookup.target\nWants=network-online.target\n\n[Service]\nType=simple\nNoNewPrivileges=yes\nPrivateTmp=yes\nProtectHome=yes\nProtectSystem=full\nReadWritePaths=%s\nExecStart=%s run -c %s\nRestart=always\nRestartSec=3\nRestartPreventExitStatus=23\nLimitNOFILE=1048576\nStandardOutput=journal\nStandardError=journal\n\n[Install]\nWantedBy=multi-user.target\n' \
         "${WORK_DIR}" "${XRAY_BIN}" "${CONFIG_FILE}"
@@ -3474,7 +3711,7 @@ _svc_systemd_wants_ours() {
 _svc_systemd_enablement_snapshot() {
     local _name="$1" _expected="${2:-}" _bits='' _unit="$1.service" _fragment _presence=absent
     local _base _path _dir _evidence _aggregate _predicted=disabled
-    case "${_name}" in "${_SVC_XRAY}"|"${_SVC_TUNNEL}") ;; *) return 1 ;; esac
+    case "${_name}" in "${_SVC_XRAY}"|"${_SVC_TUNNEL}"|"$_SVC_WEB") ;; *) return 1 ;; esac
     for _base in "${_X2G_ROOT}/etc" "${_X2G_ROOT}/run"; do
         for _dir in "${_base}" "${_base}/systemd" "${_base}/systemd/system" "${_base}/systemd/system/multi-user.target.wants"; do
             [ ! -L "${_dir}" ] || return 1
@@ -3641,6 +3878,13 @@ _transaction_rollback() {
     fi
     _fw_restore_managed_snapshot "${_FW_PORTS_FILE}" || _failed=1
     if [ "${_install_hosts_pending:-0}" -eq 1 ]; then lifecycle_rollback_hosts || _failed=1; fi
+    if [ "$_TXN_WEB" = create ]; then
+        local _unit
+        _unit=$(_web_unit) || return 1
+        if [ -e "$_unit" ]; then
+            _uninstall_service_is_managed "$_SVC_WEB" && _svc_stop_and_disable "$_SVC_WEB" || _keep_service_files=1
+        fi
+    fi
     # Keep the current init scripts and config until both stop and boot enablement are confirmed.
     [ "${_keep_service_files}" -eq 0 ] || return 1
     # A signal during file restoration must not re-check a script we have since removed.
@@ -3668,12 +3912,16 @@ _transaction_rollback() {
     else
         _failed=1
     fi
+    if [ -n "$_TXN_WEB" ] && [ "$_TXN_WEB" != create ]; then
+        _transaction_restore_service "$_SVC_WEB" "$_TXN_WEB_ACTIVE" "$_TXN_WEB_ENABLED" 1 || _failed=1
+    fi
     _transaction_restore_service "${_SVC_XRAY}" "${_TXN_PRE_XRAY_ACTIVE}" "${_TXN_PRE_XRAY_ENABLED}" "${_reload}" || _failed=1
     _transaction_restore_service "${_SVC_TUNNEL}" "${_TXN_PRE_TUNNEL_ACTIVE}" "${_TXN_PRE_TUNNEL_ENABLED}" "${_TXN_TUNNEL_RESTART_ATTEMPTED}" || _failed=1
     [ "${_failed}" -eq 0 ]
 }
 
 _transaction_end() {
+    _TXN_WEB=""
     local _keep_snapshot="$1"
     _TXN_ACTIVE=0
     if [ "${_keep_snapshot}" -eq 1 ]; then
@@ -3899,6 +4147,7 @@ module_ff_disable() {
 }
 
 _module_reality_enable_prepare() {
+    _reality_site_check || return 1
     local _pvk
     _pvk=$(st_get '.reality.pvk')
     if [ -z "${_pvk:-}" ] || [ "${_pvk}" = "null" ]; then
@@ -4137,8 +4386,18 @@ module_ff_uninstall() {
 }
 
 module_reality_uninstall() {
-    _module_disable_transaction Reality st_set '.reality.enabled = false | .reality.pbk = null | .reality.pvk = null | .reality.sid = null | del(.reality.xhttp)' || return 1
+    local _default_sni
+    _default_sni=$(jq -r '.reality.sni' <<< "$_STATE_DEFAULT") || return 1
+    _module_disable_transaction Reality _reality_uninstall_prepare "$_default_sni" || return 1
     log_ok "Reality 已卸载"
+}
+
+_reality_uninstall_prepare() {
+    local _default_sni="$1"
+    _web_detach || return 1
+    st_set '.reality.enabled = false | .reality.pbk = null | .reality.pvk = null | .reality.sid = null |
+        (if .reality | has("site_port") then .reality.sni = $s else . end) |
+        del(.reality.xhttp,.reality.site_port)' --arg s "$_default_sni"
 }
 
 _module_vltcp_uninstall_prepare() {
@@ -4565,16 +4824,175 @@ module_ff_update_host_or_path() {
     fi
 }
 
+_web_hook_available() {
+    _cert_hook_available && grep -Fqx '_web_create() {' "$SELF_DEST"
+}
+
+_web_create_check() {
+    local _rc=0 _path _affected
+    [ "$(st_get '.reality.enabled')" = true ] && [ -z "$(st_get '.web')" ] ||
+        { log_error "请先启用 Reality，已有托管站需先移除"; return 1; }
+    _web_hook_available ||
+        { log_error "请先安装支持网站续期的当前版本管理脚本"; return 1; }
+    [ "$_web_port" != "$(port_of reality)" ] && [ "$_web_port" != 80 ] || return 1
+    port_mgr_in_use "$_web_port" || _rc=$?
+    [ "$_rc" = 1 ] && _acme_check_http01_port ||
+        { log_error "无法确认网站端口和 HTTP-01 端口可用"; return 1; }
+    [ ! -L "$_CERT_DIR" ] && [ ! -L "$_CERT_DIR/$_web_domain" ] || return 1
+    for _path in "${_cert_artifacts[@]}"; do _cert_check_destination "$_path" || return 1; done
+    # 不覆盖已有站点的签发配置、回调或其他入站的证书。
+    jq -e --arg d "$_web_domain" 'all(.vlquic,.cforigin; .domain != $d)' <<< "$_G_STATE" >/dev/null &&
+        _affected=$(_cert_affected_inbounds '' 0) && [ -z "$_affected" ] ||
+        { log_error "此域名或证书路径已用于其他入站，请选择独立域名"; return 1; }
+    if ! jq -e --arg d "$_web_domain" '._managed_cert_domains // [] | index($d)!=null' <<< "$_G_STATE" >/dev/null; then
+        for _path in "$_CERT_DIR/$_web_domain" "$HOME/.acme.sh/${_web_domain}_ecc" "$HOME/.acme.sh/xray2go-$_web_domain"; do
+            [ ! -e "$_path" ] && [ ! -L "$_path" ] || { log_error "已有同域名证书目录，请复用已有网站或选择其他域名"; return 1; }
+        done
+    fi
+}
+
+_web_create_apply() {
+    _web_snapshot create || { log_error "网站服务或配置已存在，或无法确认归属"; return 1; }
+    st_set '.web={port:$p} | .reality.site_port=$p | .reality.sni=$d' \
+        --argjson p "$_web_port" --arg d "$_web_domain" || return 1
+    _plugin_snapshot_rebuild || return 1
+    _web_prepare_binary && acme_issue_http01_to_state web "$_web_domain" "$_web_email" || return 1
+    _web_start "$_web_domain" "$_web_port" && _reality_site_check && _commit_inner || return 1
+    log_ok "托管网站已启用，请重新导入 Reality 和相关分离上行节点"
+    _cert_schedule_status http01 || log_warn "请检查 acme.sh 续期调度"
+}
+
+_web_create() {
+    local _web_domain="$1" _web_port="$2" _web_email="$3"
+    _reality_site_domain "$1" && [[ $2 =~ ^[1-9][0-9]{0,4}$ && $2 -le 65535 ]] || return 1
+    local -a _cert_artifacts=("$_CERT_DIR/$1/fullchain.pem" "$_CERT_DIR/$1/privkey.pem")
+    _transaction_run '创建托管网站' --check _web_create_check _web_create_apply
+}
+
+_web_detach() {
+    [ -n "$(st_get '.web')" ] || return 0
+    _web_snapshot remove || return 1
+    if [ -n "$(st_get '.web.sha256')" ]; then _web_binary_snapshot || return 1; fi
+    _svc_stop_and_disable "$_SVC_WEB" &&
+        _web_owned "$(st_get '.web.domain')" "$(st_get '.web.port')" &&
+        _svc_remove_units "$_SVC_WEB" || return 1
+    rm -f -- "$_WEB_CONF" || return 1
+    if [ -n "$(st_get '.web.sha256')" ]; then rm -f -- "$_WEB_PRIVATE" || return 1; fi
+    st_set 'del(.web)'
+}
+
+_web_remove() {
+    local _default
+    [ -n "$(st_get '.web')" ] && _web_detach || return 1
+    _default=$(jq -r '.reality.sni' <<< "$_STATE_DEFAULT") || return 1
+    _reality_site_apply 1 "$_default" ""
+}
+
+_web_prompt() {
+    local _domain _port _email _yes
+    if [ "$1" = 5 ]; then
+        prompt '移除托管网站并恢复第三方目标？保留证书及 ACME 记录 (y/N): ' _yes || return 0
+        [[ $_yes == [Yy] ]] || return 0
+        _transaction_run '移除托管网站' _web_remove
+        return $?
+    fi
+    log_info "域名须直连本机，签发和续期时公网 TCP/80 须可达且空闲。"
+    prompt '网站域名（留空取消）: ' _domain && [ -n "$_domain" ] || return 0
+    _reality_site_domain "$_domain" || return 1
+    prompt '本机 HTTPS 端口（默认 8443）: ' _port || return 0
+    _cert_prompt_email 'ACME 邮箱' _email || return 0
+    log_warn "将按需获取 Nginx、acme.sh 及依赖，向 CA 提交域名和邮箱并创建开机服务。软件包及签发记录不会随事务回滚。"
+    prompt '确认创建网站并切换 Reality？(y/N): ' _yes || return 0
+    [[ $_yes == [Yy] ]] || return 0
+    _web_create "${_domain,,}" "${_port:-8443}" "$_email"
+}
+
+_reality_site_check() {
+    local _site
+    _site=$(_reality_site_port) || return 1
+    [ -n "$_site" ] || return 0
+    if [ "$_site" = "$(port_of reality)" ] ||
+       { _argo_xhttp_split_active && [ "$_site" = "$(st_get '.argo.xhttp.split.port')" ]; }; then
+        log_error "网站不能指向 Reality 或分离上行自身的监听端口"
+        return 1
+    fi
+    _reality_site_probe "$(st_get '.reality.sni')" "$_site"
+}
+
+_reality_site_apply() {
+    local _runtime="$1" _domain="$2" _site="${3-}" _before="$_G_STATE"
+    if [ -n "$(st_get '.web')" ]; then
+        log_error "请先使用网站菜单 5 移除托管站，再修改域名或目标"; return 1
+    fi
+    # 单独改 SNI 时在锁内沿用最新端口。显式空端口表示恢复第三方模式。
+    if [ "$#" = 2 ]; then _site=$(_reality_site_port) || return 1; fi
+    if [ -n "$_site" ]; then
+        [[ $_site =~ ^[1-9][0-9]{0,4}$ && $_site -le 65535 ]] || { log_error "网站端口无效"; return 1; }
+        st_set '.reality.sni=$s | .reality.site_port=$p' --arg s "$_domain" --argjson p "$_site" || return 1
+        _reality_site_check || { _G_STATE=$_before; return 1; }
+    else
+        val_domain "$_domain" >/dev/null || return 1
+        st_set '.reality.sni=$s | del(.reality.site_port)' --arg s "$_domain" || return 1
+    fi
+    if [ "$_runtime" = 1 ]; then
+        if [ "$(st_get '.reality.enabled')" = true ]; then _commit_inner || return 1
+        else st_persist || return 1; fi
+        log_info "如 SNI 已变更，请重新导入 Reality 节点"
+        if _argo_xhttp_split_active; then log_info "Argo XHTTP 分离上行共用 SNI，请同步更新节点"; fi
+    fi
+    log_ok "Reality 网站设置已更新"
+}
+
+_reality_site_menu() {
+    local _runtime="$1" _action _domain _site
+    local _managed
+    _managed=$(st_get '.web.domain')
+    if [ -z "$_managed" ]; then
+        _menu_print_action 1 "使用第三方网站（恢复默认 SNI）"
+        _menu_print_action 2 "复用本机已有 HTTPS 网站（外部管理）"
+    fi
+    _menu_print_action 3 "检查本机网站"
+    if [ "$_runtime" = 1 ]; then
+        if [ -n "$_managed" ]; then _menu_print_action 5 "移除托管站并恢复第三方目标"
+        else _menu_print_action 4 "自动创建 HTTPS 网站（独立 Nginx）"; fi
+    fi
+    _menu_print_back
+    prompt '选择网站操作: ' _action || return 0
+    case $_action in
+        4|5) [ "$_runtime" = 1 ] && _web_prompt "$_action"; return $? ;;
+        1) _domain=$(jq -r '.reality.sni' <<< "$_STATE_DEFAULT") || return 1; _site="" ;;
+        2)
+            log_info "仅连接 127.0.0.1，不修改网站或证书。请确保域名直连本机。"
+            prompt '网站域名（留空取消）: ' _domain || return 0
+            [ -n "$_domain" ] || return 0
+            prompt '本机 HTTPS 端口（默认 8443）: ' _site || return 0
+            _site="${_site:-8443}" ;;
+        3)
+            _site=$(_reality_site_port) || return 1
+            [ -n "$_site" ] || { log_info "当前没有配置本机网站"; return 0; }
+            _reality_site_check && log_ok "本机 HTTPS 网站正常"
+            return $? ;;
+        0|'') return 0 ;;
+        *) log_error "无效选项"; return 1 ;;
+    esac
+    if [ "$_runtime" = 1 ]; then
+        _transaction_run "Reality 网站设置" _reality_site_apply 1 "$_domain" "$_site"
+    else
+        _reality_site_apply 0 "$_domain" "$_site"
+    fi
+}
+
 module_reality_update_sni() {
     local _en _sni _s
     _en=$(st_get '.reality.enabled')
     _sni=$(st_get '.reality.sni')
-    log_info "建议：addons.mozilla.org / www.microsoft.com / www.apple.com"
+    if [[ $_G_STATE == *'"site_port"'* ]]; then log_info "新 SNI 必须匹配本机网站证书"
+    else log_info "第三方 SNI 请勿指向本机；复用本机网站请选择工作台 5"; fi
     prompt "新 SNI（回车保持 ${_sni}）: " _s || return 1
     [ -n "${_s:-}" ] || return 0
     printf '%s' "${_s}" | grep -qE '^[a-zA-Z0-9]([a-zA-Z0-9._-]*[a-zA-Z0-9])?$' \
         || { log_error "SNI 格式不合法"; return 1; }
-    _module_save_fields reality '.reality.sni = $s' --arg s "${_s}" || return 1
+    _transaction_run "Reality SNI" _reality_site_apply 1 "$_s" || return 1
     log_ok "SNI 已更新: ${_s}"
     if [ "${_en}" = "true" ]; then config_print_nodes reality || true; fi
 }
@@ -4719,6 +5137,9 @@ _cert_check_destination() {
 
 _cert_check_impact() {
     local _id _dest _enabled _saved_refs _draft_refs
+    if [ -n "${_cert_domain:-}" ] && [ "$(st_get '.web.domain')" = "$_cert_domain" ]; then
+        log_error "此域名已用于托管网站，请选择独立域名"; return 1
+    fi
     _cert_affected=$(_cert_affected_inbounds "${_cert_target}" 0) || return 1
     if [ "${_cert_approved}" != '*' ]; then
         for _id in ${_cert_affected}; do
@@ -5257,7 +5678,7 @@ _cert_publish_pair() {
 _renew_certificate_check() {
     [ ! -L "$STATE_FILE" ] && _G_STATE=$(_st_read_object "$STATE_FILE") || return 1
     jq -e --arg domain "$_renew_domain" --arg dir "$_CERT_DIR/$_renew_domain" '
-        [.vlquic,.cforigin] | any(.domain==$domain and .cert==($dir+"/fullchain.pem") and
+        [.vlquic,.cforigin,.web] | any(.domain==$domain and .cert==($dir+"/fullchain.pem") and
           .key==($dir+"/privkey.pem") and (.acme_method | IN("http01","dns_cf_key","dns_cf_token")))' \
         <<< "$_G_STATE" >/dev/null || return 1
     [ ! -L "$_CERT_DIR" ] && [ ! -L "$_CERT_DIR/$_renew_domain" ] || return 1
@@ -5269,11 +5690,19 @@ _renew_certificate_apply() {
     local _affected _id
     [ "$_TXN_PRE_XRAY_ACTIVE" != 2 ] || return 1
     _affected=$(_cert_affected_inbounds '' 1) || return 1
+    local _web_reload=0
+    if [ "$(st_get '.web.domain')" = "$_renew_domain" ]; then
+        _web_snapshot renew || return 1
+        _web_reload=$_TXN_WEB_ACTIVE
+    fi
     if [ "$_register" = 1 ]; then _cert_stage_acme "$_renew_domain" || return 1; fi
     _cert_publish_pair "$_renew_domain" || return 1
     for _id in $_affected; do
         _check_tls_certificate "$_id" "$(st_get ".$_id.domain")" "$(st_get ".$_id.cert")" "$(st_get ".$_id.key")" || return 1
     done
+    if [ "$_web_reload" = 1 ]; then
+        svc_exec_mut restart "$_SVC_WEB" && svc_verify_health "$_SVC_WEB" 6 && _reality_site_check || return 1
+    fi
     [ -n "$_affected" ] || return 0
     _xray_upgrade_test_config "$XRAY_BIN" || return 1
     [ "$_TXN_PRE_XRAY_ACTIVE" = 1 ] || return 0
@@ -5290,8 +5719,12 @@ _renew_certificate() {
 
 acme_install_cert_to_state() {
     local _module="$1" _domain="$2" _method="${3:-manual}" _dir
-    case "${_module}" in vlquic|cforigin) : ;; *) return 1 ;; esac
-    val_domain "${_domain}" >/dev/null || return 1
+    case "$_module" in
+        web) _web_hook_available || return 1 ;;
+        vlquic|cforigin) [ "$(st_get '.web.domain')" != "$_domain" ] || return 1 ;;
+        *) return 1 ;;
+    esac
+    val_domain "$_domain" >/dev/null || return 1
     _dir="${_CERT_DIR}/${_domain}"
     if _cert_hook_available; then
         _cert_stage_acme "$_domain" && _cert_publish_pair "$_domain" || { log_error '暂存或校验证书失败'; return 1; }
@@ -5340,10 +5773,10 @@ acme_issue_http01_to_state() {
     [ -n "${_email:-}" ] || { log_error "ACME 邮箱不能为空"; return 1; }
     _acme_check_http01_port || return 1
     acme_install "${_email}" http01 || return 1
-    mkdir -p "${_CERT_DIR}/${_domain}"
     log_step "HTTP-01 standalone 签发证书（按 Let's Encrypt → ZeroSSL 轮换）..."
     acme_issue_with_ca_fallback "${_domain}" "${_email}" none "" "" http01 \
         || { log_error "HTTP-01 签发失败；请检查 A 记录、80/tcp 端口、DNS only，以及 VPS 到 CA 的 443 出站连通性"; return 1; }
+    mkdir -p -m 700 "${_CERT_DIR}/${_domain}" || return 1
     acme_install_cert_to_state "${_prefix}" "${_domain}" "http01"
 }
 
@@ -6525,6 +6958,7 @@ _uninstall_service_is_managed() {
     [ -f "${_path}" ] && [ ! -L "${_path}" ] || return 1
     _content=$(< "${_path}")
     case "${_name}" in
+        "$_SVC_WEB") [ "$_content" = "$("_svc_tpl_web_$_init")" ] || return 1 ;;
         "${_SVC_XRAY}") [ "${_content}" = "$("_svc_tpl_xray_${_init}")" ] ||
             { [ "$_init" = openrc ] && { [ "${_content}" = "$(_svc_tpl_xray_openrc_legacy)" ] || [ "$_content" = "$(_svc_tpl_xray_openrc legacy)" ]; }; } || return 1 ;;
         "${_SVC_TUNNEL}")
@@ -6611,6 +7045,37 @@ _uninstall_finish_locked() {
     return "${_final_rc}"
 }
 
+# 先移除服务，再清理文件。中途退出时，状态仍在，下一次逐项核对剩余内容。
+_web_uninstall() {
+    local _G_STATE _rc=0 _unit
+    _unit=$(_web_unit) || return 1
+    if [ ! -e "$_unit" ] && [ ! -L "$_unit" ] && [ ! -e "$_WEB_CONF" ] &&
+       [ ! -L "$_WEB_CONF" ] && [ ! -e "$_WEB_PRIVATE" ] && [ ! -L "$_WEB_PRIVATE" ]; then
+        return 0
+    fi
+    [ ! -L "$STATE_FILE" ] && _G_STATE=$(_st_read_object "$STATE_FILE") &&
+        [ -n "$(st_get '.web.domain')" ] || return 1
+    _uninstall_service_is_managed "$_SVC_WEB" "$_resume" || _rc=$?
+    if [ "$_rc" = 0 ]; then
+        _web_owned "$(st_get '.web.domain')" "$(st_get '.web.port')" || return 1
+        [ "$1" = apply ] || return 0
+        _svc_stop_and_disable "$_SVC_WEB" &&
+            _web_owned "$(st_get '.web.domain')" "$(st_get '.web.port')" &&
+            _svc_remove_units "$_SVC_WEB" || return 1
+    elif [ "$_rc" != 2 ] || [ "$_resume" != 1 ]; then
+        return 1
+    fi
+    if [ -e "$_WEB_CONF" ] || [ -L "$_WEB_CONF" ]; then
+        _web_config_owned "$(st_get '.web.domain')" "$(st_get '.web.port')" || return 1
+        [ "$1" != apply ] || rm -f -- "$_WEB_CONF" || return 1
+    fi
+    if [ -e "$_WEB_PRIVATE" ] || [ -L "$_WEB_PRIVATE" ]; then
+        _web_binary_owned || return 1
+        [ "$1" != apply ] || rm -f -- "$_WEB_PRIVATE" || return 1
+    fi
+    return 0
+}
+
 _module_xray_uninstall_locked() {
     local _s _ownership _domains _resume=0 _service_failed=0
     local _backup="${SELF_DEST}.bak" _remove_self=0
@@ -6631,6 +7096,7 @@ _module_xray_uninstall_locked() {
         fi
         _managed_services+=("${_s}")
     done
+    _web_uninstall check || { log_error "无法确认托管网站归属，已保留文件及服务"; return 1; }
     # 所有服务边界确认后再停止服务或清理固定 artifact。
     [ "${_service_failed}" -eq 0 ] || return 1
     for _s in "${_managed_services[@]}"; do
@@ -6648,6 +7114,7 @@ _module_xray_uninstall_locked() {
     for _s in "${_managed_services[@]}"; do
         _uninstall_service_is_managed "${_s}" || { log_warn "服务 ${_s} 归属变化，保留配置和卸载入口"; return 1; }
     done
+    _web_uninstall apply || { log_error "托管网站卸载未完成，请检查后重试"; return 1; }
     _uninstall_managed_files "${_domains}" || return 1
     rm -f -- "${WORK_DIR}/xray.pid" "${_X2G_ROOT}/var/run/xray2go.pid" "${_X2G_ROOT}/var/run/tunnel2go.pid" \
         "${CONFIG_FILE}" "${CONFIG_FILE}".*.bak "${WORK_DIR}/config_failed.json" \
@@ -7578,18 +8045,23 @@ _restore_local_read() {
     _next=$(jq -ec --arg root "$WORK_DIR" --slurpfile saved "$_LOCAL_BACKUP" '
         . as $now | $saved[0] | select(.format==1 and .root==$root and (.ledger|type=="string")) |
         .state | select((.ports|type=="object") and (.ports|keys)==($now.ports|keys) and
+            .web==$now.web and
+            (.web==null or (.web.domain==.reality.sni and .web.port==.reality.site_port)) and
+            (.reality.sni | type=="string" and length>0) and
             all(.ports[]; type=="number" and floor==. and .>0 and .<=65535) and
             .argo.domain==$now.argo.domain and .argo.mode==$now.argo.mode and .argo.enabled==$now.argo.enabled and
             .vlquic.cert==$now.vlquic.cert and .vlquic.key==$now.vlquic.key and
             .cforigin.cert==$now.cforigin.cert and .cforigin.key==$now.cforigin.key) |
         del(.uuid,.reality.pvk,.reality.pbk,.reality.sid,.argo.token,.argo.trojan_password,
             .ss2022.server_key,.ss2022.user_key,.http.pass,.socks.pass,._managed_cert_domains) |
-        $now * .' <<< "$_G_STATE") || return 1
+        ($now | del(.reality.site_port)) * .' <<< "$_G_STATE") || return 1
+    ( _G_STATE=$_next; _reality_site_port >/dev/null ) || return 1
     _G_STATE=$_next
 }
 
 _restore_local_apply() {
     [ -x "$XRAY_BIN" ] && [ ! -L "$XRAY_BIN" ] && _restore_local_read || return 1
+    if [ "$(st_get '.reality.enabled')" = true ]; then _reality_site_check || return 1; fi
     local _id
     for _id in vlquic cforigin; do
         [ "$(st_get ".$_id.enabled")" = true ] || continue
@@ -8112,10 +8584,11 @@ install_plan_reality_update_port() { _install_plan_update_port reality tcp warn;
 install_plan_reality_update_sni() {
     local _ds _sni
     _ds=$(st_get '.reality.sni')
-    log_info "SNI 建议：addons.mozilla.org / www.microsoft.com / www.apple.com"
+    if [[ $_G_STATE == *'"site_port"'* ]]; then log_info "新 SNI 必须匹配本机网站证书"
+    else log_info "第三方 SNI 请勿指向本机；复用本机网站请选择工作台 5"; fi
     prompt "Reality 伪装 SNI（回车默认 ${_ds}）: " _sni || return 1
     [ -n "${_sni:-}" ] || { log_info "保持 Reality SNI: ${_ds}"; return 0; }
-    printf '%s' "${_sni}" | grep -qE '^[a-zA-Z0-9]([a-zA-Z0-9._-]*[a-zA-Z0-9])?$'         && st_set '.reality.sni = $s' --arg s "${_sni}"         || { log_warn "SNI 格式不合法，保持默认值 ${_ds}"; return 0; }
+    _reality_site_apply 0 "$_sni" || return 1
     log_ok "Reality SNI 已设置为: $(st_get '.reality.sni')"
 }
 
@@ -8365,6 +8838,7 @@ install_plan_validate() {
         case "$(st_get '.reality.network')" in tcp|xhttp) : ;; *) log_error "Reality 传输方式非法"; return 1 ;; esac
         val_port "$(port_of reality)" >/dev/null || return 1
         val_domain "$(st_get '.reality.sni')" >/dev/null || return 1
+        _reality_site_check || return 1
     fi
 
     if [ "$(st_get '.vltcp.enabled')" = "true" ]; then
@@ -9101,6 +9575,11 @@ unified_menu_reality() {
         _xpad=$(xpad_of reality)
         _svc=$(_unified_runtime_status_for reality)
         log_title "══ Reality 闭环工作台 ══"
+        local _site
+        _site=$(_reality_site_port) || _site="端口无效"
+        if [ -n "$(st_get '.web')" ]; then printf '  网站模式: 独立 Nginx（脚本托管） 127.0.0.1:%s\n' "$_site"
+        elif [ -n "$_site" ]; then printf '  网站模式: 本机 HTTPS（外部管理） 127.0.0.1:%s\n' "$_site"
+        else printf '  网站模式: 第三方网站\n'; fi
         _unified_render_mode_header "${_mode}" "默认推荐 TCP + Reality；需要时再切 XHTTP"
         _unified_render_status "${_runtime}" "${_en}" "${_svc}"
         printf "  端口: ${C_YLW}%s${C_RST}  SNI: ${C_CYN}%s${C_RST}  传输: ${C_GRN}%s${C_RST}\n" "${_port}" "${_sni}" "${_net}"
@@ -9110,6 +9589,7 @@ unified_menu_reality() {
         _menu_print_action 2 "修改监听端口"
         _menu_print_action 3 "修改 SNI"
         _menu_print_action 4 "切换传输协议（TCP / XHTTP）"
+        _menu_print_action 5 "网站与目标管理"
         _menu_print_action x '高级设置（XHTTP）'
         if [ "${_runtime}" -eq 1 ]; then
             _hr
@@ -9124,6 +9604,7 @@ unified_menu_reality() {
             2) _unified_dispatch_or_plan "${_runtime}" reality update_port install_plan_reality_update_port || true ;;
             3) _unified_dispatch_or_plan "${_runtime}" reality update_sni install_plan_reality_update_sni || true ;;
             4) _unified_dispatch_or_plan "${_runtime}" reality update_transport install_plan_reality_update_transport || true ;;
+            5) _reality_site_menu "$_runtime" || true ;;
             x) _direct_xhttp_menu reality "${_runtime}" "${_net}" && continue ;;
             k) _unified_runtime_only_fn "${_runtime}" module_dispatch reality regenerate_keys || true ;;
             u)
@@ -9774,6 +10255,23 @@ _doctor() {
         *) echo 'Xray 服务未确认'; _rc=2 ;;
     esac
     if _G_STATE=$(_st_read_object "$STATE_FILE"); then
+        local _owner=外部管理
+        if [ -n "$(st_get '.web')" ]; then
+            _owner=脚本托管
+            if ! _web_owned "$(st_get '.web.domain')" "$(st_get '.web.port')" || ! svc_status "$_SVC_WEB"; then
+                echo '托管网站服务或归属未确认'; [ "$_rc" != 0 ] || _rc=2
+            fi
+            _cert_schedule_status http01
+        fi
+        if jq -e '(.reality.enabled == true or .web!=null) and (.reality | has("site_port"))' <<< "$_G_STATE" >/dev/null; then
+            _status=0
+            _reality_site_check || _status=$?
+            case $_status in
+                0) echo "Reality 本机 HTTPS 网站正常（$_owner）" ;;
+                2) echo 'Reality 本机 HTTPS 网站未确认'; if [ "$_rc" = 0 ]; then _rc=2; fi ;;
+                *) echo 'Reality 本机 HTTPS 网站异常'; _rc=1 ;;
+            esac
+        fi
         for _id in vlquic cforigin; do
             [ "$(st_get ".$_id.enabled")" = true ] || continue
             if [ "$_id" = cforigin ] && [ "$(st_get '.cforigin.origin_tls')" != true ]; then continue; fi
