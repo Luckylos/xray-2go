@@ -7,7 +7,7 @@ Xray-2go 是一个面向 Linux VPS 的交互式 Xray 安装与管理脚本，支
 - 默认无参数运行进入交互式自定义选项搭建菜单
 - 支持 `reality` 非交互一键安装（默认参数 + 443 冲突自动随机端口）
 - 交互式安装后管理菜单
-- 支持 systemd 与 OpenRC
+- 支持 systemd 与 OpenRC，自动识别 PID 1 为 `tini` 的沙盒（实验性）
 - 支持 Debian / Ubuntu / RHEL 系 / Alpine
 - 内置协议：
   - Argo：VLESS + WS / XHTTP + TLS，或 Trojan + WS + TLS，通过 Cloudflare Tunnel 转发
@@ -47,7 +47,7 @@ Shadowsocks 2022 通过 Xray-core 的 shadowsocks inbound 提供服务，不额�
 
 - Xray 下载只使用官方 GitHub Release，并校验官方 SHA256 摘要；校验失败或无法获取摘要时拒绝继续
 - Cloudflare Tunnel 遵循官方运行方式：
-  - Token / remote-managed：`cloudflared tunnel --no-autoupdate run --token ...`
+  - Token / remote-managed：通过环境变量 `TUNNEL_TOKEN` 传入，运行 `cloudflared tunnel --no-autoupdate run`，避免在进程参数里暴露凭据。
   - Credentials / local-managed：`cloudflared tunnel --no-autoupdate --config tunnel.yml run`
 - 敏感文件使用原子写入并限制权限为 `0600`，包括 `state.json`、Tunnel env、Tunnel credentials 等
 - 服务状态变更通过统一互斥接口执行，避免并发操作造成状态竞争
@@ -63,6 +63,15 @@ Shadowsocks 2022 通过 Xray-core 的 shadowsocks inbound 提供服务，不额�
 
 Alpine / OpenRC 启用 Argo 时会优先复用已有副本或系统安装的 `cloudflared`。若本机没有，脚本会从 Cloudflare 官方 GitHub Releases 下载对应架构的稳定版，校验 SHA256 和版本后安装到 `/etc/xray2go/argo`。无法访问 GitHub 或缺少对应架构的发布文件时，可手动预装 `cloudflared`。未启用 Argo 时不会下载。
 
+### PRoot 沙盒（实验性）
+
+PID 1 为 `tini` 时，直接使用下方的首次部署命令。脚本自动选择用户目录和后台进程管理方式，无需指定运行模式。若平台设置了 `SERVER_PORT`，快速部署 Reality 时会提示填写**分配给 Reality 的 TCP 端口**。请保留 SSH 使用的端口。平台端口映射和放行规则由用户在面板管理。
+
+- 系统需提供 Bash、支持 HTTPS 的 curl、可信 CA 和基础 Linux 工具。脚本沿用系统信任链，不下载私有 curl 或 CA。
+- 需要本人拥有、可写且允许执行程序的 HOME，以及可用的 `/proc`、`flock`、`setsid` 和 `nohup`。数据保存在权限为 0700 的 `$HOME/.xray2go`。首次进入菜单需要 jq，下载 Xray 时需要 unzip，使用已有 TLS 证书时需要 OpenSSL。缺少这些工具时，Debian 13 amd64 可通过隔离的 APT 索引和 Debian 签名校验按需下载，用 dpkg-deb 私有解包，不执行软件包安装脚本。私有工具不会随系统更新，服务卸载后仍保留。
+- 重新运行同一命令即可管理服务。沙盒不会修改系统软件包、防火墙、内核参数或平台启动命令，也不提供托管建站、ACME 调度和进程自动拉起。平台重启后，如果数据仍在，可在「维护 → 重启 Xray」恢复 Xray。已在 Debian 13 PRoot 中验证 Reality TCP，其他协议尚未在该环境逐一实测。
+- `doctor` 只读显示可见的 cgroup v2 内存、CPU 和 PID 限制。脚本更新会核对候选版本的沙盒目录支持和实际工作目录，拒绝切换到系统目录。
+
 ## 快速使用
 
 ### 首次部署：快速向导
@@ -71,7 +80,7 @@ Alpine / OpenRC 启用 Argo 时会优先复用已有副本或系统安装的 `cl
 
 服务启动后，从首页 `1` 查看与导出节点。复制分享链接，在支持该协议和传输方式的客户端中从剪贴板导入，然后用自己的设备访问一个网页来验证连接。
 
-安装需要 root 权限。可切换到 root，或使用下面的“下载后运行”方式配合 `sudo`。用 `bash xray_2go.sh --help` 或已安装的 `xray2go --help` 查看命令帮助，无需 root 权限。
+systemd 和 OpenRC 环境安装需要 root 权限。可切换到 root，或使用下面的“下载后运行”方式配合 `sudo`。用 `bash xray_2go.sh --help` 或已安装的 `xray2go --help` 查看命令帮助，无需 root 权限。
 
 已安装 `bash` 和 `curl` 时，在 Bash 中运行以下命令即可进入向导。
 
@@ -85,7 +94,7 @@ bash <(curl -Ls https://raw.githubusercontent.com/Luckylos/xray-2go/refs/heads/m
 apk add --no-cache bash && bash <(curl -fsSL https://raw.githubusercontent.com/Luckylos/xray-2go/refs/heads/main/xray_2go.sh)
 ```
 
-普通启动会检查 `flock` 和 `jq`，缺少时尝试通过系统包管理器安装。无法加锁时停止写入。下载 Xray 时再检查 `curl`、`unzip` 和 `sha256sum`。系统自带的工具能完成操作就直接复用，生成随机值无需额外安装 `xxd`。使用 acme.sh 签发时会检查 `openssl` 和 `curl`，HTTP-01 独立签发还需要 `socat`。
+原生环境普通启动会检查 `flock` 和 `jq`，缺少时尝试通过系统包管理器安装。无法加锁时停止写入。下载 Xray 时再检查 `curl`、`unzip` 和 `sha256sum`。系统自带的工具能完成操作就直接复用，生成随机值无需额外安装 `xxd`。使用 acme.sh 签发时会检查 `openssl` 和 `curl`，HTTP-01 独立签发还需要 `socat`。
 
 RHEL 系统会检查时间同步状态。遇到提示时请检查系统时钟和现有同步服务，脚本不会自动安装或启用 chrony。
 
@@ -151,7 +160,9 @@ sudo ./xray_2go.sh
 
 证书页显示当前用户的 acme.sh 定时任务是否可见，实际续期结果需要单独核对。安装支持回调的管理脚本后，新签发的 ACME 证书会先暂存再校验。已有证书可从证书页选 `3` 注册回调并应用。若影响运行中的入站，脚本会重启 Xray 并检查服务状态，失败时尝试恢复旧文件和服务。未安装管理脚本时沿用 acme.sh 直接写入方式。暂存文件位于 acme.sh 目录，卸载不会清理该目录或撤销外部续期任务。
 
-OpenRC 启动前会测试配置。新模板使用 `supervise-daemon`，重试间隔 5 秒，600 秒内最多重试 2 次。正在运行的旧服务继续使用原 PID 文件，停服后再次写入模板时切换。
+OpenRC 启动前会测试配置。新模板使用 `supervise-daemon`，重试间隔 5 秒，600 秒内最多重试 2 次。正在运行的旧服务继续使用原 PID 文件，停服后再次写入模板时切换。 缺少监督器时，新服务使用带配置预检的后台模式，无法自动重启。已有监督服务保留原模板，需先恢复监督器。
+
+systemd 会区分已停止、启动失败和状态未知。状态不明时暂停写入。Xray 启动后需连续两次处于运行状态，并通过 `/proc` 核对进程持有的监听端口和传输协议。无法确认时健康检查失败。此检查不验证公网可达性。
 
 ### Argo XHTTP 配置
 

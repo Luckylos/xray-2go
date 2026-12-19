@@ -39,7 +39,20 @@ if [ "${X2G_TEST_MODE:-0}" = "1" ]; then
 else
     _X2G_ROOT=""
 fi
-readonly _X2G_ROOT
+# 在只读路径常量初始化前选择沙盒数据根，/proc 仍指向实际内核。
+readonly _PROC_ROOT="$_X2G_ROOT/proc"
+_X2G_SANDBOX=0
+if [ -r "$_PROC_ROOT/1/comm" ] && IFS= read -r _pid1 < "$_PROC_ROOT/1/comm" && [ "$_pid1" = tini ]; then
+    _X2G_SANDBOX=1
+    _X2G_ROOT="$HOME/.xray2go"
+fi
+readonly _X2G_ROOT _X2G_SANDBOX
+# PRoot 下 Bash 从管道逐字节读取脚本很慢。让 source 批量读取后续内容。
+if [ "$_X2G_SANDBOX" = 1 ] && [ "${BASH_SOURCE[0]}" = "$0" ] && [[ $0 == /dev/fd/* && -p $0 ]]; then
+    source "$0"
+    exit $?
+fi
+is_standalone() { [ "$_X2G_SANDBOX" = 1 ]; }
 
 readonly WORK_DIR="${_X2G_ROOT}/etc/xray2go"
 readonly XRAY_BIN="${WORK_DIR}/xray"
@@ -83,8 +96,9 @@ readonly _XPAD_JSON='{"xPaddingObfsMode":true,"xPaddingMethod":"tokenish","xPadd
 
 # 动态插件注册表（由 plugin_load_all 填充，非 readonly）
 _PLUGIN_REGISTRY=()
-declare -A _PLUGIN_FUNCTIONS=()
-readonly -a _BUILTIN_PLUGINS=(argo ff reality vltcp socks ss2022 http vlquic cforigin)
+declare -A _PLUGIN_FUNCTIONS=() _BUILTIN_SOURCE=() _BUILTIN_CODE=()
+_MODULE_IDS="argo ff reality vltcp vlquic cforigin socks http ss2022"
+readonly -a _BUILTIN_PLUGINS=($_MODULE_IDS)
 # 插件快照缓存（按当前 state stamp 复用，避免重复遍历 registry）
 _PLUGIN_SNAPSHOT_STAMP=""
 _PLUGIN_SNAPSHOT_PORTS=""
@@ -257,6 +271,7 @@ urlencode_path() {
 _G_INIT_SYS="" _G_ARCH_CF="" _G_ARCH_XRAY="" _G_CACHED_REALIP="" _export_ip_file=""
 
 platform_detect_init() {
+    if is_standalone; then _G_INIT_SYS=standalone; return 0; fi
     if [ -f /.dockerenv ] || grep -qE 'docker|lxc|containerd' /proc/1/cgroup 2>/dev/null; then
         log_warn "检测到容器环境，服务管理功能可能受限"
     fi
@@ -300,6 +315,19 @@ platform_detect_arch() {
 platform_pkg_require() {
     local _pkg="$1" _bin="${2:-$1}"
     command -v "${_bin}" >/dev/null 2>&1 && return 0
+    if [ "$_bin" = curl ]; then log_error "请由系统提供支持 HTTPS 的 curl 和可信 CA"; return 1; fi
+    if is_standalone; then
+        case $_bin in
+            unzip|openssl) _standalone_prepare "$_bin" || return 1 ;;
+            *) log_error "沙盒内缺少 $_bin，未修改系统软件包"; return 1 ;;
+        esac
+        if [ "$_bin" = unzip ]; then
+            unzip() { LD_LIBRARY_PATH="$_X2G_ROOT/tools-unzip/usr/lib/x86_64-linux-gnu" "$_X2G_ROOT/tools-unzip/usr/bin/unzip" "$@"; }
+        else
+            openssl() { LD_LIBRARY_PATH="$_X2G_ROOT/tools-openssl/usr/lib/x86_64-linux-gnu" "$_X2G_ROOT/tools-openssl/usr/bin/openssl" "$@"; }
+        fi
+        return 0
+    fi
     if [ -n "${_update_control:-}" ]; then
         log_error "新版启动缺少依赖 ${_bin}，请先在正常启动中安装依赖后重试更新"
         return 1
@@ -342,6 +370,101 @@ _require_flock() {
     ( flock -x 9 && flock -u 9 ) 9<<<'' || {
         log_error "flock 不支持所需的文件描述符锁"; return 1
     }
+}
+
+# 工具独立发布，私有库仅对指定二进制生效，不接管系统 curl 和信任链。
+_standalone_tools() (
+    local _tools=$1 _cmd=$2
+    if [ -e "$_tools" ]; then
+        _cmd="$_tools/usr/bin/$2"
+        export LD_LIBRARY_PATH="$_tools/usr/lib/x86_64-linux-gnu"
+    fi
+    case $2 in
+        jq) "$_cmd" -en true ;;
+        unzip) "$_cmd" -v ;;
+        openssl) "$_cmd" version ;;
+        *) return 1 ;;
+    esac >/dev/null 2>&1
+)
+
+_standalone_fetch() (
+    local _stage=$1 _deb _key=/usr/share/keyrings/debian-archive-keyring.pgp
+    [ "$(uname -m)" = x86_64 ] && grep -qx 'ID=debian' /etc/os-release &&
+        grep -qx 'VERSION_CODENAME=trixie' /etc/os-release && [ -r "$_key" ] || {
+        log_error "自动准备依赖仅支持 Debian 13 amd64，其他环境请预装缺少的工具"; return 1
+    }
+    cd "$_stage" || return 1
+    mkdir -p lists/partial archives/partial empty tools || return 1
+    printf 'deb [signed-by=%s] http://deb.debian.org/debian trixie main\n' "$_key" > debian.list || return 1
+    printf 'deb [signed-by=%s] http://deb.debian.org/debian-security trixie-security main\n' "$_key" >> debian.list || return 1
+    export APT_CONFIG="$PWD/apt.conf"
+    cat > "$APT_CONFIG" <<EOF || return 1
+Dir::Etc::Parts "$PWD/empty";
+Dir::Etc::main "/dev/null";
+Dir::Etc::sourceparts "$PWD/empty";
+Dir::Etc::sourcelist "$PWD/debian.list";
+Dir::State::lists "$PWD/lists";
+Dir::State::extended_states "$PWD/extended_states";
+Dir::Cache "$PWD";
+Dir::Log "$PWD";
+Acquire::Languages "none";
+Acquire::http::Timeout "15";
+EOF
+    apt-get --error-on=any update &&
+        apt-get -y --download-only --no-install-recommends --no-remove --reinstall install \
+            "$2" || return 1
+    for _deb in archives/*.deb; do
+        dpkg-deb -x "$_deb" tools || return 1
+    done
+    _standalone_tools "$PWD/tools" "$2"
+)
+
+_standalone_prepare() (
+    local _dir="$_X2G_ROOT" _cmd _tool=${1:-jq} _dest
+    case $_tool in
+        jq) _dest="$_dir/tools" ;;
+        unzip|openssl) _dest="$_dir/tools-$_tool" ;;
+        *) return 1 ;;
+    esac
+    umask 077
+    [[ $HOME =~ ^/[a-zA-Z0-9._/-]+$ ]] && [ "$(realpath -e "$HOME")" = "$HOME" ] &&
+        [ -w "$HOME" ] && [ "$(stat -c %u "$HOME")" = "$EUID" ] || {
+        log_error "需要本人拥有、可写且规范的 HOME 目录"; return 1
+    }
+    for _cmd in flock mktemp; do
+        command -v "$_cmd" >/dev/null || { log_error "缺少 $_cmd"; return 1; }
+    done
+    if [ ! -e "$_dir" ]; then mkdir -m 700 "$_dir" || return 1; fi
+    _standalone_safe_root || return 1
+    exec 9<"$_dir" && flock -n 9 || { log_error "无法锁定独立目录"; return 1; }
+    [ -r /proc/self/stat ] && [ -r /proc/self/cmdline ] && [ -d /proc/self/fd ] &&
+        [ ! -L "$_dest" ] || { log_error "无法核实进程或依赖目录"; return 1; }
+    if ! _standalone_tools "$_dest" "$_tool"; then
+        [ -z "${_update_control:-}" ] || return 1
+        [ ! -e "$_dest" ] || { log_error "私有依赖异常，已保留原目录"; return 1; }
+        local _stage
+        _stage=$(mktemp -d "$_dir/.prepare.XXXXXX") || return 1
+        trap 'rm -rf -- "$_stage"' EXIT
+        log_step "正在准备沙盒依赖 $_tool..."
+        _standalone_fetch "$_stage" "$_tool" >/dev/null && mv -T "$_stage/tools" "$_dest" ||
+            { log_error "无法准备沙盒依赖，请检查 Debian 软件源、签名和目录权限"; return 1; }
+    fi
+)
+
+_standalone_safe_root() {
+    local _dir=$_X2G_ROOT
+    [ -d "$_dir" ] && [ ! -L "$_dir" ] && [ "$(stat -c %u:%a "$_dir")" = "$EUID:700" ] &&
+        [ ! -L "$_dir/tools" ] && [ ! -L "$_dir/etc" ] && [ ! -L "$WORK_DIR" ] ||
+        { log_error "独立目录归属或权限异常"; return 1; }
+}
+
+_standalone_use_tools() {
+    local _tools="$_X2G_ROOT/tools"
+    [ -e "$_X2G_ROOT" ] || [ -L "$_X2G_ROOT" ] || return 0
+    _standalone_safe_root || return 1
+    [ -e "$_tools" ] || return 0
+    _standalone_tools "$_tools" jq || { log_error "私有 jq 不可用"; return 1; }
+    jq() { LD_LIBRARY_PATH="$_X2G_ROOT/tools/usr/lib/x86_64-linux-gnu" "$_X2G_ROOT/tools/usr/bin/jq" "$@"; }
 }
 
 platform_preflight() {
@@ -398,6 +521,7 @@ platform_get_realip() {
 }
 
 platform_fix_time_sync() {
+    is_standalone && return 0
     [ -f /etc/redhat-release ] || [ -f /etc/centos-release ] || return 0
     if [ "$(timedatectl show -p NTPSynchronized --value 2>/dev/null)" != yes ]; then
         log_warn "未确认系统时间已同步，请检查时间同步服务（如 chronyd），时钟偏差会影响 TLS 和 Reality"
@@ -412,7 +536,7 @@ check_root() { [ "${EUID:-$(id -u)}" -eq 0 ] || die "请在 root 下运行脚本
 # 0 已占用，1 确认空闲，2 无法确认。awk 读完输入，管道状态只表示查询是否成功。
 _port_mgr_probe() {
     local _proto="$1" _p="$2" _tool _flags _found _hex
-    local _table="${_X2G_ROOT}/proc/net/${_proto}"
+    local _table="${_PROC_ROOT}/net/${_proto}"
     local -a _tables=("${_table}")
     val_port "${_p}" >/dev/null || return 2
     for _tool in ss netstat; do
@@ -430,8 +554,8 @@ _port_mgr_probe() {
     # 未启用 IPv6 的内核可能没有对应的表。
     [ ! -e "${_table}6" ] || _tables+=("${_table}6")
     printf -v _hex '%04X' "$((10#${_p}))"
-    _found=$(awk -v h="${_hex}" '
-        FNR>1 { n=split($2,a,":"); if (a[n]==h) found=1 }
+    _found=$(awk -v h="${_hex}" -v proto="$_proto" '
+        FNR>1 && (proto!="tcp" || $4=="0A") { n=split($2,a,":"); if (a[n]==h) found=1 }
         END { print found+0 }' "${_tables[@]}" 2>/dev/null) || return 2
     [ "${_found}" = 1 ]
 }
@@ -1151,18 +1275,24 @@ _plugin_path_safe() {
     IFS=: read -r _uid _gid _mode <<EOF
 ${_meta}
 EOF
-    [ "${_uid}" = "0" ] && [ "${_gid}" = "0" ] || { log_warn "插件路径所有者不安全，已拒绝加载: ${_path}"; return 1; }
+    if is_standalone; then
+        [ "$_uid" = "$EUID" ] || return 1
+    else
+        [ "${_uid}" = "0" ] && [ "${_gid}" = "0" ] || { log_warn "插件路径所有者不安全，已拒绝加载: ${_path}"; return 1; }
+    fi
     [ $(( 8#${_mode} & 8#022 )) -eq 0 ] || { log_warn "插件路径权限不安全，已拒绝加载: ${_path}"; return 1; }
 }
 
 _plugin_stage_functions() (
     local _stage="$1" _name="$2" _prefix="_plg_${2}_" _fn _method
-    local -a _new_functions=()
+    local _names
+    local -a _new_functions=() _functions=()
     local -A _other_functions=()
     for _fn in ${_PLUGIN_FUNCTIONS[${_name}]:-}; do unset -f -- "${_fn}" || exit 1; done
-    while IFS= read -r _fn; do
+    _names=$(compgen -A function) && mapfile -t _functions <<< "$_names" || exit 1
+    for _fn in "${_functions[@]}"; do
         _other_functions["${_fn}"]=1
-    done < <(compgen -A function)
+    done
     for _method in inbound link ports enabled; do
         unset -f -- "${_prefix}${_method}" || exit 1
     done
@@ -1173,11 +1303,12 @@ _plugin_stage_functions() (
         declare -F "${_prefix}${_method}" >/dev/null || exit 1
         [ -z "${_other_functions[${_prefix}${_method}]:-}" ] || exit 1
     done
-    while IFS= read -r _fn; do
+    _names=$(compgen -A function) && mapfile -t _functions <<< "$_names" || exit 1
+    for _fn in "${_functions[@]}"; do
         [ -z "${_other_functions[${_fn}]:-}" ] || continue
         [[ "${_fn}" =~ ^[A-Za-z0-9_-]+$ ]] || exit 1
         _new_functions+=("${_fn}")
-    done < <(compgen -A function)
+    done
     printf '%s\n' "${_new_functions[*]}"
     declare -f -- "${_new_functions[@]}"
 )
@@ -1204,7 +1335,7 @@ plugin_load_all() {
     chmod 755 "${WORK_DIR}" "${PLUGIN_DIR}" 2>/dev/null || true
     _plugin_path_safe "${WORK_DIR}" || return 1
     _plugin_path_safe "${PLUGIN_DIR}" || return 1
-    local _f _name _stage _loaded
+    local _f _name _stage _loaded _source _code
     local -a _next_registry=()
     local -A _present=()
     _stage=$(mktemp "${PLUGIN_DIR}/.load_XXXXXX") || return 1
@@ -1213,6 +1344,16 @@ plugin_load_all() {
         _name=$(basename "${_f}" .sh)
         val_plugin_name "${_name}" >/dev/null || { log_warn "插件文件名不合法，已跳过且未加载: ${_f}"; continue; }
         _present["${_name}"]=1
+        _source=''
+        if [[ " ${_BUILTIN_PLUGINS[*]} " == *" $_name "* ]]; then
+            _source=$(declare -f "_plugin_write_$_name") || return 1
+            # 只复用本进程验证过的内置实现，外部插件始终重新隔离加载。
+            if [[ $_source == "${_BUILTIN_SOURCE[$_name]:-}" && -n ${_PLUGIN_FUNCTIONS[$_name]:-} ]] &&
+               _code=$(declare -f -- ${_PLUGIN_FUNCTIONS[$_name]}) && [[ $_code == "${_BUILTIN_CODE[$_name]}" ]]; then
+                _next_registry+=("$_name")
+                continue
+            fi
+        fi
         if _plugin_stage_file "${_f}" "${_name}" "${_stage}" &&
            bash -n "${_stage}" >/dev/null 2>&1 &&
            _loaded=$(_plugin_stage_functions "${_stage}" "${_name}") && [[ "${_loaded}" == *$'\n'* ]]; then
@@ -1221,6 +1362,10 @@ plugin_load_all() {
             eval "${_loaded#*$'\n'}" || { rm -f -- "${_stage}"; return 1; }
             _PLUGIN_FUNCTIONS["${_name}"]="${_loaded%%$'\n'*}"
             _next_registry+=("${_name}")
+            if [ -n "$_source" ]; then
+                _BUILTIN_SOURCE[$_name]="$_source"
+                _BUILTIN_CODE[$_name]="${_loaded#*$'\n'}"
+            fi
             log_info "插件已加载: ${_name}"
         elif [ -n "${_PLUGIN_FUNCTIONS[${_name}]:-}" ]; then
             _next_registry+=("${_name}")
@@ -1413,7 +1558,8 @@ _plugin_is_managed_builtin() {
 }
 
 plugin_install_builtins() {
-    local _name _path _tmp _replace
+    local _name _path _tmp _replace _owner=0:0
+    if is_standalone; then _owner="$EUID:$(id -g)"; fi
     mkdir -p "${PLUGIN_DIR}" || return 1
     [ ! -L "${PLUGIN_DIR}" ] && _plugin_path_safe "${PLUGIN_DIR}" || return 1
     for _name in "${_BUILTIN_PLUGINS[@]}"; do
@@ -1424,7 +1570,7 @@ plugin_install_builtins() {
                 log_warn "保留归属未确认的插件文件: ${_path}（内置实现仍可用）"
                 continue
             fi
-            if [ "$(stat -c '%u:%g:%a:%h' "$_path")" = 0:0:644:1 ] &&
+            if [ "$(stat -c '%u:%g:%a:%h' "$_path")" = "$_owner:644:1" ] &&
                "_plugin_write_${_name}" | cmp -s - "$_path"; then
                 continue
             fi
@@ -2719,6 +2865,7 @@ _fw_close_port_inner() {
 }
 
 fw_reconcile() {
+    is_standalone && return 0
     log_step "同步防火墙规则..."
     mkdir -p "${WORK_DIR}"
     local _expected_rules _expected_ports _rule _rp _rb _rproto _want _failed=0
@@ -2769,6 +2916,7 @@ _fw_restore_ledger() {
 }
 
 _fw_restore_managed_snapshot() {
+    is_standalone && return 0
     local _step _entry _failed=0 _file
     for ((_step=_FW_SEQUENCE; _step>0; _step--)); do
         _entry="${_FW_SCOPE_DIR}/firewall.${_step}"
@@ -2792,6 +2940,7 @@ _fw_restore_managed_snapshot() {
 }
 
 fw_force_cleanup() {
+    is_standalone && return 0
     log_step "清理 xray2go 托管防火墙规则..."
     local _rules _rule _rp _rb _rproto _failed=0
     _rules=$(_fw_read_managed_rules strict) || return 1
@@ -2876,7 +3025,149 @@ lifecycle_rollback_hosts() {
 # ==============================================================================
 _G_SYSD_DIRTY=0
 
+# PID、启动时刻和可执行文件 inode 必须一起匹配；升级时路径上的程序可能已被替换。
+_standalone_identity() {
+    local _line _exe _arg
+    IFS= read -r _line < "/proc/$1/stat" || return 2
+    IFS= read -r -d '' _arg < "/proc/$1/cmdline" || return 2
+    [ "$_arg" = "$_bin" ] || return 2
+    if ! _exe=$(stat -Lc '%d:%i' "/proc/$1/exe" 2>/dev/null); then
+        # PRoot 跨会话时 exe 链接可能已失效。用首个文件执行映射还原 Linux dev_t。
+        local _major _minor _ino
+        read -r _major _minor _ino < <(awk '$2 ~ /x/ && $5 != 0 {sub(/:/," ",$4); print $4,$5; exit}' "/proc/$1/maps") || return 2
+        [[ $_major =~ ^[0-9a-f]+$ && $_minor =~ ^[0-9a-f]+$ && $_ino =~ ^[0-9]+$ ]] || return 2
+        _major=$((16#$_major)); _minor=$((16#$_minor))
+        _exe="$(( (_minor & 255) | ((_major & 4095) << 8) | ((_minor & ~255) << 12) | ((_major & ~4095) << 32) )):$_ino"
+    fi
+    set -- ${_line##*) }
+    [ "$#" -ge 20 ] || return 2
+    printf '%s %s' "${20}" "$_exe"
+}
+
+_standalone_boot_id() {
+    local _id _file="$_PROC_ROOT/sys/kernel/random/boot_id"
+    [ -r "$_file" ] && read -r _id < "$_file" &&
+        [[ $_id =~ ^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$ ]] || return 1
+    printf '%s' "$_id"
+}
+
+_standalone_status() {
+    local _stamp _actual _start _exe _boot _current
+    [ ! -L "$_file" ] || return 2
+    [ -e "$_file" ] || return 1
+    [ -f "$_file" ] && [ "$(stat -c %u:%h "$_file")" = "$EUID:1" ] &&
+        read -r _pid _start _exe _boot < "$_file" && [[ $_pid =~ ^[1-9][0-9]*$ ]] && [ "$_pid" -gt 1 ] &&
+        [[ $_start =~ ^[0-9]+$ && $_exe =~ ^[0-9]+:[0-9]+$ ]] || return 2
+    if [ -n "$_boot" ]; then
+        [[ $_boot =~ ^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$ ]] && _current=$(_standalone_boot_id) || return 2
+        [ "$_boot" = "$_current" ] || return 1
+    fi
+    _stamp="$_start $_exe"
+    [ -d "/proc/$_pid" ] || return 1
+    if grep -q '^State:.*Z' "/proc/$_pid/status" 2>/dev/null; then return 1; fi
+    _actual=$(_standalone_identity "$_pid" 2>/dev/null) && [ "$_actual" = "$_stamp" ] || return 2
+}
+
+_standalone_args() {
+    if [ "$_bin" = "$XRAY_BIN" ]; then
+        _args=("$_bin" run -config "$CONFIG_FILE")
+    elif [ -f "$WORK_DIR/tunnel.json" ]; then
+        _args=("$_bin" tunnel --no-autoupdate --config "$WORK_DIR/tunnel.yml" run)
+    else
+        TUNNEL_TOKEN=$(sed -n 's/^TUNNEL_TOKEN=//p' "$_ARGO_ENV_FILE") &&
+            [ -n "$TUNNEL_TOKEN" ] && val_argo_token "$TUNNEL_TOKEN" >/dev/null || return 1
+        export TUNNEL_TOKEN
+        _args=("$_bin" tunnel --no-autoupdate run)
+    fi
+}
+
+_standalone_service() (
+    local _act=$1 _file="$WORK_DIR/$2.pid" _bin _pid _rc=0 _i _stamp _inode _tmp _fd _cmd
+    local -a _args
+    case "$2" in
+        "$_SVC_XRAY") _bin=$XRAY_BIN ;;
+        "$_SVC_TUNNEL") _bin=$ARGO_BIN ;;
+        *) return 2 ;;
+    esac
+    _standalone_status || _rc=$?
+    [ "$_rc" != 2 ] || { log_error "$2 进程归属无法确认"; return 2; }
+    case "$_act" in
+        status) return "$_rc" ;;
+        disable) return 0 ;;
+        start) [ "$_rc" != 0 ] || return 0 ;;
+        stop|restart)
+            if [ "$_rc" = 0 ]; then
+                kill -TERM "$_pid" || return 1
+                for ((_i=0; _i<100; _i++)); do
+                    sleep 0.1
+                    _rc=0; _standalone_status || _rc=$?
+                    [ "$_rc" = 0 ] || break
+                done
+                [ "$_rc" = 1 ] || return 1
+            fi
+            rm -f -- "$_file" || return 1
+            [ "$_act" = restart ] || return 0 ;;
+        *) return 2 ;;
+    esac
+    for _cmd in setsid nohup; do
+        command -v "$_cmd" >/dev/null || { log_error "启动缺少 $_cmd"; return 1; }
+    done
+    _standalone_args || return 1
+    _inode=$(stat -Lc '%d:%i' "$_bin") || return 1
+    local _boot
+    _boot=$(_standalone_boot_id) || _boot=""
+    _tmp=$(mktemp "$_file.XXXXXX") || return 1
+    # 在记录发布前延后处理中断；发布后由调用方的事务负责停止。
+    local _interrupted=0
+    trap '_interrupted=1' HUP INT TERM
+    set +m
+    (
+        # 子进程不能继承部署锁、服务锁和调用方的管道。
+        for _fd in /proc/self/fd/*; do
+            _fd=${_fd##*/}
+            if [[ $_fd =~ ^[0-9]+$ ]] && [ "$_fd" -gt 2 ]; then eval "exec $_fd>&-"; fi
+        done
+        cd "$WORK_DIR" || exit 1
+        exec nohup setsid "${_args[@]}"
+    ) </dev/null >/dev/null 2>&1 &
+    _pid=$!
+    for ((_i=0; _i<50; _i++)); do
+        sleep 0.1
+        [ "$_interrupted" = 0 ] && kill -0 "$_pid" 2>/dev/null || break
+        if _stamp=$(_standalone_identity "$_pid" 2>/dev/null) && [ "${_stamp#* }" = "$_inode" ]; then
+            if printf '%s %s\n' "$_pid" "$_stamp${_boot:+ $_boot}" > "$_tmp" && mv -fT "$_tmp" "$_file"; then
+                [ "$_interrupted" = 0 ] && return 0
+                _standalone_service stop "$2" || return 2
+                return 1
+            fi
+            break
+        fi
+    done
+    # 仅清理仍属于本次启动的后台任务，避免对已退出后复用的 PID 发信号。
+    if jobs -pr | grep -Fxq "$_pid"; then
+        kill -TERM "$_pid" 2>/dev/null || :
+        for ((_i=0; _i<30; _i++)); do
+            jobs -pr | grep -Fxq "$_pid" || break
+            command sleep 0.1
+        done
+        if jobs -pr | grep -Fxq "$_pid"; then
+            log_error "新进程未退出，请核对 PID $_pid"
+            return 2
+        fi
+    fi
+    rm -f -- "$_tmp"
+    return 1
+)
+
+_transaction_rollback_stop_standalone() {
+    local _failed=0
+    if [ "$_TXN_PRE_TUNNEL_ACTIVE" = 0 ]; then svc_exec_mut stop "$_SVC_TUNNEL" || _failed=1; fi
+    if [ "$_TXN_PRE_XRAY_ACTIVE" = 0 ]; then svc_exec_mut stop "$_SVC_XRAY" || _failed=1; fi
+    return "$_failed"
+}
+
 svc_exec() {
+    if is_standalone; then _standalone_service "$@"; return $?; fi
     local _act="$1" _name="$2" _rc=0
     if is_systemd; then
         case "${_act}" in
@@ -2899,13 +3190,31 @@ svc_exec() {
     return "${_rc}"
 }
 
-# 0 active, 1 stopped, 2 unknown, 3 service absent.
+# is-active 退出码 3 包含停止、失败、过渡和不存在的单元。
+_svc_systemd_inactive_state() {
+    local _active _try
+    _svc_systemd_unit_presence "$1" || return $?
+    for _try in 1 2 3; do
+        _active=$(systemctl show --property=ActiveState --value "$1.service" 2>/dev/null) || return 2
+        case $_active in
+            active) return 0 ;;
+            inactive) return 1 ;;
+            failed) return 4 ;;
+            activating|deactivating|reloading) [ "$_try" = 3 ] || sleep 0.2 ;;
+            *) return 2 ;;
+        esac
+    done
+    return 2
+}
+
+# 0 active, 1 stopped, 2 unknown, 3 absent, 4 failed.
 _svc_runtime_state() {
     local _name="$1" _rc=0
     svc_exec status "${_name}" >/dev/null 2>&1 || _rc=$?
     case "${_rc}" in
         0) return 0 ;;
-        3) return 1 ;;
+        3) if is_systemd; then _svc_systemd_inactive_state "$_name"; return $?; fi
+           return 1 ;;
     esac
     if is_systemd; then
         [ "${_rc}" -eq 4 ] && return 3
@@ -2914,6 +3223,8 @@ _svc_runtime_state() {
             [ ! -e "${_SVC_OPENRC_DIR}/${_name}" ] && [ ! -L "${_SVC_OPENRC_DIR}/${_name}" ]; then
             return 3
         fi
+    elif is_standalone && [ "$_rc" = 1 ] && [ ! -e "$CONFIG_FILE" ]; then
+        return 3
     elif [ "${_rc}" -eq 1 ]; then
         return 1
     fi
@@ -2943,6 +3254,7 @@ svc_status() {
 
 # Exact supported enablement scope; unsupported/ambiguous states fail closed.
 svc_enabled_state() {
+    if is_standalone; then printf disabled; return 0; fi
     local _name="$1" _raw _rc=0
     if is_systemd; then
         _raw=$(systemctl is-enabled "${_name}" 2>/dev/null) || _rc=$?
@@ -3271,15 +3583,14 @@ _svc_tpl_xray_openrc() {
 }
 
 # tunnel 服务：按 Cloudflare 官方两类运行方式区分：
-#   - token/remote-managed tunnel：cloudflared tunnel run --token <token>
+#   - token/remote-managed tunnel：cloudflared tunnel run（TUNNEL_TOKEN 环境变量）
 #   - credentials/local-managed tunnel：cloudflared tunnel --config <config.yml> run
 # 识别卸载归属时可显式选择两种历史模板，默认仍按 state 选择。
 _svc_tpl_tunnel_systemd() {
     local _token=""; [ -n "${1:-}" ] || _token=$(st_get '.argo.token')
     if [ "${1:-}" = token ] || { [ "${1:-}" != credentials ] && [ -n "${_token:-}" ] && [ "${_token}" != "null" ] && [ ! -f "${WORK_DIR}/tunnel.json" ]; }; then
-        # token 模式采用 Cloudflare 官方 --token 参数；token 通过 0600 EnvironmentFile 注入，避免写入 unit 和 tunnel.yml。
-        # 注意：官方 token CLI 模式会把 token 展开到进程 argv；若本机多用户不可信，请优先使用 credentials/local-managed 模式或加固 /proc 可见性。
-        printf '[Unit]\nDescription=Cloudflare Tunnel2go (token mode)\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nType=simple\nNoNewPrivileges=yes\nPrivateTmp=yes\nProtectHome=yes\nProtectSystem=full\nReadWritePaths=%s\nTimeoutStartSec=0\nEnvironmentFile=%s\nExecStart=%s tunnel --no-autoupdate run --token ${TUNNEL_TOKEN}\nRestart=on-failure\nRestartSec=5\nStandardOutput=journal\nStandardError=journal\n\n[Install]\nWantedBy=multi-user.target\n' \
+        # cloudflared 从 TUNNEL_TOKEN 环境变量读取，不在进程参数中展开。
+        printf '[Unit]\nDescription=Cloudflare Tunnel2go (token mode)\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nType=simple\nNoNewPrivileges=yes\nPrivateTmp=yes\nProtectHome=yes\nProtectSystem=full\nReadWritePaths=%s\nTimeoutStartSec=0\nEnvironmentFile=%s\nExecStart=%s tunnel --no-autoupdate run\nRestart=on-failure\nRestartSec=5\nStandardOutput=journal\nStandardError=journal\n\n[Install]\nWantedBy=multi-user.target\n' \
             "${WORK_DIR}" "${_ARGO_ENV_FILE}" "${ARGO_BIN}"
     else
         printf '[Unit]\nDescription=Cloudflare Tunnel2go (credentials mode)\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nType=simple\nNoNewPrivileges=yes\nPrivateTmp=yes\nProtectHome=yes\nProtectSystem=full\nReadWritePaths=%s\nTimeoutStartSec=0\nEnvironmentFile=-%s\nExecStart=%s tunnel --no-autoupdate --config %s run\nRestart=on-failure\nRestartSec=5\nStandardOutput=journal\nStandardError=journal\n\n[Install]\nWantedBy=multi-user.target\n' \
@@ -3291,7 +3602,7 @@ _svc_tpl_tunnel_openrc() {
     local _token=""; [ -n "${1:-}" ] || _token=$(st_get '.argo.token')
     if [ "${1:-}" = token ] || { [ "${1:-}" != credentials ] && [ -n "${_token:-}" ] && [ "${_token}" != "null" ] && [ ! -f "${WORK_DIR}/tunnel.json" ]; }; then
         # 不 source env 文件，避免把动态文件作为 shell 代码执行；只解析固定 TUNNEL_TOKEN 键。
-        printf '#!/sbin/openrc-run\ndescription="Cloudflare Tunnel2go (token mode)"\ndepend() { need net; }\nstart() {\n    if [ -f %s ]; then\n        TUNNEL_TOKEN=$(grep -m1 "^TUNNEL_TOKEN=" %s | cut -d= -f2-)\n        export TUNNEL_TOKEN\n    fi\n    ebegin "Starting tunnel2go"\n    start-stop-daemon --start --background \\\n        --make-pidfile --pidfile /var/run/tunnel2go.pid \\\n        --exec %s -- tunnel --no-autoupdate run --token "${TUNNEL_TOKEN}"\n    eend $?\n}\nstop() { start-stop-daemon --stop --pidfile /var/run/tunnel2go.pid; }\n' \
+        printf '#!/sbin/openrc-run\ndescription="Cloudflare Tunnel2go (token mode)"\ndepend() { need net; }\nstart() {\n    if [ -f %s ]; then\n        TUNNEL_TOKEN=$(grep -m1 "^TUNNEL_TOKEN=" %s | cut -d= -f2-)\n        export TUNNEL_TOKEN\n    fi\n    ebegin "Starting tunnel2go"\n    start-stop-daemon --start --background \\\n        --make-pidfile --pidfile /var/run/tunnel2go.pid \\\n        --exec %s -- tunnel --no-autoupdate run\n    eend $?\n}\nstop() { start-stop-daemon --stop --pidfile /var/run/tunnel2go.pid; }\n' \
             "${_ARGO_ENV_FILE}" "${_ARGO_ENV_FILE}" "${ARGO_BIN}"
     else
         printf '#!/sbin/openrc-run\ndescription="Cloudflare Tunnel2go (credentials mode)"\ndepend() { need net; }\nstart() {\n    ebegin "Starting tunnel2go"\n    start-stop-daemon --start --background \\\n        --make-pidfile --pidfile /var/run/tunnel2go.pid \\\n        --exec %s -- tunnel --no-autoupdate --config %s run\n    eend $?\n}\nstop() { start-stop-daemon --stop --pidfile /var/run/tunnel2go.pid; }\n' \
@@ -3313,12 +3624,24 @@ _svc_write_argo_env() {
     chmod 600 "${_ARGO_ENV_FILE}" 2>/dev/null || true
 }
 
+_openrc_supervision_available() {
+    command -v supervise-daemon >/dev/null 2>&1 && [ -w "$_X2G_ROOT/run/openrc" ]
+}
+
 svc_apply_xray() {
+    is_standalone && return 0
     if is_systemd; then
         _svc_write_file "${_SVC_SYSTEMD_DIR}/${_SVC_XRAY}.service" "$(_svc_tpl_xray_systemd)" || return 1
     else
         local _f="${_SVC_OPENRC_DIR}/${_SVC_XRAY}"
         local _mode='' _status=0
+        if ! _openrc_supervision_available; then
+            if [ -f "$_f" ] && grep -qx 'supervisor=supervise-daemon' "$_f"; then
+                log_error "现有服务依赖 OpenRC 监督器，请先恢复 supervise-daemon"; return 1
+            fi
+            log_warn "OpenRC 监督器不可用，使用后台模式（无自动重启）"
+            _mode=legacy
+        fi
         # 活跃的旧服务仍需原 pidfile 才能可靠停止，待停服后再切换监督方式。
         if [ -f "$_f" ] && grep -qx 'command_background=true' "$_f"; then
             svc_status "$_SVC_XRAY" || _status=$?
@@ -3331,6 +3654,7 @@ svc_apply_xray() {
 
 svc_apply_tunnel() {
     _svc_write_argo_env || return 1
+    is_standalone && return 0
     if is_systemd; then
         _svc_write_file "${_SVC_SYSTEMD_DIR}/${_SVC_TUNNEL}.service" "$(_svc_tpl_tunnel_systemd)" || return 1
     else
@@ -3355,7 +3679,7 @@ svc_restart_xray() {
 svc_enable_start_verify() {
     local _svc="$1" _max="${2:-0}" _mode="${3:-required}"
     local _enable_rc=0
-    svc_exec_mut enable "${_svc}" || _enable_rc=$?
+    if ! is_standalone; then svc_exec_mut enable "${_svc}" || _enable_rc=$?; fi
     if [ "${_enable_rc}" -ne 0 ] && [ "${_mode}" = "required" ]; then
         log_error "${_svc} 开机启用失败"
         return 1
@@ -3377,6 +3701,45 @@ svc_enable_start_verify() {
     log_ok "${_svc} 已启动"
 }
 
+# 从服务进程持有的 socket 匹配监听，避免把其他程序占用的端口判为就绪。
+_xray_listeners_ready() {
+    local _listeners _port _proto _pid='' _exe _arg _sockets _hex _table
+    local -a _tables
+    _listeners=$(_config_listeners) && [ -n "$_listeners" ] || return 1
+    if is_standalone; then
+        read -r _pid _ < "$WORK_DIR/$_SVC_XRAY.pid" || return 1
+    elif is_systemd; then
+        _pid=$(systemctl show --property=MainPID --value "$_SVC_XRAY.service" 2>/dev/null) || return 1
+    else
+        # OpenRC 监督器 PID 与实际服务 PID 不同。
+        for _exe in "$_PROC_ROOT"/[0-9]*/exe; do
+            [[ $_exe -ef $XRAY_BIN ]] || continue
+            IFS= read -r -d '' _arg < "${_exe%/exe}/cmdline" && [ "$_arg" = "$XRAY_BIN" ] || continue
+            [ -z "$_pid" ] || return 1
+            _pid=${_exe%/exe}; _pid=${_pid##*/}
+        done
+    fi
+    [[ $_pid =~ ^[1-9][0-9]*$ ]] || return 1
+    # BusyBox readlink 只接受一个路径。
+    _sockets=$({
+        readlink "$_PROC_ROOT/$_pid/fd/"* 2>/dev/null || {
+            local _fd
+            for _fd in "$_PROC_ROOT/$_pid/fd/"*; do readlink "$_fd" 2>/dev/null || :; done
+        }
+    } | sed -n 's/^socket:\[\([0-9]*\)\]$/\1/p') || return 1
+    [ -n "$_sockets" ] || return 1
+    while read -r _port _proto; do
+        printf -v _hex '%04X' "$_port" || return 1
+        _table="$_PROC_ROOT/net/$_proto"
+        _tables=("$_table")
+        [ ! -e "${_table}6" ] || _tables+=("${_table}6")
+        awk -v h="$_hex" -v proto="$_proto" -v ids="$_sockets" '
+            BEGIN {n=split(ids,a,"\n"); for(i=1;i<=n;i++) owned[a[i]]=1}
+            FNR>1 && ($10 in owned) && (proto=="tcp" ? $4=="0A" : $4=="07") && $2 ~ (":" h "$") {found=1}
+            END {exit !found}' "${_tables[@]}" 2>/dev/null || return 1
+    done <<< "$_listeners"
+}
+
 svc_verify_health() {
     local _svc="${1:-${_SVC_XRAY}}" _max="${2:-8}"
     log_step "验证服务 ${_svc} 就绪（最长 ${_max}s）..."
@@ -3386,13 +3749,14 @@ svc_verify_health() {
         if svc_exec status "${_svc}" >/dev/null 2>&1; then
             _active=$(( _active + 1 ))
             if [ "${_active}" -ge 2 ]; then
+                if [ "$_svc" = "$_SVC_XRAY" ]; then _xray_listeners_ready || continue; fi
                 log_ok "${_svc} 运行正常 (${_i}s 内就绪)"; return 0
             fi
         else
             _active=0
         fi
     done
-    log_error "${_svc} 启动失败"
+    log_error "${_svc} 启动或监听验证失败"
     # systemd status and journal output may include the tunnel token.
     if [ "${_svc}" = "${_SVC_TUNNEL}" ]; then
         log_warn "请检查本地 Tunnel 服务和认证配置"
@@ -3670,8 +4034,9 @@ _transaction_begin() {
     _TXN_PRE_TUNNEL_ACTIVE=$(_transaction_service_snapshot svc_status "${_SVC_TUNNEL}")
     _TXN_PRE_XRAY_ENABLED=$(_transaction_enablement_snapshot "${_SVC_XRAY}")
     _TXN_PRE_TUNNEL_ENABLED=$(_transaction_enablement_snapshot "${_SVC_TUNNEL}")
-    if [ "${_TXN_PRE_XRAY_ENABLED}" = unknown ] || [ "${_TXN_PRE_TUNNEL_ENABLED}" = unknown ]; then
-        log_error "服务启用范围未知或不支持，拒绝开始事务"
+    if [[ $_TXN_PRE_XRAY_ACTIVE == 2 || $_TXN_PRE_TUNNEL_ACTIVE == 2 ||
+          $_TXN_PRE_XRAY_ENABLED == unknown || $_TXN_PRE_TUNNEL_ENABLED == unknown ]]; then
+        log_error "服务运行状态或启用范围未知，拒绝开始事务"
         rm -rf -- "${_TXN_DIR}" 2>/dev/null || true
         _TXN_DIR="" _FW_SCOPE_DIR=""
         _transaction_lock_release
@@ -3711,7 +4076,7 @@ _transaction_service_snapshot() {
         return 0
     fi
     "${_query}" "${_name}" || _rc=$?
-    case "${_rc}" in 0) printf 1 ;; 1) printf 0 ;; *) printf 2 ;; esac
+    case "${_rc}" in 0) printf 1 ;; 1) printf 0 ;; 4) printf failed ;; *) printf 2 ;; esac
 }
 
 # Accept only the link to the ordinary managed fragment path. The caller
@@ -3848,13 +4213,18 @@ _transaction_restore_service() {
         _is_enabled=$(_transaction_enablement_snapshot "${_name}")
         _transaction_apply_service_enablement "${_name}" "${_was_enabled}" "${_is_enabled}" || return 1
     fi
-    if [ "${_was_active}" = 1 ] && [ "${_is_active}" = 0 ]; then
+    # failed 可修复。恢复时不主动制造故障，也不把新出现的失败当作已停止。
+    if [ "$_was_active" = failed ] && [ "$_is_active" != failed ]; then
+        _was_active=0
+        log_warn "$_name 原本处于 failed，回滚后保持停止"
+    fi
+    if [ "${_was_active}" = 1 ] && [ "${_is_active}" != 1 ]; then
         svc_exec_mut start "${_name}" >/dev/null 2>&1 || return 1
         svc_exec status "${_name}" >/dev/null 2>&1 || return 1
     elif [ "${_was_active}" = 1 ] && [ "${_reload}" = 1 ]; then
         svc_exec_mut restart "${_name}" >/dev/null 2>&1 || return 1
         svc_exec status "${_name}" >/dev/null 2>&1 || return 1
-    elif [ "${_was_active}" = 0 ] && [ "${_is_active}" = 1 ]; then
+    elif [ "${_was_active}" = 0 ] && [ "${_is_active}" != 0 ]; then
         svc_exec_mut stop "${_name}" >/dev/null 2>&1 || return 1
     fi
     [ "$(_transaction_enablement_snapshot "${_name}")" = "${_was_enabled}" ] &&
@@ -3893,6 +4263,7 @@ _transaction_restore_openrc_before_files() {
 }
 
 _transaction_rollback() {
+    if is_standalone; then _transaction_rollback_stop_standalone || return 1; fi
     local _failed=0 _restored_state _reload=0 _keep_service_files=0
     if is_openrc && { [ "${_install_transaction:-0}" -eq 1 ] ||
         [ -n "${_TXN_OPENRC_STARTS[${_SVC_TUNNEL}]:-}${_TXN_OPENRC_STARTS[${_SVC_XRAY}]:-}" ]; }; then
@@ -4671,7 +5042,7 @@ module_argo_enable_inner() {
     config_apply || return 1
     svc_apply_tunnel || return 1
     svc_reload_daemon || return 1
-    svc_exec_mut enable "${_SVC_TUNNEL}" || {
+    is_standalone || svc_exec_mut enable "${_SVC_TUNNEL}" || {
         log_error "Argo 服务启用失败"
         return 1
     }
@@ -4722,6 +5093,7 @@ module_argo_disable() {
 }
 
 _svc_remove_units() {
+    is_standalone && return 0
     local _name _dir _suffix=
     if is_systemd; then
         _dir="${_SVC_SYSTEMD_DIR}"
@@ -4851,6 +5223,7 @@ _web_hook_available() {
 }
 
 _web_create_check() {
+    if is_standalone; then log_error "沙盒不支持自动建站或 ACME 调度"; return 1; fi
     local _rc=0 _path _affected
     [ "$(st_get '.reality.enabled')" = true ] && [ -z "$(st_get '.web')" ] ||
         { log_error "请先启用 Reality，已有托管站需先移除"; return 1; }
@@ -4911,6 +5284,7 @@ _web_remove() {
 }
 
 _web_prompt() {
+    if is_standalone; then log_error "沙盒不提供托管建站"; return 1; fi
     local _domain _port _email _yes
     if [ "$1" = 5 ]; then
         prompt '移除托管网站并恢复第三方目标？保留证书及 ACME 记录 (y/N): ' _yes || return 0
@@ -4974,7 +5348,9 @@ _reality_site_menu() {
         _menu_print_action 2 "复用本机已有 HTTPS 网站（外部管理）"
     fi
     _menu_print_action 3 "检查本机网站"
-    if [ "$_runtime" = 1 ]; then
+    if is_standalone; then
+        log_info "沙盒仅支持复用已有网站，不提供托管建站和 ACME 续期"
+    elif [ "$_runtime" = 1 ]; then
         if [ -n "$_managed" ]; then _menu_print_action 5 "移除托管站并恢复第三方目标"
         else _menu_print_action 4 "自动创建 HTTPS 网站（独立 Nginx）"; fi
     fi
@@ -5434,6 +5810,7 @@ _module_cforigin_toggle_edge_h3_inner() {
 # ACME certificate automation for VLESS-XHTTP-H3
 # ==============================================================================
 acme_install() {
+    if is_standalone; then log_error "沙盒不支持自动建站或 ACME 调度"; return 1; fi
     local _email="${1:-}"
     [ -n "${_email:-}" ] || { log_error "ACME 邮箱不能为空"; return 1; }
     platform_pkg_require openssl && platform_pkg_require curl || return 1
@@ -5867,14 +6244,18 @@ _tls_cert_config() {
     while true; do
         local _choice
         log_title "证书来源"
-        for ((_choice=1; _choice<=_last; _choice++)); do
+        local _first=1
+        if is_standalone; then _first=4; log_info "沙盒不提供 ACME 签发和自动续期"; fi
+        for ((_choice=_first; _choice<=_last; _choice++)); do
             _menu_print_action "${_choice}" "${_sources[_choice-1]}"
         done
         _menu_print_back
-        prompt "选择证书来源 (0-${_last}，回车选 1): " _source || return 1
-        _source="${_source:-1}"
+        prompt "选择证书来源 (0 返回，回车选 $_first): " _source || return 1
+        _source="${_source:-$_first}"
         [ "${_source}" != 0 ] || return 1
         _menu_index_valid "${_source}" "${_last}" || { log_error '无效证书来源'; continue; }
+        [ "$_source" -ge "$_first" ] || continue
+        if is_standalone && [ "$_source" != 6 ]; then platform_pkg_require openssl || return 1; fi
         if [ "${_source}" = 5 ]; then
             _cert=$(st_get '.cforigin.cert'); _key=$(st_get '.cforigin.key')
             _check_tls_certificate "${_label}" "${_domain}" "${_cert}" "${_key}" || continue
@@ -5996,7 +6377,7 @@ _vlquic_apply_cert() {
 # Argo tunnel integration
 # ==============================================================================
 # 核心设计：
-#   - token/remote-managed tunnel：官方命令 cloudflared tunnel run --token <token>
+#   - token/remote-managed tunnel：官方命令 cloudflared tunnel run（TUNNEL_TOKEN 环境变量）
 #     token 仅存入 0600 env 文件；ingress 由 Cloudflare Zero Trust 远端配置管理。
 #   - credentials/local-managed tunnel：官方命令 cloudflared tunnel --config tunnel.yml run
 #     tunnel.yml 包含 tunnel ID、credentials-file 与本地 ingress。
@@ -6137,7 +6518,7 @@ argo_apply_fixed_tunnel_from_state() {
     _argo_prepare_fixed_tunnel_from_state || return 1
     svc_apply_tunnel || return 1
     svc_reload_daemon || return 1
-    svc_exec_mut enable "${_SVC_TUNNEL}" || {
+    is_standalone || svc_exec_mut enable "${_SVC_TUNNEL}" || {
         log_error "Argo 服务启用失败"
         return 1
     }
@@ -6403,15 +6784,8 @@ _xray_upgrade_cleanup() {
 }
 
 _xray_upgrade_service_state() {
-    local _state=0 _active
-    is_systemd || is_openrc || return 2
-    _svc_runtime_state "${_SVC_XRAY}" || _state=$?
-    [ "${_state}" -eq 1 ] && is_systemd || return "${_state}"
-
-    _svc_systemd_unit_presence "${_SVC_XRAY}" || return $?
-    _active=$(systemctl show --property=ActiveState --value "${_SVC_XRAY}.service" 2>/dev/null) || return 2
-    [ "${_active}" = inactive ] && return 1
-    return 2
+    is_systemd || is_openrc || is_standalone || return 2
+    _svc_runtime_state "$_SVC_XRAY"
 }
 
 # 仅用于内核升级和脚本启动的下载、暂存及只读检查；禁止在任务中启动服务。
@@ -6719,7 +7093,7 @@ download_cloudflared() {
         log_ok "使用系统已安装的 cloudflared: ${_existing_cf}"
         return 0
     fi
-    if command -v apk >/dev/null 2>&1; then
+    if is_standalone || command -v apk >/dev/null 2>&1; then
         platform_pkg_require curl || return 1
         _alpine_download_cloudflared
         return $?
@@ -6729,7 +7103,6 @@ download_cloudflared() {
     # 官方最佳实践优先：使用 Cloudflare 软件仓库/系统包管理器安装 cloudflared，避免脚本自管裸二进制校验链。
     log_step "通过系统包管理器安装 cloudflared..."
     if command -v apt-get >/dev/null 2>&1; then
-        platform_pkg_require ca-certificates update-ca-certificates || return 1
         platform_pkg_require curl curl || return 1
         mkdir -p /usr/share/keyrings
         curl -fsSL https://pkg.cloudflare.com/cloudflare-main.gpg \
@@ -6772,6 +7145,7 @@ EOF
 # Install and uninstall
 # ==============================================================================
 _install_detect_existing_xray() {
+    is_standalone && return 1
     command -v systemctl >/dev/null 2>&1 && \
         systemctl list-unit-files 2>/dev/null | grep -qiE '^xray[^2]' && return 0
     [ -f /etc/init.d/xray ] && return 0
@@ -6894,7 +7268,7 @@ module_xray_uninstall() {
     local _a; prompt "确定要卸载 xray2go？(y/N): " _a || return 1
     case "${_a:-n}" in y|Y) :;; *) log_info "已取消"; return 0;; esac
     command -v flock >/dev/null 2>&1 || { log_error "卸载需要 flock，以保护并发操作"; return 1; }
-    case "${_G_INIT_SYS}" in systemd|openrc) ;; *) platform_detect_init || return 1 ;; esac
+    case "${_G_INIT_SYS}" in systemd|openrc|standalone) ;; *) platform_detect_init || return 1 ;; esac
     with_lock _module_xray_uninstall_locked
 }
 
@@ -6941,6 +7315,12 @@ _uninstall_managed_files() {
 # 完整历史模板匹配；只忽略模板落盘时可能省略的末尾换行。
 # 缺失 unit（即使 init 仍缓存同名服务）、链接、自定义内容均不能证明归属。
 _uninstall_service_is_managed() {
+    if is_standalone; then
+        local _status=0
+        svc_status "$1" || _status=$?
+        [ "$_status" -le 1 ]
+        return $?
+    fi
     local _name="$1" _resume="${2:-0}" _path _content _fragment _dropins _reload _exec _expected_exec _prefix
     local _init _load _active _rc=0
     if is_systemd; then
@@ -7069,6 +7449,7 @@ _uninstall_finish_locked() {
 
 # 先移除服务，再清理文件。中途退出时，状态仍在，下一次逐项核对剩余内容。
 _web_uninstall() {
+    is_standalone && return 0
     local _G_STATE _rc=0 _unit
     _unit=$(_web_unit) || return 1
     if [ ! -e "$_unit" ] && [ ! -L "$_unit" ] && [ ! -e "$_WEB_CONF" ] &&
@@ -7177,6 +7558,11 @@ _module_xray_uninstall_locked() {
 }
 
 # XRAY2GO_UPDATE_HANDSHAKE=2
+# XRAY2GO_HOME_LAYOUT=1
+_script_candidate_compatible() {
+    grep -Fqx '# XRAY2GO_UPDATE_HANDSHAKE=2' "$1" || return 1
+    if is_standalone; then grep -Fqx '# XRAY2GO_HOME_LAYOUT=1' "$1" || return 1; fi
+}
 # 发布前写 no-old-menu；只有原锁下恢复发布材料后才能写 rolled-back。
 # 新版关闭借用的锁描述符后写 ready，再等发布者释放原锁。
 _script_handoff_candidate_gate() {
@@ -7309,8 +7695,8 @@ _install_main_script() {
         log_error "下载的脚本未通过 Bash 格式或语法检查"
         return 1
     fi
-    if ! grep -Fqx '# XRAY2GO_UPDATE_HANDSHAKE=2' "${_stage}/xray2go"; then
-        log_error "下载的脚本未声明启动交接协议，拒绝发布"
+    if ! _script_candidate_compatible "${_stage}/xray2go"; then
+        log_error "下载的脚本不支持当前数据目录或启动交接协议，拒绝发布"
         return 1
     fi
     chmod 755 -- "${_stage}/xray2go" || { log_error "无法设置脚本执行权限"; return 1; }
@@ -7349,7 +7735,7 @@ _install_main_script() {
         return 1
     fi
     _update_previous_pid="${!:-}" _update_launching=1
-    ( BASH_ENV='' exec "${BASH}" --noprofile --norc "${SELF_DEST}" --_xray-update-start "${_handoff}" ) <&0 &
+    ( X2G_HANDOFF_ROOT="$WORK_DIR" BASH_ENV='' exec "${BASH}" --noprofile --norc "${SELF_DEST}" --_xray-update-start "${_handoff}" ) <&0 &
     _update_child=$! _update_launching=0
     while [ ! -e "${_handoff}/ready" ]; do
         if ! kill -0 "${_update_child}" 2>/dev/null; then
@@ -7440,7 +7826,6 @@ module_config_update_uuid() {
 # ── 单文件模块注册表 / 管理子菜单辅助 ─────────────────────────────────────────
 
 # 集中维护模块 ID 与公共动作处理器；专用字段动作仍在 module_dispatch 中显式列出。
-_MODULE_IDS="argo ff reality vltcp vlquic cforigin socks http ss2022"
 
 declare -A _MODULE_LABELS=(
     [argo]="Argo"
@@ -7453,80 +7838,23 @@ declare -A _MODULE_LABELS=(
     [http]="HTTP 代理"
     [ss2022]="Shadowsocks 2022"
 )
-declare -A _MODULE_MENU_FN=(
-    [argo]=unified_menu_argo
-    [ff]=unified_menu_freeflow
-    [reality]=unified_menu_reality
-    [vltcp]=unified_menu_vltcp
-    [vlquic]=unified_menu_vlquic
-    [cforigin]=unified_menu_cforigin
-    [socks]=unified_menu_socks
-    [http]=unified_menu_http
-    [ss2022]=unified_menu_ss2022
-)
-declare -A _MODULE_RESTART_TARGET=(
-    [argo]=argo
-    [ff]=xray
-    [reality]=xray
-    [vltcp]=xray
-    [vlquic]=xray
-    [cforigin]=xray
-    [socks]=xray
-    [http]=xray
-    [ss2022]=xray
-)
-declare -A _MODULE_ENABLE_FN=(
-    [argo]=module_argo_enable
-    [ff]=module_ff_enable
-    [reality]=module_reality_enable
-    [vltcp]=module_vltcp_enable
-    [vlquic]=module_vlquic_enable
-    [cforigin]=module_cforigin_enable
-    [socks]=module_socks_enable
-    [http]=module_http_enable
-    [ss2022]=module_ss2022_enable
-)
-declare -A _MODULE_DISABLE_FN=(
-    [argo]=module_argo_disable
-    [ff]=module_ff_disable
-    [reality]=module_reality_disable
-    [vltcp]=module_vltcp_disable
-    [vlquic]=module_vlquic_disable
-    [cforigin]=module_cforigin_disable
-    [socks]=module_socks_disable
-    [http]=module_http_disable
-    [ss2022]=module_ss2022_disable
-)
-declare -A _MODULE_UNINSTALL_FN=(
-    [argo]=module_argo_uninstall
-    [ff]=module_ff_uninstall
-    [reality]=module_reality_uninstall
-    [vltcp]=module_vltcp_uninstall
-    [vlquic]=module_vlquic_uninstall
-    [cforigin]=module_cforigin_uninstall
-    [socks]=module_socks_uninstall
-    [http]=module_http_uninstall
-    [ss2022]=module_ss2022_uninstall
-)
-declare -A _MODULE_UPDATE_PORT_FN=(
-    [argo]=module_argo_update_port
-    [ff]=module_ff_update_port
-    [reality]=module_reality_update_port
-    [vltcp]=module_vltcp_update_port
-    [vlquic]=module_vlquic_update_port
-    [cforigin]=module_cforigin_update_port
-    [socks]=module_socks_update_port
-    [http]=module_http_update_port
-    [ss2022]=module_ss2022_update_port
-)
-declare -A _MODULE_UPDATE_LISTEN_FN=(
-    [vltcp]=module_vltcp_update_listen
-    [vlquic]=module_vlquic_update_listen
-    [cforigin]=module_cforigin_update_listen
-    [socks]=module_socks_update_listen
-    [http]=module_http_update_listen
-    [ss2022]=module_ss2022_update_listen
-)
+# 通用动作按命名约定绑定；只有非标准名称或处理目标需要单独声明。
+declare -A _MODULE_MENU_FN=([ff]=unified_menu_freeflow) _MODULE_RESTART_TARGET=([argo]=argo)
+declare -A _MODULE_ENABLE_FN=() _MODULE_DISABLE_FN=() _MODULE_UNINSTALL_FN=()
+declare -A _MODULE_UPDATE_PORT_FN=() _MODULE_UPDATE_LISTEN_FN=()
+_module_register_actions() {
+    local _id
+    for _id in "${_BUILTIN_PLUGINS[@]}"; do
+        : "${_MODULE_MENU_FN[$_id]:=unified_menu_$_id}" "${_MODULE_RESTART_TARGET[$_id]:=xray}"
+        _MODULE_ENABLE_FN[$_id]="module_${_id}_enable"
+        _MODULE_DISABLE_FN[$_id]="module_${_id}_disable"
+        _MODULE_UNINSTALL_FN[$_id]="module_${_id}_uninstall"
+        _MODULE_UPDATE_PORT_FN[$_id]="module_${_id}_update_port"
+        if declare -F "module_${_id}_update_listen" >/dev/null; then
+            _MODULE_UPDATE_LISTEN_FN[$_id]="module_${_id}_update_listen"
+        fi
+    done
+}
 
 module_registry_has() {
     local _id="${1:-}"
@@ -7665,6 +7993,7 @@ module_status_action() {
         xray)
             case "$(_deployment_state)" in
                 running)     printf 'running'; return 0 ;;
+                failed)      printf 'failed'; return 1 ;;
                 stopped)     printf 'stopped'; return 1 ;;
                 uninstalled) printf 'not installed'; return 2 ;;
                 *)           printf 'unknown'; return 4 ;;
@@ -7942,6 +8271,7 @@ _deployment_state() {
     _svc_runtime_state "${_SVC_XRAY}" || _status=$?
     case "${_status}" in
         0) printf 'running' ;;
+        4) printf 'failed' ;;
         1)
             if ! is_systemd || check_xray_install; then
                 printf 'stopped'
@@ -7979,6 +8309,7 @@ _menu_render() {
     log_title "Xray-2go 控制台"
     case "${_MENU_STATE}" in
         running) printf '  Xray  %s运行中%s\n' "${C_GRN}" "${C_RST}" ;;
+        failed) printf '  Xray  %s启动失败，可在维护菜单重试%s\n' "$C_YLW" "$C_RST" ;;
         stopped) printf '  Xray  %s已安装 · 未运行%s\n' "${C_YLW}" "${C_RST}" ;;
         *) printf '  Xray  %s状态未知%s\n' "${C_YLW}" "${C_RST}" ;;
     esac
@@ -8141,7 +8472,7 @@ _menu_maintenance() {
 
 _menu_node_health() {
     case "${_MENU_STATE:-unknown}" in
-        stopped) printf '  可导出已保存配置，当前服务未运行。\n' ;;
+        failed|stopped) printf '  可导出已保存配置，当前服务未运行。\n' ;;
         unknown) printf '  Xray 状态未知，以下节点根据已保存配置生成。\n' ;;
     esac
 }
@@ -8937,6 +9268,7 @@ install_execute_current_plan() {
     fi
 
     log_ok "══ 安装完成，服务已启动 ══"
+    if is_standalone; then log_info "沙盒重启后请重新运行脚本，从维护菜单启动服务。"; fi
     if [ "${_MENU_HIDE_LINKS:-0}" -eq 1 ]; then
         log_info '在首页选择「查看与导出节点」获取客户端配置。'
         cforigin_print_cloudflare_hint
@@ -10129,7 +10461,17 @@ install_wizard_require_argo_auth() {
 }
 
 install_wizard_reality() {
-    preset_apply_reality_tcp_default || return 1
+    if is_standalone && [ -n "${SERVER_PORT:-}" ]; then
+        local _port
+        prompt '平台分配给 Reality 的 TCP 端口（不要填写 SSH 端口）: ' _port || return 1
+        val_port "$_port" >/dev/null || return 1
+        local _rc=0
+        _port_mgr_probe tcp "$_port" || _rc=$?
+        [ "$_rc" = 1 ] || { log_error "端口已占用或无法确认空闲"; return 1; }
+        preset_apply_reality_tcp_default "$_port" || return 1
+    else
+        preset_apply_reality_tcp_default || return 1
+    fi
     install_wizard_confirm
 }
 
@@ -10239,11 +10581,27 @@ menu() {
 }
 
 _doctor_resources() {
-    local _proc="$_X2G_ROOT/proc" _exe _label _rss _hz _cpu
+    local _proc="$_PROC_ROOT" _exe _label _rss _hz _cpu
     _hz=$(getconf CLK_TCK 2>/dev/null) || _hz=""
-    if [ -r "$_proc/meminfo" ]; then
+    local _cg="${_PROC_ROOT%/proc}/sys/fs/cgroup" _limit _used _quota _period
+    if is_standalone; then
+        echo '服务管理：独立进程（无开机自启或常驻监督）'
+        if [ -x "$_X2G_ROOT/tools/usr/bin/jq" ]; then echo 'jq：私有目录'; else echo 'jq：系统环境'; fi
+    fi
+    if [ -r "$_cg/memory.max" ] && read -r _limit < "$_cg/memory.max" && [[ $_limit =~ ^[0-9]+$ ]]; then
+        echo "cgroup 内存上限 $((_limit/1048576)) MiB"
+        if [ -r "$_cg/memory.current" ] && read -r _used < "$_cg/memory.current" && [[ $_used =~ ^[0-9]+$ ]]; then
+            echo "cgroup 已用内存 $((_used/1048576)) MiB"
+        fi
+    elif [ -r "$_proc/meminfo" ]; then
         awk '/^MemTotal:/ {printf "系统内存 %.0f MiB\n",$2/1024}
              /^MemAvailable:/ {printf "可用内存 %.0f MiB\n",$2/1024}' "$_proc/meminfo"
+    fi
+    if [ -r "$_cg/cpu.max" ] && read -r _quota _period < "$_cg/cpu.max" && [[ $_quota =~ ^[0-9]+$ && $_period =~ ^[1-9][0-9]*$ ]]; then
+        awk -v q="$_quota" -v p="$_period" 'BEGIN {printf "cgroup CPU 配额 %.2f 核\n",q/p}'
+    fi
+    if [ -r "$_cg/pids.max" ] && read -r _limit < "$_cg/pids.max" && [[ $_limit =~ ^[0-9]+$ ]]; then
+        echo "cgroup PID 上限 $_limit"
     fi
     [ -d "$WORK_DIR" ] || return 0
     df -Pk "$WORK_DIR" 2>/dev/null | awk 'NR==2 && $4~/^[0-9]+$/ {printf "磁盘可用 %.0f MiB\n",$4/1024}' || :
@@ -10268,6 +10626,16 @@ _doctor_resources() {
 }
 
 # 仅在本次诊断内按协议合并查询，保留配置中关心的端口。
+# 读取实际生效的配置，doctor 无须执行外部插件。
+_config_listeners() {
+    jq -r '.inbounds[] | select(.port|type=="number") |
+        .port as $port |
+        (if .protocol=="shadowsocks" then ((.settings.network // "tcp") | split(",")[])
+         elif .streamSettings.tlsSettings.alpn==["h3"] or .streamSettings.network=="quic" or .streamSettings.network=="hysteria" then "udp"
+         else "tcp" end) |
+        if .=="tcp" or .=="udp" then [$port,.] | @tsv else error("invalid transport") end' "$CONFIG_FILE" 2>/dev/null
+}
+
 _doctor_listening_ports() {
     local _proto="$1" _wanted="$2" _tool _flags _matches
     for _tool in ss netstat; do
@@ -10332,6 +10700,7 @@ _doctor() {
     case $_status in
         0) echo 'Xray 服务运行中' ;;
         1) echo 'Xray 服务未运行'; _rc=1 ;;
+        4) echo 'Xray 服务启动失败（failed）'; _rc=1 ;;
         *) echo 'Xray 服务未确认'; _rc=2 ;;
     esac
     if _G_STATE=$(_st_read_object "$STATE_FILE"); then
@@ -10371,8 +10740,7 @@ _doctor() {
     fi
     if _xray_upgrade_test_config "$XRAY_BIN" >/dev/null 2>&1; then echo 'Xray 配置通过'
     else echo 'Xray 配置检查失败'; _rc=1; fi
-    _ports=$(jq -r '.inbounds[] | select(.port|type=="number") |
-        [.port, (if .streamSettings.tlsSettings.alpn==["h3"] or .streamSettings.network=="quic" or .streamSettings.network=="hysteria" then "udp" else "tcp" end)] | @tsv' "$CONFIG_FILE" 2>/dev/null) || return 1
+    _ports=$(_config_listeners) || return 1
     local -A _wanted=() _listening=()
     while read -r _port _proto; do
         [ -n "$_port" ] || continue
@@ -10470,16 +10838,22 @@ cli_dispatch() {
 # Entrypoint
 # ==============================================================================
 main() {
+    if is_standalone && [ "$#" = 1 ] && [[ $1 == doctor || $1 == check-update ]]; then
+        _standalone_use_tools readonly || return 1
+    fi
     if [ "$#" = 1 ] && [ "$1" = check-update ]; then _core_check; return $?; fi
 
     if [ "$#" = 1 ] && [ "$1" = doctor ]; then _doctor; return $?; fi
     if [ "${1:-}" = --_renew-cert ]; then
+        is_standalone && return 1
         [ "$#" -eq 2 ] && check_root && platform_detect_init && _renew_certificate "$2"
         return $?
     fi
     local _update_control=''
     if [ "${1:-}" = --_xray-update-start ]; then
         [ "$#" -eq 2 ] && [ -d "$2" ] && [ "/proc/${BASHPID}/fd/9" -ef "${_LOCK_FILE}" ] || return 1
+        [ "${X2G_HANDOFF_ROOT:-}" = "$WORK_DIR" ] || return 1
+        unset X2G_HANDOFF_ROOT
         _update_control="$2"
         _TXN_LOCK_FD=9 _TXN_LOCK_BORROWED=1
         shift 2
@@ -10489,7 +10863,18 @@ main() {
         cli_dispatch
         return
     fi
-    check_root
+    if is_standalone; then
+        if _uninstall_pending; then
+            _standalone_safe_root || return 1
+            # 卸载不依赖下载工具，只加载仍可用的状态解析器。
+            if [ -x "$_X2G_ROOT/tools/usr/bin/jq" ]; then _standalone_use_tools || log_warn "卸载恢复将跳过损坏的私有 jq"; fi
+        else
+            if [ -z "$_update_control" ]; then _standalone_prepare || return 1; fi
+            _standalone_use_tools || return 1
+        fi
+    else
+        check_root
+    fi
     if _uninstall_pending; then
         [ -z "${_update_control}" ] || return 1
         [ "${_CLI_ACTION}" = menu ] || { log_error "卸载未完成，请从主菜单选择继续卸载"; return 1; }
@@ -10523,6 +10908,7 @@ main() {
     _update_control=''
     cli_dispatch
 }
+_module_register_actions
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then
     main "$@"
 fi

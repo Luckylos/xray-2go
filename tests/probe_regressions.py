@@ -88,6 +88,7 @@ def test_lifecycle_lock_service_and_pending_guards():
         svc_verify_health() { return 0; }
         if svc_enable_start_verify xray2go 2 required; then exit 44; fi
         svc_exec() { return "$query_rc"; }
+        systemctl() { case $2 in --property=LoadState) echo loaded;; --property=ActiveState) echo inactive;; *) return 99;; esac; }
         query_rc=3; if svc_status xray2go; then exit 45; else [[ $? == 1 ]] || exit 46; fi
         query_rc=4; if svc_status xray2go; then exit 47; else [[ $? == 1 ]] || exit 48; fi
         query_rc=1; if svc_status xray2go; then exit 49; else [[ $? == 2 ]] || exit 50; fi
@@ -696,7 +697,7 @@ HOOKS
         platform_pkg_require fixture-package fixture-bin || exit 100
         [[ $installed == 1 ]] || exit 101
     ''')
-    assert '新版启动缺少依赖 curl' in out, out
+    assert '请由系统提供支持 HTTPS 的 curl' in out, out
 
 
 def test_runtime_script_update_installs_and_runs_main_branch():
@@ -2170,6 +2171,7 @@ def test_openrc_keeps_running_legacy_supervisor():
         _G_INIT_SYS=openrc
         mkdir -p "$_SVC_OPENRC_DIR" "$WORK_DIR"
         f=$_SVC_OPENRC_DIR/$_SVC_XRAY
+        _openrc_supervision_available() { return 0; }
         _svc_tpl_xray_openrc_legacy > "$f"
         svc_status() { return 0; }
         svc_apply_xray
@@ -2283,7 +2285,7 @@ def test_uninstall_recognizes_historical_templates_without_state_and_retries():
                                     if [[ $4 == "$_SVC_XRAY.service" ]]; then
                                         argv="$XRAY_BIN run -c $CONFIG_FILE"
                                     elif [[ $auth == token ]]; then
-                                        argv="$ARGO_BIN tunnel --no-autoupdate run --token "'${TUNNEL_TOKEN}'
+                                        argv="$ARGO_BIN tunnel --no-autoupdate run"
                                     else
                                         argv="$ARGO_BIN tunnel --no-autoupdate --config $WORK_DIR/tunnel.yml run"
                                     fi
@@ -3913,7 +3915,7 @@ def test_openrc_first_deploy_stops_services_before_removing_init_files():
     for stop_fails in ('no', 'yes'):
         cp = run_bash_result(f'stop_fails={stop_fails}\n' + r'''
             source ./xray_2go.sh
-            _G_INIT_SYS=openrc
+            _G_INIT_SYS=openrc; _xray_listeners_ready() { return 0; }
             st_init || exit 2
             st_set '.argo.enabled=false | .reality.enabled=false' || exit 3
             clear() { :; }
@@ -3961,7 +3963,7 @@ def test_openrc_first_deploy_rollback_attempts_services_and_firewall_independent
     for mode in ('disable-fails', 'stop-fails', 'missing-unstarted', 'missing-started'):
         cp = run_bash_result(f'mode={mode}\n' + r'''
             source ./xray_2go.sh
-            _G_INIT_SYS=openrc
+            _G_INIT_SYS=openrc; _xray_listeners_ready() { return 0; }
             st_init && st_set '.argo.enabled = true | .reality.enabled = false' || exit 2
             events="$WORK_DIR/rollback.events"
             tunnel_init="$_SVC_OPENRC_DIR/$_SVC_TUNNEL"
@@ -4214,7 +4216,7 @@ st_init >/dev/null 2>&1
 st_set '.argo.enabled = true' >/dev/null
 st_persist >/dev/null 2>&1
 _SERVICE_ACTIVE=1
-is_systemd() { return 0; }
+is_systemd() { return 0; }; _svc_systemd_inactive_state() { return 1; }
 boot="$_SVC_SYSTEMD_DIR/multi-user.target.wants/$_SVC_TUNNEL.service"
 mkdir -p "${boot%/*}"
 _svc_tpl_tunnel_systemd credentials > "$_SVC_SYSTEMD_DIR/$_SVC_TUNNEL.service"
@@ -4520,7 +4522,7 @@ def test_commit_helpers_fail_closed_on_firewall_reconcile():
 def test_socks5_module_option_and_plugin_contract():
     assert_true('_plugin_write_socks()' in TEXT, "SOCKS5 built-in plugin must be installed")
     assert_true('_MODULE_IDS="argo ff reality vltcp vlquic cforigin socks http ss2022"' in TEXT, "module registry must include socks and http")
-    assert_true('[socks]="SOCKS5"' in TEXT and '[socks]=unified_menu_socks' in TEXT, "SOCKS5 registry metadata missing")
+    assert_true('[socks]="SOCKS5"' in TEXT and 'unified_menu_socks()' in TEXT and '_MODULE_MENU_FN[$_id]:=unified_menu_$_id' in TEXT, "SOCKS5 registry metadata missing")
     assert_true('_MODULE_ENABLE_FN' in TEXT and '_MODULE_UPDATE_PORT_FN' in TEXT and 'module_registry_dispatch_common' in TEXT, "SOCKS5 common actions must use registry dispatch")
     for token in ['socks:update_auth)', 'socks:update_user)', 'socks:update_pass)']:
         assert_true(token in TEXT, f"SOCKS5 specialized dispatch route missing: {token}")
@@ -4542,7 +4544,7 @@ def test_socks5_link_is_generated_and_displayed():
 
 def test_http_proxy_module_option_and_plugin_contract():
     assert_true('_plugin_write_http()' in TEXT, "HTTP proxy built-in plugin must be installed")
-    assert_true('[http]="HTTP 代理"' in TEXT and '[http]=unified_menu_http' in TEXT, "HTTP proxy registry metadata missing")
+    assert_true('[http]="HTTP 代理"' in TEXT and 'unified_menu_http()' in TEXT and '_MODULE_MENU_FN[$_id]:=unified_menu_$_id' in TEXT, "HTTP proxy registry metadata missing")
     assert_true('_MODULE_ENABLE_FN' in TEXT and '_MODULE_UPDATE_PORT_FN' in TEXT and 'module_registry_dispatch_common' in TEXT, "HTTP proxy common actions must use registry dispatch")
     for token in ['http:update_auth)', 'http:update_user)', 'http:update_pass)']:
         assert_true(token in TEXT, f"HTTP proxy specialized dispatch route missing: {token}")
@@ -4661,6 +4663,478 @@ def test_reality_preset_auto_random_port_when_443_busy():
     assert_true('port=23456' in out, "reality preset should auto-switch to random high port when 443 is busy")
 
 
+def test_standalone_pipe_entry_and_system_isolation():
+    run_bash(r"""
+        set -e
+        mkdir -p "$HOME" "$X2G_TEST_ROOT/proc/1"
+        echo tini > "$X2G_TEST_ROOT/proc/1/comm"
+        bash <(cat ./xray_2go.sh) --help >"$HOME/help"
+        grep -q 'xray2go' "$HOME/help"
+        test ! -e "$HOME/.xray2go"
+        source ./xray_2go.sh
+        platform_detect_init
+        for cmd in apt-get systemctl rc-service rc-update sysctl iptables ufw firewall-cmd; do
+            eval "$cmd"'() { touch "$HOME/system-change"; return 1; }'
+        done
+        if platform_pkg_require no-such-xray2go-tool; then exit 1; fi
+        svc_apply_xray
+        svc_reload_daemon
+        fw_reconcile
+        fw_force_cleanup
+        lifecycle_apply_sysctl
+        lifecycle_apply_hosts_patch
+        test ! -e "$HOME/system-change"
+        test ! -e "$HOME/.xray2go"
+    """)
+
+
+def test_standalone_token_is_silent():
+    run_bash(r"""
+        set -e
+        mkdir -p "$HOME" "$X2G_TEST_ROOT/proc/1"
+        echo tini > "$X2G_TEST_ROOT/proc/1/comm"
+        source ./xray_2go.sh
+        platform_detect_init
+        mkdir -m 700 "$_X2G_ROOT"
+        mkdir -p "$WORK_DIR"
+        printf '%s\n' TUNNEL_TOKEN=synthetic_marker_test_only >"$_ARGO_ENV_FILE"
+        _bin=$ARGO_BIN
+        _standalone_args >"$HOME/out" 2>&1
+        test ! -s "$HOME/out"
+        test "$TUNNEL_TOKEN" = synthetic_marker_test_only
+        [[ "${_args[*]}" != *"$TUNNEL_TOKEN"* ]]
+    """)
+
+
+def test_standalone_pending_without_download_tools():
+    run_bash(r"""
+        set -e
+        mkdir -p "$HOME" "$X2G_TEST_ROOT/proc/1"
+        echo tini > "$X2G_TEST_ROOT/proc/1/comm"
+        source ./xray_2go.sh
+        platform_detect_init
+        mkdir -m 700 "$_X2G_ROOT"
+        mkdir -p "$WORK_DIR"
+        touch "$_UNINSTALL_PENDING"
+        mkdir "$_X2G_ROOT/tools"
+        _menu_pending_uninstall(){ touch "$HOME/retry"; }
+        main
+        test -f "$HOME/retry"
+    """)
+
+
+def test_standalone_unknown_blocks_writes():
+    run_bash(r"""
+        set -e
+        mkdir -p "$HOME" "$X2G_TEST_ROOT/proc/1"
+        echo tini > "$X2G_TEST_ROOT/proc/1/comm"
+        source ./xray_2go.sh
+        platform_detect_init
+        mkdir -m 700 "$_X2G_ROOT"
+        mkdir -p "$WORK_DIR"
+        st_init
+        echo invalid >"$WORK_DIR/xray2go.pid"
+        if _transaction_run check touch "$HOME/written"; then exit 3; fi
+        test ! -e "$HOME/written"
+    """)
+
+
+def test_standalone_rollback_attempts_both():
+    run_bash(r"""
+        set -e
+        mkdir -p "$HOME" "$X2G_TEST_ROOT/proc/1"
+        echo tini > "$X2G_TEST_ROOT/proc/1/comm"
+        source ./xray_2go.sh
+        platform_detect_init
+        mkdir -m 700 "$_X2G_ROOT"
+        mkdir -p "$WORK_DIR"
+        svc_exec_mut(){ echo "$2" >> "$HOME/calls"; [[ $2 != "$_SVC_TUNNEL" ]]; }
+        if _transaction_rollback_stop_standalone; then exit 1; fi
+        grep -Fxq "$_SVC_XRAY" "$HOME/calls"
+    """)
+
+
+def test_standalone_interrupted_start():
+    run_bash(r"""
+        set -e
+        mkdir -p "$HOME" "$X2G_TEST_ROOT/proc/1"
+        echo tini > "$X2G_TEST_ROOT/proc/1/comm"
+        source ./xray_2go.sh
+        platform_detect_init
+        mkdir -m 700 "$_X2G_ROOT"
+        mkdir -p "$WORK_DIR"
+        cp "$(command -v sleep)" "$XRAY_BIN"
+        _standalone_args(){ _args=("$XRAY_BIN" 7); }
+        sleep(){ echo "$!" >"$HOME/child"; command sleep 0.2; kill -TERM "$BASHPID"; }
+        if svc_exec_mut start "$_SVC_XRAY"; then exit 1; fi
+        pid=$(cat "$HOME/child")
+        command sleep 0.2
+        if [[ /proc/$pid/exe -ef $XRAY_BIN ]]; then kill -TERM "$pid"; exit 2; fi
+        test ! -e "$WORK_DIR/xray2go.pid"
+    """)
+
+
+def test_plugin_reuses_only_unchanged_builtins():
+    run_bash(r"""
+        set -e
+        mkdir -p "$HOME" "$X2G_TEST_ROOT/proc/1"
+        echo tini > "$X2G_TEST_ROOT/proc/1/comm"
+        source ./xray_2go.sh
+        platform_detect_init
+        mkdir -m 700 "$_X2G_ROOT"
+        mkdir -p "$WORK_DIR"
+        plugin_refresh_runtime
+        _plg_http_enabled(){ return 45; }
+        eval "$(declare -f _plugin_stage_functions | sed '1s/_plugin_stage_functions/_stage_original/')"
+        _plugin_stage_functions(){ echo "$2" >> "$HOME/staged"; _stage_original "$@"; }
+        plugin_refresh_runtime
+        test "$(cat "$HOME/staged")" = http
+        test "${#_PLUGIN_REGISTRY[@]}" = 9
+    """)
+
+
+def test_doctor_ss2022_both_transports():
+    run_bash(r"""
+        set -e
+        mkdir -p "$HOME" "$X2G_TEST_ROOT/proc/1"
+        echo tini > "$X2G_TEST_ROOT/proc/1/comm"
+        source ./xray_2go.sh
+        platform_detect_init
+        mkdir -m 700 "$_X2G_ROOT"
+        mkdir -p "$WORK_DIR"
+        echo '{"inbounds":[{"protocol":"shadowsocks","port":8388,"settings":{"network":"tcp,udp"}}]}' > "$CONFIG_FILE"
+        echo '{}' > "$STATE_FILE"
+        _doctor_resources(){ :; }; _xray_upgrade_test_config(){ :; }; svc_status(){ :; }
+        _port_mgr_probe(){ [[ $1 == tcp ]]; }
+        if _doctor > "$HOME/result"; then exit 1; else test "$?" = 1; fi
+        grep -q 'udp/8388 未监听' "$HOME/result"
+        grep -q 'tcp/8388 本机有监听' "$HOME/result"
+    """)
+
+
+def test_port_probe_proc_tcp_states():
+    run_bash(r"""
+        set -e
+        mkdir -p "$HOME" "$X2G_TEST_ROOT/proc/1"
+        echo tini > "$X2G_TEST_ROOT/proc/1/comm"
+        source ./xray_2go.sh
+        platform_detect_init
+        mkdir -m 700 "$_X2G_ROOT"
+        mkdir -p "$WORK_DIR"
+        ss(){ return 1; }; netstat(){ return 1; }
+        mkdir -p "$_PROC_ROOT/net"
+        for state in 01 06 0A; do
+            printf 'header\n0: 00000000:01BB 00000000:0000 %s\n' "$state" >"$_PROC_ROOT/net/tcp"
+            rc=0; _port_mgr_probe tcp 443 || rc=$?
+            if [[ $state == 0A ]]; then test "$rc" = 0; else test "$rc" = 1; fi
+        done
+    """)
+
+
+def test_systemd_runtime_distinguishes_failure():
+    run_bash(r"""
+        set -e
+        mkdir -p "$HOME" "$X2G_TEST_ROOT/proc/1"
+        source ./xray_2go.sh
+        mkdir -p "$WORK_DIR"
+        _G_INIT_SYS=systemd
+        systemctl(){ case $1 in is-active) [[ $active == active ]] || return 3;; show) case "$2" in --property=LoadState) echo loaded;; --property=ActiveState) echo "$active";; esac;; esac; }
+        sleep(){ :; }
+        for active in inactive failed activating deactivating; do
+            rc=0; _svc_runtime_state xray2go || rc=$?
+            case $active in inactive) test "$rc" = 1;; failed) test "$rc" = 4;; *) test "$rc" = 2;; esac
+        done
+        active=failed
+        [[ $(_deployment_state) == failed && $(_transaction_service_snapshot svc_status xray2go) == failed ]]
+        _transaction_enablement_snapshot() { echo disabled; }
+        _svc_with_lock() { :; }
+        svc_exec_mut() { [[ $1 == start ]] && active=active; }
+        _transaction_restore_service xray2go 1 disabled
+        [[ $active == active ]]
+    """)
+
+
+def test_service_health_missing_listener():
+    run_bash(r"""
+        set -e
+        mkdir -p "$HOME" "$X2G_TEST_ROOT/proc/1"
+        echo tini > "$X2G_TEST_ROOT/proc/1/comm"
+        source ./xray_2go.sh
+        platform_detect_init
+        mkdir -m 700 "$_X2G_ROOT"
+        mkdir -p "$WORK_DIR"
+        echo '{"inbounds":[{"port":34585}]}' > "$CONFIG_FILE"
+        svc_exec(){ return 0; }; sleep(){ :; }; _port_mgr_probe(){ return 1; }
+        if svc_verify_health "$_SVC_XRAY" 2; then exit 1; fi
+    """)
+
+
+def test_openrc_no_supervisor_fallback():
+    run_bash(r"""
+        set -e
+        mkdir -p "$HOME" "$X2G_TEST_ROOT/proc/1"
+        source ./xray_2go.sh
+        mkdir -p "$WORK_DIR"
+        _G_INIT_SYS=openrc
+        mkdir -p "$_SVC_OPENRC_DIR"
+        _openrc_supervision_available(){ return 1; }
+        svc_apply_xray
+        grep -qx 'command_background=true' "$_SVC_OPENRC_DIR/$_SVC_XRAY"
+        grep -q '^start_pre' "$_SVC_OPENRC_DIR/$_SVC_XRAY"
+    """)
+
+
+def test_tunnel_units_no_token_argv():
+    run_bash(r"""
+        set -e
+        mkdir -p "$HOME" "$X2G_TEST_ROOT/proc/1"
+        echo tini > "$X2G_TEST_ROOT/proc/1/comm"
+        source ./xray_2go.sh
+        platform_detect_init
+        mkdir -m 700 "$_X2G_ROOT"
+        mkdir -p "$WORK_DIR"
+        for backend in openrc systemd; do
+            unit=$("_svc_tpl_tunnel_$backend" token)
+            [[ $unit != *--token* ]]
+        done
+    """)
+
+
+def test_standalone_minimal_tools():
+    run_bash(r"""
+        set -e
+        mkdir -p "$HOME" "$X2G_TEST_ROOT/proc/1"
+        echo tini > "$X2G_TEST_ROOT/proc/1/comm"
+        source ./xray_2go.sh
+        platform_detect_init
+        mkdir -m 700 "$_X2G_ROOT"
+        mkdir -p "$WORK_DIR"
+        mkdir -p "$_X2G_ROOT/tools/usr/bin"
+        cp "$(command -v jq)" "$_X2G_ROOT/tools/usr/bin/jq"
+        export CURL_CA_BUNDLE=/system/trust
+        before=$PATH
+        _standalone_prepare
+        _standalone_use_tools readonly
+        [[ $CURL_CA_BUNDLE == /system/trust && $PATH == "$before" ]]
+        jq -en true
+    """)
+
+
+def test_standalone_cgroup_limits():
+    run_bash(r"""
+        set -e
+        mkdir -p "$HOME" "$X2G_TEST_ROOT/proc/1"
+        echo tini > "$X2G_TEST_ROOT/proc/1/comm"
+        source ./xray_2go.sh
+        platform_detect_init
+        mkdir -m 700 "$_X2G_ROOT"
+        mkdir -p "$WORK_DIR"
+        cg=$X2G_TEST_ROOT/sys/fs/cgroup
+        mkdir -p "$cg"
+        echo 4294967296 > "$cg/memory.max"
+        echo 1073741824 > "$cg/memory.current"
+        echo '125000 100000' > "$cg/cpu.max"
+        echo 4096 > "$cg/pids.max"
+        result=$(_doctor_resources)
+        [[ $result == *'4096 MiB'* && $result == *'1.25'* && $result == *'PID 上限 4096'* ]]
+    """)
+
+
+def test_standalone_candidate_root():
+    run_bash(r"""
+        set -e
+        mkdir -p "$HOME" "$X2G_TEST_ROOT/proc/1"
+        echo tini > "$X2G_TEST_ROOT/proc/1/comm"
+        source ./xray_2go.sh
+        platform_detect_init
+        mkdir -m 700 "$_X2G_ROOT"
+        mkdir -p "$WORK_DIR"
+        echo '# XRAY2GO_UPDATE_HANDSHAKE=2' > "$WORK_DIR/old"
+        if _script_candidate_compatible "$WORK_DIR/old"; then exit 1; fi
+        _script_candidate_compatible ./xray_2go.sh
+    """)
+
+
+def test_standalone_site_no_prompt():
+    run_bash(r"""
+        set -e
+        mkdir -p "$HOME" "$X2G_TEST_ROOT/proc/1"
+        echo tini > "$X2G_TEST_ROOT/proc/1/comm"
+        source ./xray_2go.sh
+        platform_detect_init
+        mkdir -m 700 "$_X2G_ROOT"
+        mkdir -p "$WORK_DIR"
+        prompt() { exit 9; }
+        if _web_prompt 4; then exit 1; fi
+    """)
+
+
+def test_standalone_listener_owner():
+    run_bash(r"""
+        set -e
+        mkdir -p "$HOME" "$X2G_TEST_ROOT/proc/1"
+        echo tini > "$X2G_TEST_ROOT/proc/1/comm"
+        source ./xray_2go.sh
+        platform_detect_init
+        mkdir -m 700 "$_X2G_ROOT"
+        mkdir -p "$WORK_DIR"
+        echo '{"inbounds":[{"port":34585,"protocol":"shadowsocks","settings":{"network":"tcp,udp"}}]}' > "$CONFIG_FILE"
+        echo "$$ 1 1:2" > "$WORK_DIR/xray2go.pid"
+        mkdir -p "$_PROC_ROOT/$$/fd" "$_PROC_ROOT/net"
+        ln -s 'socket:[101]' "$_PROC_ROOT/$$/fd/4"
+        printf 'header\n0: 00000000:8719 0 0A 0 0 0 0 0 101\n' > "$_PROC_ROOT/net/tcp"
+        printf 'header\n0: 00000000:8719 0 07 0 0 0 0 0 102\n' > "$_PROC_ROOT/net/udp"
+        _port_mgr_probe(){ return 0; }
+        if _xray_listeners_ready; then exit 4; fi
+        ln -s 'socket:[102]' "$_PROC_ROOT/$$/fd/5"
+        _xray_listeners_ready
+        readlink() { [[ $# == 1 ]] && command readlink "$1"; }
+        _xray_listeners_ready
+    """)
+
+
+def test_standalone_previous_boot():
+    run_bash(r"""
+        set -e
+        mkdir -p "$HOME" "$X2G_TEST_ROOT/proc/1"
+        echo tini > "$X2G_TEST_ROOT/proc/1/comm"
+        source ./xray_2go.sh
+        platform_detect_init
+        mkdir -m 700 "$_X2G_ROOT"
+        mkdir -p "$WORK_DIR"
+        mkdir -p "$_PROC_ROOT/sys/kernel/random"
+        echo 22222222-2222-2222-2222-222222222222 > "$_PROC_ROOT/sys/kernel/random/boot_id"
+        echo "$$ 1 1:2 11111111-1111-1111-1111-111111111111" > "$WORK_DIR/xray2go.pid"
+        rc=0; svc_exec status xray2go || rc=$?
+        [[ $rc == 1 ]]
+        svc_exec stop xray2go
+        kill -0 "$$"
+    """)
+
+
+def test_standalone_auto_enters_existing_menu_without_flags():
+    run_bash(r"""
+        set -e
+        mkdir -p "$HOME" "$X2G_TEST_ROOT/proc/1"
+        echo tini > "$X2G_TEST_ROOT/proc/1/comm"
+        source ./xray_2go.sh
+        check_root() { return 81; }
+        _standalone_tools() { return 0; }
+        cli_dispatch() { test "$_CLI_ACTION" = menu; }
+        main
+        test "$_G_INIT_SYS" = standalone
+        test "$(_deployment_state)" = uninstalled
+        test "$WORK_DIR" = "$HOME/.xray2go/etc/xray2go"
+        test "$(stat -c %a "$HOME/.xray2go")" = 700
+        test ! -e "$X2G_TEST_ROOT/etc/xray2go"
+        test -d "$PLUGIN_DIR"
+        ! usage | grep -q standalone || exit 1
+    """)
+
+
+def test_standalone_refuses_symlink_and_locked_directory():
+    run_bash(r"""
+        set -e
+        mkdir -p "$HOME/elsewhere" "$X2G_TEST_ROOT/proc/1"
+        echo tini > "$X2G_TEST_ROOT/proc/1/comm"
+        source ./xray_2go.sh
+        _standalone_tools() { return 0; }
+        ln -s "$HOME/elsewhere" "$HOME/.xray2go"
+        if main; then exit 1; fi
+        test -z "$(ls -A "$HOME/elsewhere")"
+        unlink "$HOME/.xray2go"
+        mkdir -m 700 "$HOME/.xray2go"
+        exec 8<"$HOME/.xray2go"
+        flock -n 8
+        if main; then exit 2; fi
+    """)
+
+
+def test_standalone_failed_fetch_never_publishes():
+    run_bash(r"""
+        set -e
+        mkdir -p "$HOME" "$X2G_TEST_ROOT/proc/1"
+        echo tini > "$X2G_TEST_ROOT/proc/1/comm"
+        source ./xray_2go.sh
+        _standalone_tools() { return 1; }
+        _standalone_fetch() { touch "$HOME/attempt"; return 1; }
+        main --help
+        test ! -e "$HOME/.xray2go"
+        if main; then exit 2; fi
+        test -f "$HOME/attempt"
+        test ! -e "$HOME/.xray2go/tools"
+        test ! -d "$WORK_DIR"
+    """)
+
+
+def test_standalone_private_tools_cannot_fall_back_to_path():
+    run_bash(r"""
+        set -e
+        mkdir -p "$HOME/.xray2go/tools/usr/bin" "$X2G_TEST_ROOT/proc/1"
+        echo tini > "$X2G_TEST_ROOT/proc/1/comm"
+        source ./xray_2go.sh
+        chmod 700 "$HOME/.xray2go"
+        printf fixture > "$HOME/.xray2go/tools/ca.pem"
+        jq() { return 0; }
+        curl() { echo 'Protocols: https'; }
+        unzip() { return 0; }
+        _standalone_fetch() { touch "$HOME/attempt"; }
+        _doctor() { touch "$HOME/unexpected"; }
+        if main doctor; then exit 3; fi
+        test ! -e "$HOME/unexpected"
+        if main; then exit 2; fi
+        test ! -e "$HOME/attempt"
+        test -s "$HOME/.xray2go/tools/ca.pem"
+    """)
+
+
+def test_standalone_wizard_uses_allocated_port():
+    run_bash(r"""
+        set -e
+        mkdir -p "$HOME" "$X2G_TEST_ROOT/proc/1"
+        echo tini > "$X2G_TEST_ROOT/proc/1/comm"
+        source ./xray_2go.sh
+        SERVER_PORT=34552
+        prompt() { read -r "$2"; }
+        _port_mgr_probe() { [[ $2 == 34552 ]]; }
+        preset_apply_reality_tcp_default() { test "${1:-}" = 34585; }
+        install_wizard_confirm() { touch "$HOME/preview"; }
+        if install_wizard_reality <<<34552; then exit 1; fi
+        test ! -e "$HOME/preview"
+        install_wizard_reality <<<34585
+        test -e "$HOME/preview"
+    """)
+
+
+def test_standalone_service_and_rollback():
+    run_bash(r"""
+        set -e
+        mkdir -p "$HOME" "$X2G_TEST_ROOT/proc/1"
+        echo tini > "$X2G_TEST_ROOT/proc/1/comm"
+        source ./xray_2go.sh
+        platform_detect_init
+        test "$_G_INIT_SYS" = standalone
+        test "$(_deployment_state)" = uninstalled
+        mkdir -p "$WORK_DIR"
+        cp "$(command -v sleep)" "$XRAY_BIN"
+        _standalone_args() { _args=("$XRAY_BIN" 15); }
+        svc_exec start "$_SVC_XRAY"
+        svc_status "$_SVC_XRAY"
+        stat() {
+            if [[ ${!#} == /proc/*/exe ]]; then return 1; fi
+            command stat "$@"
+        }
+        svc_status "$_SVC_XRAY"
+        test "$(svc_enabled_state "$_SVC_XRAY")" = disabled
+        _transaction_rollback_stop_standalone
+        if svc_status "$_SVC_XRAY"; then exit 3; else test "$?" = 1; fi
+        test ! -e "$WORK_DIR/xray2go.pid"
+        echo "$$ 1 1:1" > "$WORK_DIR/xray2go.pid"
+        if svc_exec stop "$_SVC_XRAY"; then exit 4; fi
+        test -s "$WORK_DIR/xray2go.pid"
+    """)
+
+
 def test_cli_reality_port_option_requires_valid_value():
     out = run_bash("""
         source ./xray_2go.sh
@@ -4691,7 +5165,7 @@ def test_socks_runtime_actions_have_single_canonical_owner():
                 "bash",
                 "-lc",
                 "source ./xray_2go.sh; "
-                "svc_enabled_state() { printf disabled; }; "
+                "svc_status() { return 1; }; svc_enabled_state() { printf disabled; }; "
                 "set -e; "
                 "mkdir -p \"${WORK_DIR}\"; "
                 "st_init; "
@@ -4738,7 +5212,7 @@ def test_runtime_port_actions_have_single_canonical_owner():
                 "fw_reconcile() { :; }; "
                 "config_print_nodes() { :; }; "
                 "port_mgr_in_use() { return 1; }; "
-                "svc_enabled_state() { printf disabled; }; "
+                "svc_status() { return 1; }; svc_enabled_state() { printf disabled; }; "
                 "prompt() { printf -v \"$2\" '%s' 2443; }; "
                 "module_update_port_action reality tcp; "
                 "printf 'reality=%s\\n' \"$(port_of reality)\"; "
@@ -4768,7 +5242,7 @@ def test_runtime_listen_actions_have_single_canonical_owner():
                 "bash",
                 "-lc",
                 "source ./xray_2go.sh; "
-                "svc_enabled_state() { printf disabled; }; "
+                "svc_status() { return 1; }; svc_enabled_state() { printf disabled; }; "
                 "set -e; "
                 "mkdir -p \"${WORK_DIR}\"; "
                 "st_init; "
@@ -5220,7 +5694,9 @@ def test_deployment_status_agrees_across_menu_workbench_and_first_deploy():
             case "$*" in
                 "is-enabled $_SVC_XRAY"|"is-enabled $_SVC_TUNNEL")
                     printf 'disabled\n'; return 1 ;;
+                'is-active --quiet tunnel2go') return 4 ;;
                 'is-active --quiet xray2go') return "$query_rc" ;;
+                'show --property=ActiveState --value xray2go.service') echo inactive ;;
                 'cat xray2go') [[ $unit_present == 1 ]] ;;
                 'show --property=LoadState --value xray2go.service')
                     printf '%s\n' "$load_state"
@@ -5228,7 +5704,7 @@ def test_deployment_status_agrees_across_menu_workbench_and_first_deploy():
                 *) return 99 ;;
             esac
         }
-        rc-service() { [[ $* == 'xray2go status' ]] && return "$query_rc"; return 99; }
+        rc-service() { [[ $1 != tunnel2go ]] || return 1; [[ $* == 'xray2go status' ]] && return "$query_rc"; return 99; }
         rc-update() {
             case "$*" in
                 'show default') printf 'fixture-peer | default\n' ;;
@@ -6617,7 +7093,7 @@ def test_transaction_retains_snapshot_when_restore_fails():
                     source ./xray_2go.sh
                     mkdir -p "${WORK_DIR}"
                     printf 'original\n' > "${CONFIG_FILE}"
-                    svc_enabled_state() { printf disabled; }
+                    svc_status() { return 1; }; svc_enabled_state() { printf disabled; }
                     _transaction_restore_files() { return 1; }
                     apply_failure() {
                         printf 'invalid\n' > "${CONFIG_FILE}"
@@ -6672,7 +7148,7 @@ def test_transaction_interrupt_restores_files_and_state():
                 "source ./xray_2go.sh\n"
                 "mkdir -p \"${WORK_DIR}\"\n"
                 "printf 'old-config\\n' > \"${CONFIG_FILE}\"\n"
-                "svc_enabled_state() { printf disabled; }\n"
+                "svc_status() { return 1; }; svc_enabled_state() { printf disabled; }\n"
                 "_G_STATE=\"${_STATE_DEFAULT}\"\n"
                 "_st_normalize_schema >/dev/null\n"
                 "st_set '.argo.enabled = false' >/dev/null\n"
@@ -6709,7 +7185,7 @@ def test_concurrent_transactions_serialize_failure_and_commit():
             "mkdir -p \"${WORK_DIR}\"\n"
             "_G_STATE=\"${_STATE_DEFAULT}\"\n"
             "_st_normalize_schema >/dev/null\n"
-            "svc_enabled_state() { printf disabled; }\n"
+            "svc_status() { return 1; }; svc_enabled_state() { printf disabled; }\n"
             "_probe() {\n"
             "    printf '%s-start\\n' \"${LABEL}\" >> \"${WORK_DIR}/timeline\"\n"
             "    printf '%s\\n' \"${LABEL}\" > \"${CONFIG_FILE}\"\n"
@@ -6886,7 +7362,7 @@ svc_exec_mut() {
         *) return 1 ;;
     esac
 }
-is_systemd() { return 0; }
+is_systemd() { return 0; }; _svc_systemd_inactive_state() { return 1; }
 svc_exec() { [[ $1 != status || $2 == "$_SVC_TUNNEL" && $_SERVICE_ACTIVE == 1 ]] || return 3; }
 systemctl() { return 0; }
 svc_enabled_state() {
@@ -8339,7 +8815,12 @@ def test_ss2022_static_contract():
     assert_true('crypto_gen_ss2022_key' in TEXT and 'val_ss2022_key' in TEXT, "SS2022 key generation/validation helpers are missing")
     assert_true('2022-blake3-aes-256-gcm' in TEXT and '2022-blake3-aes-128-gcm' in TEXT, "SS2022 AES methods must be explicit")
     assert_true('.ss2022' in TEXT and '.ports.ss2022' in TEXT, "SS2022 state and centralized port fields are missing")
-    assert_true('[ss2022]=unified_menu_ss2022' in TEXT and '[ss2022]=module_ss2022_enable' in TEXT and '[ss2022]=module_ss2022_update_port' in TEXT, "SS2022 registry metadata is incomplete")
+    run_bash(r'''
+        source ./xray_2go.sh
+        [[ ${_MODULE_MENU_FN[ss2022]} == unified_menu_ss2022 &&
+           ${_MODULE_ENABLE_FN[ss2022]} == module_ss2022_enable &&
+           ${_MODULE_UPDATE_PORT_FN[ss2022]} == module_ss2022_update_port ]]
+    ''')
     assert_true('module_registry_dispatch_common' in TEXT and 'module_dispatch()' in TEXT, "SS2022 common actions must use the registry dispatcher")
 
 def test_ss2022_state_normalization_supplies_safe_defaults():
@@ -8680,7 +9161,7 @@ def test_argo_runtime_switch_requires_local_health_before_commit():
         for file in "${files[@]}"; do cp "$file" "$file.before" || exit 1; done
 
         active=1 restarts=0 probes=0 reconciles=0
-        is_systemd() { return 0; }
+        is_systemd() { return 0; }; _svc_systemd_inactive_state() { return 1; }
         boot="$_SVC_SYSTEMD_DIR/multi-user.target.wants/$_SVC_TUNNEL.service"
         mkdir -p "${boot%/*}"
         _svc_tpl_tunnel_systemd credentials > "$_SVC_SYSTEMD_DIR/$_SVC_TUNNEL.service"
@@ -9414,6 +9895,7 @@ is_systemd() { return 0; }
 is_openrc() { return 1; }
 systemctl() {
     case "$*" in
+        'show --property=ActiveState --value xray2go.service') echo inactive ;;
         'cat xray2go') [[ $unit_present == true ]] ;;
         'show --property=LoadState --value xray2go.service')
             [[ -n ${load_state:-} ]] && printf '%s\n' "$load_state" ;;
@@ -9861,9 +10343,18 @@ def test_common_module_actions_are_owned_by_registry_metadata():
         "http": ["unified_menu_http", "module_http_enable", "module_http_disable", "module_http_uninstall", "module_http_update_port", "module_http_update_listen"],
         "ss2022": ["unified_menu_ss2022", "module_ss2022_enable", "module_ss2022_disable", "module_ss2022_uninstall", "module_ss2022_update_port", "module_ss2022_update_listen"],
     }
-    for module, handlers in expected.items():
-        for handler in handlers:
-            assert_true(handler in registry_body, f"registry entry missing for {module}: {handler}")
+    out = run_bash(r"""
+        source ./xray_2go.sh
+        for id in "${_BUILTIN_PLUGINS[@]}"; do
+            for fn in "${_MODULE_MENU_FN[$id]}" "${_MODULE_ENABLE_FN[$id]}" "${_MODULE_DISABLE_FN[$id]}" \
+                "${_MODULE_UNINSTALL_FN[$id]}" "${_MODULE_UPDATE_PORT_FN[$id]}" "${_MODULE_UPDATE_LISTEN_FN[$id]:-}"; do
+                [[ -n $fn ]] || continue
+                declare -F "$fn" >/dev/null || exit 1
+                echo "$id $fn"
+            done
+        done
+    """)
+    assert out.splitlines() == [f"{key} {fn}" for key, handlers in expected.items() for fn in handlers]
     assert_true("module_registry_dispatch_common" in dispatch_body, "common module actions must use registry dispatch")
     for token in ["argo:menu)", "argo:restart)", "argo:show)", "argo:enable)", "argo:disable)", "argo:uninstall)", "argo:update_port)", "socks:menu)", "http:enable)"]:
         assert_true(token not in dispatch_body, f"common action remains hardcoded in module_dispatch: {token}")
@@ -9994,6 +10485,10 @@ _SYSTEMD_SCOPE_FIXTURE = r'''
             is-active) return 3 ;;
             daemon-reload) return 0 ;;
             show)
+                if [[ $2 == --property=LoadState && $3 == --value ]]; then
+                    if [[ -f $_SVC_SYSTEMD_DIR/$4 ]]; then echo loaded; else echo not-found; fi; return
+                fi
+                if [[ $2 == --property=ActiveState && $3 == --value ]]; then echo inactive; return; fi
                 [[ $2 == -p && $3 == LoadState && $4 == --value ]] || return 89
                 [[ ! -e $_SVC_SYSTEMD_DIR/$5.service ]] || return 89
                 printf 'not-found\n' ;;
@@ -10208,7 +10703,7 @@ def test_transaction_rejects_unknown_enablement_before_callback():
                     if [[ $2 != $rejected ]]; then printf 'disabled\n'; return 1; fi
                     printf '%s' "$raw"
                     return "$raw_rc" ;;
-                is-active) return 3 ;;
+                is-active) return 4 ;;
                 *) : > "$WORK_DIR/unexpected-service-mutation"; return 99 ;;
             esac
         }

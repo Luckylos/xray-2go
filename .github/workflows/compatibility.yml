@@ -9,7 +9,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        image: ['alpine:3.21', 'alpine:3.22', 'alpine:latest', 'debian:12', 'ubuntu:24.04']
+        image: ['alpine:3.21', 'alpine:3.22', 'alpine:latest', 'debian:12', 'debian:13', 'ubuntu:24.04']
     steps:
       - uses: actions/checkout@v4
         with:
@@ -36,5 +36,6 @@ jobs:
           bash -n xray_2go.sh
           bash xray_2go.sh --help
           python3 -B -m pytest -p no:cacheprovider -q tests/probe_regressions.py \
-            -k 'managed_web or reality_site or lightweight or minimal_startup or alpine_cloudflared or openrc_bounded or openrc_checks or keeps_running_legacy or systemd_prevents or certificate_schedule or doctor_is or core_target or argo_sync or reports_missing_openssl or required_dependency_failure'
+            -k 'test_standalone_ or systemd_runtime_distinguishes or service_health_missing or openrc_no_supervisor or tunnel_units_no_token or plugin_reuses_only or doctor_ss2022 or port_probe_proc_tcp or common_module_actions or managed_web or reality_site or lightweight or minimal_startup or alpine_cloudflared or openrc_bounded or openrc_checks or keeps_running_legacy or systemd_prevents or certificate_schedule or doctor_is or core_target or argo_sync or reports_missing_openssl or required_dependency_failure'
+          python3 -B -c 'import os, pytest; os.setgroups([]); os.setgid(65534); os.setuid(65534); raise SystemExit(pytest.main(["-p", "no:cacheprovider", "-q", "tests/probe_regressions.py", "-k", "standalone_auto_enters or standalone_pipe_entry"]))'
           SH
