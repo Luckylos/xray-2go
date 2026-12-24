@@ -1026,7 +1026,7 @@ _edge_single_port_valid() {
 
 _edge_toggle_tls() {
     local _id=$1 _port _next=HTTP _tls=false _default=80
-    _edge_dual "$_id" && { log_warn '双入口已包含 HTTP 和 HTTPS，按 g 可改为单入口'; return 1; }
+    _edge_dual "$_id" && { log_warn '双入口已包含 HTTP 和 HTTPS，选择“节点导出”可改为单入口'; return 1; }
     if [ "$(st_get '.[$m].edge_tls' --arg m "$_id")" = false ]; then
         _next=HTTPS; _tls=true; _default=443
     fi
@@ -1639,6 +1639,10 @@ _outbound_to_mihomo() {
             ["    reality-opts:",
              "      public-key: " + (($stream.realitySettings.password // $stream.realitySettings.publicKey // "")|@json),
              "      short-id: " + (($stream.realitySettings.shortId // "")|@json)]
+          # 明文 XHTTP 默认走 h2c，显式选择 HTTP/1.1 以兼容普通 HTTP 入口。
+          elif $stream.network=="xhttp" and $stream.security=="none" and
+               (($user.encryption // "none") | .!="none" and .!="") then
+            ["    alpn: " + (["http/1.1"]|tojson)]
           else [] end)) | join("\n")
     ' <<< "$_outbound"
 }
@@ -5892,7 +5896,7 @@ module_reality_update_sni() {
     _en=$(st_get '.reality.enabled')
     _sni=$(st_get '.reality.sni')
     if [[ $_G_STATE == *'"site_port"'* ]]; then log_info "新 SNI 必须匹配本机网站证书"
-    else log_info "第三方 SNI 请勿指向本机；复用本机网站请选择工作台 5"; fi
+    else log_info "第三方 SNI 请勿指向本机；复用本机网站请选择工作台的“目标网站”"; fi
     prompt "新 SNI（回车保持 ${_sni}）: " _s || return 1
     [ -n "${_s:-}" ] || return 0
     printf '%s' "${_s}" | grep -qE '^[a-zA-Z0-9]([a-zA-Z0-9._-]*[a-zA-Z0-9])?$' \
@@ -9296,7 +9300,7 @@ argo_seed_trojan_password() {
     _pw=$(crypto_gen_trojan_password) || { log_error "Trojan 密码生成失败"; return 1; }
     val_trojan_password "${_pw}" >/dev/null || return 1
     st_set '.argo.trojan_password = $p' --arg p "${_pw}" || return 1
-    log_info "已生成独立 Trojan 密码（可在 Argo 工作台“修改 Trojan 密码”中重设）"
+    log_info "已生成独立 Trojan 密码（可在 Argo 工作台的“Trojan 密码”中重设）"
 }
 
 install_plan_argo_update_trojan_password() {
@@ -9460,7 +9464,7 @@ install_plan_reality_update_sni() {
     local _ds _sni
     _ds=$(st_get '.reality.sni')
     if [[ $_G_STATE == *'"site_port"'* ]]; then log_info "新 SNI 必须匹配本机网站证书"
-    else log_info "第三方 SNI 请勿指向本机；复用本机网站请选择工作台 5"; fi
+    else log_info "第三方 SNI 请勿指向本机；复用本机网站请选择工作台的“目标网站”"; fi
     prompt "Reality 伪装 SNI（回车默认 ${_ds}）: " _sni || return 1
     [ -n "${_sni:-}" ] || { log_info "保持 Reality SNI: ${_ds}"; return 0; }
     _reality_site_apply 0 "$_sni" || return 1
@@ -10532,10 +10536,13 @@ _workpage_ui_table() {
                 (.[2]|prose($key)), (.[3]|prose("    "))
             else empty end
         elif .[0]=="row" then
-            (.[1]|clean|"["+.+"]"|pad(5)) as $key |
-            (.[2]|clean|pad(10)) as $field |
-            (.[3]|clean|wrap($cols-20)) | to_entries[] |
-            if .key==0 then "  "+$key+" "+$field+"  "+.value else (" "*20)+.value end
+            (if $cols<60 then 4 else 5 end) as $kw |
+            10 as $fw |
+            ($kw+$fw+5) as $prefix |
+            (.[1]|clean|"["+.+"]"|pad($kw)) as $key |
+            (.[2]|clean|pad($fw)) as $field |
+            (.[3]|clean|wrap($cols-$prefix)) | to_entries[] |
+            if .key==0 then "  "+$key+" "+$field+"  "+.value else (" "*$prefix)+.value end
         elif .[0]=="rule" then "  "+("─"*($cols-4))
         elif .[0]=="title" then "", (.[1]|prose("  ")|$bold+.+$reset)
         elif .[0]=="section" then "", (.[1]|prose("  ")|$bold+.+$reset)
@@ -10546,12 +10553,11 @@ _workpage_ui_table() {
     '
 }
 
-# 可选参数：更多配置、维护工具（0/1）、本轮反馈。折叠不影响直接快捷键。
-_workpage_render() {
-    local _id=$1 _mode=$2 _dirty=$3 _more=${4:-0} _maintenance=${5:-0} _notice=${6:-}
+# 配置行：[类型, 显示编号, 字段, 当前值, 编辑动作]。维护键不参与编号。
+_workpage_rows() {
+    local _id=$1 _mode=$2 _dirty=$3 _notice=${4:-}
     jq --arg m "$_id" --arg mode "$_mode" --arg dirty "$_dirty" \
-        --arg heading "$(module_label "$_id")" --arg more "$_more" \
-        --arg maintenance "$_maintenance" --arg notice "$_notice" "$_EDGE_PORT"'
+        --arg heading "$(module_label "$_id")" --arg notice "$_notice" "$_EDGE_PORT"'
         def yn: if . then "开" else "关" end;
         def shown($fallback): if .==null or .=="" then $fallback else tostring end;
         . as $root | .[$m] as $v | .ports[$m] as $p |
@@ -10561,7 +10567,7 @@ _workpage_render() {
         [
         ["title",$heading+" · "+(if $mode=="quick" then "确认部署" else "配置工作台" end)],
         ["status",if $dirty!="" then "当前状态 · 待保存 · 草稿尚未应用"
-            elif $mode=="runtime" then "当前状态 · 已保存 · 当前配置" else "当前状态 · 待确认 · 尚未部署" end],
+            elif $mode=="runtime" then "配置已载入 · 尚无修改" else "当前状态 · 待确认 · 尚未部署" end],
         (if $notice!="" then ["notice",$notice] else empty end),
         (if $m=="http" then ["warn","HTTP 代理为明文 TCP 协议，请限制监听与访问范围"]
          elif $m=="vltcp" and ($v.enc.enabled|not) then ["warn","当前未加密，请仅在受信网络中使用"]
@@ -10576,7 +10582,7 @@ _workpage_render() {
             ["row","1","隧道",if $v.mode=="temporary" then "临时" else "固定" end],
             ["row","2","传输方式",$transport],
             (if $v.mode!="temporary" then ["row","7","域名",($v.domain|shown("待填写"))] else empty end),
-            (if $v.auth_protocol=="trojan" then ["row","b","Trojan 密码","隐藏 · 按 b 修改"] else empty end)
+            (if $v.auth_protocol=="trojan" then ["row","b","Trojan 密码","隐藏 · 选择此项修改"] else empty end)
          elif $m=="cforigin" then
             ["row","1","传输方式",$transport], ["row","2","域名",($v.domain|shown("待填写"))]
          elif $m=="reality" then
@@ -10589,7 +10595,7 @@ _workpage_render() {
             (if $m=="vltcp" then ["row","-","传输","TCP"], ["row","4","VLESS 加密",$e]
              elif $m=="vlquic" then ["row","4","域名与证书",($v.domain|shown("待填写"))]
              elif $m=="ss2022" then ["row","4","算法",$v.method]
-             else ["row","4","用户名",$v.user], ["row","5","密码","隐藏 · 按 5 修改"] end)
+             else ["row","4","用户名",$v.user], ["row","5","密码","隐藏 · 选择此项修改"] end)
          end),
         (if $m=="argo" or $m=="cforigin" then
             (if $v.enc.enabled or $v.edge_dual then ["row","g","节点导出",if $v.edge_dual==true then "HTTPS + HTTP" elif $v.edge_tls==false then "仅 HTTP" else "仅 HTTPS" end] else empty end),
@@ -10601,57 +10607,71 @@ _workpage_render() {
             (if $m=="cforigin" then ["row","3","回源端口",$p], ["row","5","VLESS 加密",$e]
              elif $v.auth_protocol=="vless" then ["row","3","VLESS 加密",$e] else empty end)
          else empty end),
-        ["row","+","更多配置",if $more=="1" then "收起" else "展开" end],
-        (if $more=="1" then
-            (if $v.enc.enabled then
-                ["section","加密设置"],
-                ["row","a","认证方式",($v.enc.auth // "mlkem768")],
-                ["row","m","加密外观",($v.enc.mode // "native")],
-                ["row","f","Vision",($v.enc.vision!=false|yn)],
-                ["row","r","轮换参数","保存后旧客户端将失效"]
-             else empty end),
-            ["section","连接设置"],
-            (if $v.protocol=="ws" then ["row","w","WS 心跳",
-                if ($v.heartbeat // 0)==0 then "关闭" else "\($v.heartbeat) 秒" end] else empty end),
-            (if $m=="argo" then
-                ["row","5","入口地址",($v.edge_address //
-                    (if $v.mode=="temporary" then "随临时域名" else $root.cfip // $v.domain // "随域名" end))],
-                ["row","p","回源端口",$p],
-                (if $v.mode!="temporary" then ["row","8","隧道凭证",
-                    if ($v.token // "")=="" then "待填写（隐藏）" else "已设置（隐藏）" end] else empty end),
-                (if $v.protocol=="ws" and ($v.enc.enabled|not) then ["row","t","认证",$v.auth_protocol] else empty end),
-                (if $v.protocol=="xhttp" and ($v.enc.enabled|not) then ["row","s","分离设置","编辑 XHTTP 上下行"] else empty end)
-             elif $m=="cforigin" then
-                ["row","7","入口地址",($v.edge_address|shown("随域名"))],
-                ["row","8","路径",$v.path], ["row","9","回源证书",("TLS "+($v.origin_tls|yn))],
-                ["row","l","监听",$v.listen],
-                (if $v.protocol=="xhttp" and ($v.edge_tls!=false or $v.edge_dual==true) then
-                    ["row","h","H3",($v.edge_h3|yn)] else empty end)
-             elif $m=="reality" then ["row","5","目标网站","编辑目标网站"]
-             elif $m=="ff" then ["row","3","Host / 路径",(($v.host|shown("随地址"))+" · "+($v.path // "/"))]
-             else
-                ["row","3","监听",$v.listen],
-                (if $m=="ss2022" then
-                    ["row","-","密钥模式",if $v.key_mode=="dual" then "双密钥" else "单密钥" end],
-                    ["row","r","重置密钥","保存后旧客户端将失效"] else empty end)
-             end),
-            (if $v.protocol=="xhttp" or $v.network=="xhttp" or $m=="vlquic" then
-                ["row","x","高级设置","XHTTP · 模式与 Extra"] else empty end)
+        (if $v.enc.enabled then
+            ["section","加密设置"],
+            ["row","a","认证方式",($v.enc.auth // "mlkem768")],
+            ["row","m","加密外观",($v.enc.mode // "native")],
+            ["row","f","Vision",($v.enc.vision!=false|yn)],
+            ["row","r","轮换参数","保存后旧客户端将失效"]
          else empty end),
+        ["section","连接设置"],
+        (if $v.protocol=="ws" then ["row","w","WS 心跳",
+            if ($v.heartbeat // 0)==0 then "关闭" else "\($v.heartbeat) 秒" end] else empty end),
+        (if $m=="argo" then
+            ["row","5","入口地址",($v.edge_address //
+                (if $v.mode=="temporary" then "随临时域名" else $root.cfip // $v.domain // "随域名" end))],
+            ["row","p","回源端口",$p],
+            (if $v.mode!="temporary" then ["row","8","隧道凭证",
+                if ($v.token // "")=="" then "待填写（隐藏）" else "已设置（隐藏）" end] else empty end),
+            (if $v.protocol=="ws" and ($v.enc.enabled|not) then ["row","t","认证",$v.auth_protocol] else empty end),
+            (if $v.protocol=="xhttp" and ($v.enc.enabled|not) then ["row","s","分离设置","编辑 XHTTP 上下行"] else empty end)
+         elif $m=="cforigin" then
+            ["row","7","入口地址",($v.edge_address|shown("随域名"))],
+            ["row","8","路径",$v.path], ["row","9","回源证书",("TLS "+($v.origin_tls|yn))],
+            ["row","l","监听",$v.listen],
+            (if $v.protocol=="xhttp" and ($v.edge_tls!=false or $v.edge_dual==true) then
+                ["row","h","H3",($v.edge_h3|yn)] else empty end)
+         elif $m=="reality" then ["row","5","目标网站","编辑目标网站"]
+         elif $m=="ff" then ["row","3","Host / 路径",(($v.host|shown("随地址"))+" · "+($v.path // "/"))]
+         else
+            ["row","3","监听",$v.listen],
+            (if $m=="ss2022" then
+                ["row","-","密钥模式",if $v.key_mode=="dual" then "双密钥" else "单密钥" end],
+                ["row","r","重置密钥","保存后旧客户端将失效"] else empty end)
+         end),
+        (if $v.protocol=="xhttp" or $v.network=="xhttp" or $m=="vlquic" then
+            ["row","x","高级设置","XHTTP · 模式与 Extra"] else empty end)
+        ]
+        | reduce .[] as $r ({n:0,rows:[]};
+            if $r[0]=="row" and $r[1]!="键" and $r[1]!="-" then
+                .n+=1 | .n as $number | .rows += [["row",($number|tostring),$r[2],$r[3],$r[1]]]
+            else .rows += [$r] end)
+        | .rows + [
         (if $mode=="runtime" then
-            ["row","!","维护工具",if $maintenance=="1" then "收起" else "展开" end],
-            (if $maintenance=="1" then
-                ["section","维护操作"], ["hint","维护前请先保存或放弃草稿"], ["row","v","查看节点","查看 / 导出"],
-                (if $m=="argo" then ["row","h","连接检查","检查隧道"], ["row","j","重启隧道","需确认中断"]
-                 elif $m=="reality" then ["row","k","重置密钥","REALITY · 旧客户端将失效"] else empty end),
-                ["row","u","卸载","危险操作 · 需确认"] else empty end)
+            ["section","维护操作"], ["hint","维护前请先保存或放弃草稿"], ["row","v","查看节点","查看 / 导出"],
+            (if $m=="argo" then ["row","h","连接检查","检查隧道"], ["row","j","重启隧道","需确认中断"]
+             elif $m=="reality" then ["row","k","重置密钥","REALITY · 旧客户端将失效"] else empty end),
+            ["row","u","卸载","危险操作 · 需确认"]
          else empty end),
         ["rule"],
         ["primary",if $mode=="quick" then "回车部署"
             elif $mode=="install" then "回车加入计划" else "回车保存并应用" end],
         ["hint","0 返回（或 c）· 放弃修改需确认"]
         ]
-    ' <<< "$_G_STATE" | _workpage_ui_table
+    ' <<< "$_G_STATE"
+}
+
+_workpage_render() {
+    local _rows
+    _rows=$(_workpage_rows "$@") || return 1
+    printf '%s\n' "$_rows" | _workpage_ui_table
+}
+
+# 编号和动作从同一份可见行记录解析，不接受旧编号或隐藏快捷键。
+_workpage_action() {
+    jq -er --arg key "$1" '
+        .[] | select(.[0]=="row" and .[1]==$key and .[1]!="-" and .[1]!="键") |
+        .[4] // .[1]'
 }
 
 _workpage_edit() {
@@ -10839,26 +10859,26 @@ _workpage_ready() {
 
 _workpage() {
     local _preview_stamp='' _preview_rules=''
-    local _id=$1 _mode=$2 _base=$_G_STATE _key _answer _dirty _was _rc _previous
-    local _more=0 _maintenance=0 _notice=''
+    local _id=$1 _mode=$2 _base=$_G_STATE _key _answer _dirty _was _rc _previous _action
+    local _rows _notice=''
     local -a _cf=("${_CFORIGIN_ISSUE[@]}") _vl=("${_VLQUIC_ISSUE[@]}")
     if [ "$_mode" = runtime ]; then _manage_module_entry_check || return 1; fi
     _was=$(st_get '.[$m].enabled' --arg m "$_id")
     while true; do
         _dirty=''
         [ "$_G_STATE" = "$_base" ] || _dirty='* 待保存'
-        _workpage_render "$_id" "$_mode" "$_dirty" "$_more" "$_maintenance" "$_notice" || break
+        _rows=$(_workpage_rows "$_id" "$_mode" "$_dirty" "$_notice") || break
+        _workpage_ui_table <<< "$_rows" || break
         _notice=''
         prompt '选择工作台操作: ' _key || break
         case "$_key" in
-            +)
-                if [ "$_more" = 1 ]; then _more=0; else _more=1; fi
-                ;;
-            !)
-                if [ "$_mode" = runtime ]; then
-                    if [ "$_maintenance" = 1 ]; then _maintenance=0; else _maintenance=1; fi
-                fi
-                ;;
+            ""|0|c) ;;
+            *)
+                _action=$(_workpage_action "$_key" <<< "$_rows") ||
+                    { log_warn '请输入本页编号或操作键'; continue; }
+                _key=$_action ;;
+        esac
+        case "$_key" in
             0|c)
                 if [ -n "$_dirty" ]; then
                     prompt '放弃未保存的修改？(y/N): ' _answer || break
@@ -10876,7 +10896,7 @@ _workpage() {
                 if [ "$_mode" = quick ]; then
                     _install_check_port_conflicts preview || continue
                     if [ "$_previous" != "$_G_STATE" ]; then
-                        _workpage_render "$_id" quick '' "$_more" "$_maintenance"
+                        _workpage_render "$_id" quick ''
                         prompt '确认开始部署？(y/N): ' _answer || break
                         [[ $_answer = [yY] ]] || continue
                     fi

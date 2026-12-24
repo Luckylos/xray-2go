@@ -4343,7 +4343,7 @@ def test_single_file_menu_render_helpers():
     for body_name in ['unified_menu_argo()', 'unified_menu_freeflow()', 'unified_menu_reality()', 'unified_menu_vltcp()', 'unified_menu_vlquic()', 'unified_menu_cforigin()', 'unified_menu_socks()', 'unified_menu_http()']:
         body = TEXT[TEXT.index(body_name):TEXT.index('\n}\n', TEXT.index(body_name))]
         assert '_workpage ' in body
-    render = _function_body('_workpage_render')
+    render = _function_body('_workpage_rows')
     assert '回车保存并应用' in render and '回车加入计划' in render and '0 返回' in render
 
 
@@ -6380,7 +6380,7 @@ def test_reality_site_workbench_and_checked_changes():
         _reality_site_probe() { [[ $1 == site.example.com && $2 == 8443 ]]; }
         prompt() { read -r "$2"; }
         _pause() { :; }
-        unified_menu_reality install <<< $'5\n2\nsite.example.com\n8443\n'
+        unified_menu_reality install <<< "$(_workpage_rows reality install "" | jq -r '.[]|select(.[4]=="5")|.[1]')"$'\n2\nsite.example.com\n8443\n'
         [[ $(st_get '.reality.site_port') == 8443 && $(st_get '.reality.sni') == site.example.com ]]
         before=$_G_STATE
         if install_plan_reality_update_sni <<< bad.example.com; then exit 1; fi
@@ -7461,8 +7461,8 @@ def test_freeflow_and_direct_h3_xhttp_workbench_profiles():
             printf '%s-legacy=%s\n' "$m" "$(plugin_collect_links "$m")"
         done
         draft='{"server":{"xPaddingBytes":"128-768"},"client":{"xmux":{"maxConnections":4}}}'
-        unified_menu_freeflow install <<< $'x\n1\n3\n2\n'"$draft"$'\n0\n'
-        unified_menu_vlquic install <<< $'x\n1\n4\n2\n'"$draft"$'\n0\n'
+        unified_menu_freeflow install <<< "$(_workpage_rows ff install "" | jq -r '.[]|select(.[4]=="x")|.[1]')"$'\n1\n3\n2\n'"$draft"$'\n0\n'
+        unified_menu_vlquic install <<< "$(_workpage_rows vlquic install "" | jq -r '.[]|select(.[4]=="x")|.[1]')"$'\n1\n4\n2\n'"$draft"$'\n0\n'
         for m in ff vlquic; do
             if "_${m}_xhttp_set_profile" 0 '{"client":{"xhttpModeH3":false}}'; then exit 1; fi
             printf '%s-in=%s\n' "$m" "$(plugin_call "$m" inbound | jq -ce .)"
@@ -7511,7 +7511,7 @@ def test_reality_xhttp_workbench_profiles_and_legacy_transport():
         clear() { :; }
         _pause() { :; }
         prompt() { IFS= read -r "$2"; }
-        unified_menu_reality install <<< $'x\n1\n3\n2\n{"server":{"xPaddingBytes":"128-768","scMaxBufferedPosts":35},"client":{"xmux":{"maxConnections":4}}}\n5\n3\n6\n0\n0\n'
+        unified_menu_reality install <<< "$(_workpage_rows reality install "" | jq -r '.[]|select(.[4]=="x")|.[1]')"$'\n1\n3\n2\n{"server":{"xPaddingBytes":"128-768","scMaxBufferedPosts":35},"client":{"xmux":{"maxConnections":4}}}\n5\n3\n6\n0\n0\n'
         for bad in '{"split":{"port":28443}}' '{"client":{"xhttpModeH3":true}}' '{"server":false}'; do
             if _reality_xhttp_set_profile 0 "$bad"; then exit 1; fi
         done
@@ -7577,7 +7577,7 @@ def test_cforigin_xhttp_menu_profiles_and_links():
         clear() { :; }
         _pause() { :; }
         prompt() { IFS= read -r "$2"; }
-        unified_menu_cforigin install <<< $'x\n1\n3\n2\n{"server":{"xPaddingBytes":"128-768","scMaxBufferedPosts":35},"client":{"xmux":{"maxConnections":4}}}\n0\n'
+        unified_menu_cforigin install <<< "$(_workpage_rows cforigin install "" | jq -r '.[]|select(.[4]=="x")|.[1]')"$'\n1\n3\n2\n{"server":{"xPaddingBytes":"128-768","scMaxBufferedPosts":35},"client":{"xmux":{"maxConnections":4}}}\n0\n'
         for bad in '{"split":{"port":28443}}' '{"client":{"xmux":{"maxConnections":2,"maxConcurrency":3}}}' '{"client":{"xhttpModeH3":true}}'; do
             if _cforigin_xhttp_set_profile 0 "$bad"; then exit 1; fi
         done
@@ -7948,7 +7948,7 @@ def test_trojan_password_entry_is_wired_into_menu_and_uses_secret_prompt():
     assert_true('prompt "Trojan' not in TEXT, "Trojan password must never be read with the echoing prompt helper")
     assert_true("crypto_gen_trojan_password" in body, "Trojan password entry must support auto-generation")
     assert_true("val_trojan_password" in body, "Trojan password entry must validate before writing state")
-    assert "Trojan 密码" in _function_body("_workpage_render")
+    assert "Trojan 密码" in _function_body("_workpage_rows")
     assert "install_plan_argo_update_trojan_password" in _function_body("_workpage_edit")
     assert "_workpage_apply" in _function_body("_workpage")
 
@@ -9819,7 +9819,7 @@ def test_workbench_feedback_stays_visible_without_extra_pause():
         prompt() { IFS= read -r "$2"; }
         _pause() { printf 'ACTION_PAUSE\n'; }
         module_cforigin_uninstall() { printf 'UNINSTALL_RAN\n'; }
-        unified_menu_cforigin runtime <<< $'1\n2\n\n99\nu\n\n0'
+        unified_menu_cforigin runtime <<< $'2\n2\n\n99\nu\n\n0'
         jq -e '.cforigin.enabled == false and .cforigin.protocol == "xhttp"' "${STATE_FILE}" >/dev/null || exit 1
         printf 'CHECK_STATUS\n'
         module_dispatch cforigin update_protocol <<< '3' || exit 1
@@ -9827,7 +9827,7 @@ def test_workbench_feedback_stays_visible_without_extra_pause():
     ''', timeout=30)
     menu_out, _, action_out = out.partition('CHECK_STATUS')
     assert 'ACTION_PAUSE' not in menu_out and '入站配置已保存' in menu_out, menu_out
-    assert '无效选项' in menu_out and 'UNINSTALL_RAN' not in menu_out, menu_out
+    assert '请输入本页编号或操作键' in menu_out and 'UNINSTALL_RAN' not in menu_out, menu_out
     assert 'UPDATE_RETURNED_SUCCESS' in action_out and 'ACTION_PAUSE' not in action_out, action_out
 
 
@@ -9842,7 +9842,7 @@ svc_exec() { return 0; }
 _manage_module_entry_check() { :; }
 _pause() { printf 'UNEXPECTED_PAUSE\n'; }
 prompt() { printf 'page=%s\n' "$1"; IFS= read -r "$2"; }
-(menu <<< $'2\n1\nx\n0\n0\n0\n0')
+(menu <<< $'2\n1\n'"$(_workpage_rows argo runtime "" | jq -r '.[]|select(.[4]=="x")|.[1]')"$'\n0\n0\n0\n0')
 (install_plan_menu <<< $'1\n0\n0')
 unified_menu_argo runtime </dev/null
     ''')
@@ -10226,7 +10226,7 @@ _cforigin_check_ready() { :; }
 config_apply() { :; }
 menu
         ''', [
-            ('输入编号 (0-3): ', '2'), ('选择入站: ', '1'), ('选择工作台操作: ', '9'),
+            ('输入编号 (0-3): ', '2'), ('选择入站: ', '1'), ('选择工作台操作: ', '11'),
             ('选择证书操作: ', '1'), ('回源域名', ''), ('选择证书来源', ''),
             ('ACME 邮箱', 'bad'), ('ACME 邮箱', 'user@fixture.invalid'),
             ('需重新输入，0 返回）: ', 'fixture-token'), ('确认提交证书配置？', 'y'),
@@ -10842,12 +10842,16 @@ def test_workpage_ui_nine_plugins_and_three_modes():
         module, mode, page = pages[index:index + 3]
         lines = _workpage_ui_lines(page)
         assert all(_workpage_ui_width(line) <= 60 for line in lines), (module, mode, lines)
-        assert "常用配置" in page and "当前值" in page and "更多配置" in page
-        assert "[d]" in page and "[+]" in page and "0 返回" in page
+        assert "常用配置" in page and "当前值" in page
+        assert "更多配置" not in page and "[+]" not in page and "[!]" not in page
+        assert "0 返回" in page
+        keys = re.findall(r"^\s*\[\s*(\d+)\]", page, re.M)
+        assert keys == [str(n) for n in range(1, len(keys) + 1)], (module, mode, keys)
+        assert ("[v]" in page) == (mode == "runtime")
         action = {"quick": "回车部署", "install": "回车加入计划", "runtime": "回车保存并应用"}[mode]
         assert action in page, (module, mode)
-        assert ("维护工具" in page) == (mode == "runtime"), (module, mode)
-        assert "[u]" not in page, "maintenance should start collapsed"
+        assert ("维护操作" in page) == (mode == "runtime"), (module, mode)
+        assert "已保存 · 当前配置" not in page, "saved configuration must not imply applied runtime state"
         if module == "http":
             assert "明文 TCP" in page and "限制监听与访问范围" in page
         if module == "vltcp":
@@ -10864,7 +10868,7 @@ def test_workpage_ui_cjk_long_values_and_secret_redaction():
             .argo.edge_address=(("edge-"*22)+".example.org") |
             .argo.token="TOKEN_MUST_NOT_RENDER" | .argo.trojan_password="PASSWORD_MUST_NOT_RENDER" |
             .argo.enc={enabled:true,auth:"x25519",encryption:"SECRET_ENCRYPTION",decryption:"SECRET_DECRYPTION"}'
-        _workpage_render argo runtime '* 待保存' 1 1
+        _workpage_render argo runtime '* 待保存'
     ''')
     lines = _workpage_ui_lines(output)
     assert all(_workpage_ui_width(line) <= 60 for line in lines), lines
@@ -10880,7 +10884,7 @@ def test_workpage_ui_cjk_long_values_and_secret_redaction():
                     break
             assert width == 20, line
     assert any(line.startswith(" " * 20) and "长域名" in line for line in lines), lines
-    assert "[p]" in output and "[j]" in output and "[u]" in output
+    assert "回源端口" in output and "[j]" in output and "[u]" in output
 
 
 def test_workpage_ui_dual_export_enc_and_ws_xhttp_parity():
@@ -10896,54 +10900,49 @@ def test_workpage_ui_dual_export_enc_and_ws_xhttp_parity():
                     .[$m].edge_port=2053 | .[$m].https_port=8443 |
                     .[$m].enc={enabled:true,auth:"x25519"}' --arg m "$m" --arg p "$protocol"
                 printf '\nPAGE:%s:%s\n' "$m" "$protocol"
-                _workpage_render "$m" runtime '' 1 1
+                _workpage_render "$m" runtime ''
             done
         done
         st_set '.argo.edge_dual=false | .argo.edge_port=2053 |
             .argo.enc={enabled:true,auth:"mlkem768",mode:"xorpub",vision:false} |
             .argo.heartbeat=25 | .argo.protocol="ws"'
         printf '\nSINGLE\n'
-        _workpage_render argo quick '' 1
+        _workpage_render argo quick ''
     ''')
     dual, single = output.split("\nSINGLE\n")
     pages = re.split(r"\nPAGE:([^:]+):([^\n]+)\n", dual)
     for index in range(1, len(pages), 3):
         module, protocol, page = pages[index:index + 3]
-        assert "[g]" in page and "HTTPS + HTTP" in page, (module, protocol)
+        assert "HTTPS + HTTP" in page, (module, protocol)
         assert "HTTP 80" in page and "HTTPS 8443" in page
         assert "明文入口" in page and "Host" in page and "重定向" in page
-        assert all(f"[{key}]" in page for key in ("a", "m", "f", "r"))
-        assert "x25519" in page and "native" in page and re.search(r"\[f\].*开", page)
-        assert ("[w]" in page) == (protocol == "ws")
+        assert all(label in page for label in ("认证方式", "加密外观", "Vision", "轮换参数"))
+        assert "x25519" in page and "native" in page and re.search(r"Vision.*开", page)
+        assert ("WS 心跳" in page) == (protocol == "ws")
         if protocol == "ws":
-            assert re.search(r"\[w\].*关闭", page)
+            assert re.search(r"WS 心跳.*关闭", page)
     assert "仅 HTTPS" in single and "2053" in single
-    assert "mlkem768" in single and "xorpub" in single and re.search(r"\[f\].*关", single)
-    assert re.search(r"\[w\].*25", single)
+    assert "mlkem768" in single and "xorpub" in single and re.search(r"Vision.*关", single)
+    assert re.search(r"WS 心跳.*25", single)
 
 
-def test_workpage_ui_folds_preserve_direct_keys_and_dirty_guards():
-    run_bash(r'''
+def test_workpage_ui_numbered_actions_and_dirty_guards():
+    run_bash(r"""
         set -e
         source ./xray_2go.sh
         st_init; mkdir -p "$WORK_DIR"
-        export COLUMNS=60 NO_COLOR=1
         _manage_module_entry_check(){ :; }
         prompt(){ IFS= read -r "$2"; }
         _menu_nodes(){ echo nodes >> "$WORK_DIR/actions"; }
-        _workpage_edit(){
-            echo "$2" >> "$WORK_DIR/actions"
-            if [[ $2 == 2 ]]; then st_set '.argo.protocol="xhttp"'; fi
-        }
+        _workpage_edit(){ echo "$2" >> "$WORK_DIR/actions"; st_set '.argo.protocol="xhttp"'; }
         before=$_G_STATE
-        _workpage argo runtime <<< $'+\n!\n+\n!\ng\nm\nf\nw\np\nx\n2\nv\n0\nn\n0\ny' > "$WORK_DIR/page" 2>&1
+        _workpage argo runtime <<< $'3\n+\n!\ng\nv\n0\nn\n0\ny' > "$WORK_DIR/page" 2>&1
         [[ $_G_STATE == "$before" ]]
-        [[ $(<"$WORK_DIR/actions") == $'g\nm\nf\nw\np\nx\n2' ]]
+        [[ $(<"$WORK_DIR/actions") == 2 ]]
         grep -q '请先保存或放弃当前修改' "$WORK_DIR/page"
-        grep -q '更多配置.*收起' "$WORK_DIR/page"
-        grep -q '维护工具.*收起' "$WORK_DIR/page"
+        grep -q '请输入本页编号或操作键' "$WORK_DIR/page"
         grep -q '待保存' "$WORK_DIR/page"
-    ''')
+    """)
 
 
 def test_workpage_ui_save_feedback_for_each_mode():
@@ -10959,7 +10958,7 @@ def test_workpage_ui_save_feedback_for_each_mode():
         _transaction_run(){ echo applied >> "$WORK_DIR/actions"; }
         install_execute_current_plan(){ echo deployed >> "$WORK_DIR/actions"; }
         _install_check_port_conflicts(){ :; }
-        _workpage argo runtime <<< $'2\n\n0' > "$WORK_DIR/runtime"
+        _workpage argo runtime <<< $'3\n\n0' > "$WORK_DIR/runtime"
         grep -q '已保存' "$WORK_DIR/runtime"
         [[ $(st_get '.argo.protocol') == xhttp ]]
         _workpage argo install <<< '' > "$WORK_DIR/install"
@@ -11048,7 +11047,7 @@ def test_workpage_batch_and_cancel():
         _pause(){ :; }
         _workpage vltcp runtime <<< $'2\n24444\n0\ny'
         [[ $_G_STATE == "$before" && ! -e "$WORK_DIR/count" ]]
-        _workpage vltcp runtime <<< $'2\n24444\n3\n127.0.0.1\n\n0'
+        _workpage vltcp runtime <<< $'2\n24444\n4\n127.0.0.1\n\n0'
         [[ $(wc -l < "$WORK_DIR/count") == 1 && $(port_of vltcp) == 24444 && $(st_get '.vltcp.listen') == 127.0.0.1 ]]
     """)
 
@@ -11063,7 +11062,7 @@ def test_workpage_cdn_quick_defaults():
         _pause(){ :; }
         install_execute_current_plan(){ echo done > "$WORK_DIR/result"; }
         _install_check_port_conflicts(){ :; }
-        _quick_deploy cforigin <<< $'1\n2\n\nsite.example.org\ny'
+        _quick_deploy cforigin <<< $'2\n2\n\nsite.example.org\ny'
         test -f "$WORK_DIR/result"
         jq -e '.cforigin | .enabled and .enc.enabled and .enc.auth=="x25519" and .enc.mode=="random" and .enc.vision==false and .edge_dual and (.edge_tls==false) and (.origin_tls==false) and .protocol=="xhttp" and .domain=="site.example.org"' <<<"$_G_STATE" >/dev/null
         [[ $(st_get '.cforigin.path') != *"$(st_get '.uuid')"* ]]
@@ -11122,20 +11121,20 @@ def test_workpage_all_plugins_cancel_and_custom_defaults():
         prompt(){ IFS= read -r "$2"; }
         for m in "${_BUILTIN_PLUGINS[@]}"; do
             before=$_G_STATE
-            "${_MODULE_MENU_FN[$m]}" install <<< $'d\n0\ny'
+            "${_MODULE_MENU_FN[$m]}" install <<< $'1\n0\ny'
             [[ $_G_STATE == "$before" ]]
         done
-        _workpage ff install <<< $'d\n'
+        _workpage ff install <<< $'1\n'
         [[ $(st_get '.ff.enabled') == true && $(st_get '.ff.protocol') == ws ]]
-        _workpage ss2022 install <<< $'d\n'
+        _workpage ss2022 install <<< $'1\n'
         [[ $(st_get '.ss2022.server_key|length') -gt 0 ]]
         st_set '.cforigin.protocol="xhttp"'
-        _workpage cforigin install <<< $'x\n3\n0\n'
+        _workpage cforigin install <<< "$(_workpage_rows cforigin install "" | jq -r '.[]|select(.[4]=="x")|.[1]')"$'\n3\n0\n'
         [[ $(st_get '.cforigin.edge_h3') == true ]]
-        _workpage cforigin install <<< $'6\n6\n'
+        _workpage cforigin install <<< $'4\n4\n'
         [[ $(st_get '.cforigin.edge_port') == 443 ]]
         st_set '.cforigin.edge_port=8443'
-        _workpage cforigin install <<< $'6\n'
+        _workpage cforigin install <<< $'4\n'
         [[ $(st_get '.cforigin.edge_port') == 8443 ]]
     """, timeout=40)
 
@@ -11172,7 +11171,7 @@ def test_workpage_quick_argo_switch_to_fixed():
         install_wizard_require_argo_auth(){ st_set '.argo.token="fixture"'; }
         install_execute_current_plan(){ :; }
         _install_check_port_conflicts(){ :; }
-        _quick_deploy argo <<< $'1\n2\n\nfixed.example.org\ny'
+        _quick_deploy argo <<< $'2\n2\n\nfixed.example.org\ny'
         [[ $(st_get '.argo.mode') == fixed && $(st_get '.argo.domain') == fixed.example.org ]]
         [[ $(st_get '.argo.edge_address // .cfip') == fixed.example.org ]]
     """, timeout=20)
@@ -11192,10 +11191,10 @@ def test_lean_argo_change_scope():
         st_persist(){ echo state >>"$WORK_DIR/ops"; }
         _commit_inner(){ echo server >>"$WORK_DIR/ops"; }
         argo_apply_fixed_tunnel_from_state(){ echo tunnel >>"$WORK_DIR/ops"; }
-        _workpage argo runtime <<< $'5\nedge.example.org\n\n2\n2\n\n0'
+        _workpage argo runtime <<< $'8\nedge.example.org\n\n3\n2\n\n0'
         [[ $(cat "$WORK_DIR/ops") == $'state\nserver' ]]
         [[ $(st_get '.argo.protocol') == xhttp ]]
-        _workpage argo runtime <<< $'p\n24562\n\n0'
+        _workpage argo runtime <<< "$(_workpage_rows argo runtime "" | jq -r '.[]|select(.[4]=="p")|.[1]')"$'\n24562\n\n0'
         [[ $(tail -1 "$WORK_DIR/ops") == tunnel ]]
     """)
 
@@ -11319,7 +11318,7 @@ def test_lean_workpage_capabilities():
         page=$(_workpage_render argo quick '')
         [[ $page != *分离设置* && $page != *凭证* && $page != *'t 认证'* ]]
         st_set '.argo.protocol="xhttp"|.argo.enc.enabled=false'
-        page=$(_workpage_render argo runtime '' 1)
+        page=$(_workpage_render argo runtime '')
         [[ $page == *分离设置* && $page == *高级设置* ]]
         page=$(_workpage_render cforigin install '')
         [[ $page != *'h H3'* ]]
@@ -11527,6 +11526,34 @@ def test_doctor_checks_http_redirect_without_following_or_leaking_url():
     """)
 
 
+def test_edge_mihomo_http11_only_for_plain_enc_xhttp():
+    run_bash(r"""
+        set -e
+        source ./xray_2go.sh
+        st_init
+        for m in argo cforigin; do
+            st_set '.[$m] += {enabled:true,domain:"example.org",edge_address:"edge.example.org",
+                protocol:"xhttp",edge_tls:false,edge_port:80,edge_dual:false,
+                enc:{enabled:true,auth:"x25519",mode:"random",vision:false,
+                    encryption:("test.random.0rtt."+("b"*43)),decryption:("test.random.600s."+("a"*43))}}' --arg m "$m"
+            out=$("_${m}_xhttp_export_json" normal)
+            yaml=$(_outbound_to_mihomo XHTTP "$out")
+            grep -Fxq '    alpn: ["http/1.1"]' <<< "$yaml"
+            [[ $(grep -c 'alpn:' <<< "$yaml") == 1 ]]
+            [[ $yaml == *'encryption: "test.random.0rtt.'* && $yaml == *'xhttp-opts:'* ]]
+            [[ $yaml != *'tls: true'* && $yaml != *'servername:'* && $yaml != *'600s.'* ]]
+            for change in '.streamSettings.network="ws"' '.streamSettings.security="reality"' \
+                '.settings.vnext[0].users[0].encryption="none"' 'del(.settings.vnext[0].users[0].encryption)'; do
+                yaml=$(_outbound_to_mihomo other "$(jq "$change" <<< "$out")")
+                [[ $yaml != *'alpn:'* ]]
+            done
+            tls=$(jq '.streamSettings |= (.security="tls" | .tlsSettings.alpn=["h3"])' <<< "$out")
+            yaml=$(_outbound_to_mihomo TLS "$tls")
+            [[ $yaml == *'alpn: ["h3"]'* && $yaml != *'http/1.1'* ]]
+        done
+    """)
+
+
 def test_mihomo_yaml_is_available_from_node_export_menu():
     run_bash(r"""
         set -e
@@ -11669,12 +11696,12 @@ def test_workpage_reality_key_reset_confirmation():
         st_init
         _manage_module_entry_check(){ :; }
         prompt(){ IFS= read -r "$2"; }
-        _workpage_render(){ :; }
+        _workpage_ui_table(){ :; }
         count=0
         module_reality_regenerate_keys(){ count=$((count+1)); }
         _workpage reality runtime <<< $'k\n\n0'
         [[ $count == 0 ]]
-        _workpage reality runtime <<< $'!\nk\nn\n0'
+        _workpage reality runtime <<< $'k\nn\n0'
         [[ $count == 0 ]]
         _workpage reality runtime <<< $'k\ny\n0'
         [[ $count == 1 ]]
@@ -11719,19 +11746,44 @@ def test_workpage_ui_compact_all_modules_and_groups():
         st_init; plugin_refresh_runtime
         export NO_COLOR=1
         st_set '.argo.domain="longlonglonglonglonglong.example.org"|.argo.enc.enabled=true|.argo.edge_dual=true'
-        for COLUMNS in 24 30 39 40 60; do
+        for COLUMNS in 20 24 30 39 40 50 60 88; do
             echo "WIDTH=$COLUMNS"
             for m in argo ff reality vltcp vlquic cforigin socks http ss2022; do
-                _workpage_render "$m" runtime '*' 1 1
+                _workpage_render "$m" runtime '*'
             done
         done
     """, timeout=40)
     for page in output.split('WIDTH=')[1:]:
         cols, body = page.split('\n', 1)
         assert all(_workpage_ui_width(line) <= int(cols) for line in _workpage_ui_lines(body))
-        assert body.count('[d]') == 9 and body.count('[u]') == 9
+        assert body.count('[1]') == 9 and body.count('[u]') == 9
         assert '加密设置' in body and '连接设置' in body and 'WebSocket' in body
         assert 'ENC 已开启' not in body
+
+
+def test_workpage_numbering_matches_actions_for_all_modes():
+    run_bash(r"""
+        set -e
+        source ./xray_2go.sh
+        st_init
+        for mode in quick install runtime; do
+            for m in argo reality ff vltcp vlquic cforigin socks http ss2022; do
+                for net in ws xhttp; do
+                    st_set '.argo.enc.enabled=true|.cforigin.enc.enabled=true|.[$m].protocol=$net' --arg m "$m" --arg net "$net"
+                    rows=$(_workpage_rows "$m" "$mode" "")
+                    jq -e '[.[]|select(.[0]=="row" and (.[4]!=null))|.[1]|tonumber] as $n |
+                        $n==[range(1;($n|length)+1)]' <<< "$rows" >/dev/null
+                    while IFS=$'\t' read -r key expected; do
+                        [[ $(_workpage_action "$key" <<< "$rows") == "$expected" ]]
+                    done < <(jq -r '.[]|select(.[0]=="row" and .[4]!=null)|[.[1],.[4]]|@tsv' <<< "$rows")
+                    for key in + ! d 99; do
+                        if _workpage_action "$key" <<< "$rows" >/dev/null; then exit 7; fi
+                    done
+                    [[ $(_workpage_action 1 <<< "$rows") == d ]]
+                done
+            done
+        done
+    """, timeout=120)
 
 
 def main():
