@@ -2148,15 +2148,15 @@ def test_local_backup_preserves_keys_and_rejects_invalid_snapshot():
         set -e
         mkdir -p "$WORK_DIR"
         st_init
-        st_set '.reality.pvk="secret" | .argo.token="secret" | .ports.reality=444'
+        st_set '.reality.pvk="secret" | .argo.token="secret" | .argo.cred_b64="secret" | .vltcp.enc={enabled:true,decryption:"secret",encryption:"old"} | .ports.reality=444'
         st_persist
         printf '{"privateKey":"secret"}' > "$CONFIG_FILE"
         _backup_local
         [[ $(stat -c %a "$_LOCAL_BACKUP") == 600 ]]
         if grep -q secret "$_LOCAL_BACKUP"; then exit 1; fi
-        st_set '.reality.pvk="current" | .ports.reality=555'
+        st_set '.reality.pvk="current" | .vltcp.enc.encryption="current" | .ports.reality=555'
         _restore_local_read
-        [[ $(st_get '.ports.reality') == 444 && $(st_get '.reality.pvk') == current ]]
+        [[ $(st_get '.ports.reality') == 444 && $(st_get '.reality.pvk') == current && $(st_get '.vltcp.enc.encryption') == current ]]
         printf '{"format":999}' > "$_LOCAL_BACKUP"
         if _restore_local_read; then exit 1; fi
         mv "$_LOCAL_BACKUP" "$WORK_DIR/other"; ln -s "$WORK_DIR/other" "$_LOCAL_BACKUP"
@@ -3508,7 +3508,7 @@ def test_vlquic_link_includes_explicit_h3_parameters():
     link = urlsplit(next(line for line in out.splitlines() if line.startswith('vless://')))
     query = parse_qs(link.query)
     assert link.fragment == 'VLESS-XHTTP-H3'
-    assert query['type'] == ['xhttp'] and query['mode'] == ['stream-one'] and query['alpn'] == ['h3']
+    assert query['type'] == ['xhttp'] and query['mode'] == ['auto'] and query['alpn'] == ['h3']
     assert query['xhttpModeH3'] == ['true'] and json.loads(query['extra'][0]) == {'xhttpModeH3': True}
 
 
@@ -4261,7 +4261,7 @@ printf 'rc=%s active=%s enabled=%s\\n' "${_rc}" "${_SERVICE_ACTIVE}" "$(svc_enab
 
 def test_menu_status_and_commit_helpers_are_shared():
     menu_helpers = TEXT[TEXT.index('_menu_input_port_proto()'):TEXT.index('check_xray_install()')]
-    for helper in ['_xray_runtime_status()', '_menu_print_module_status()', '_module_apply_persist_print()', '_unified_mode_label()', '_unified_render_mode_header()', '_unified_runtime_status_for()', '_unified_runtime_toggle()']:
+    for helper in ['_xray_runtime_status()', '_menu_print_module_status()', '_module_apply_persist_print()', '_workpage()', '_workpage_render()', '_workpage_edit()', '_workpage_apply()']:
         assert_true(helper in TEXT or helper in menu_helpers, f"shared menu helper missing: {helper}")
 
 
@@ -4289,9 +4289,8 @@ def test_single_file_module_enable_disable_actions():
     assert_true('_MODULE_ENABLE_FN' in TEXT and '_MODULE_DISABLE_FN' in TEXT, "registry lifecycle maps are missing")
     for fn in ['module_ff_enable()', 'module_ff_disable()', 'module_reality_enable()', 'module_vltcp_enable()', 'module_cforigin_enable()', 'module_cforigin_disable()', 'module_socks_enable()', 'module_socks_disable()', 'module_http_enable()', 'module_http_disable()']:
         assert_true(fn in TEXT, f"module enable/disable helper missing: {fn}")
-    for body_name, mod, plan_fn in [('unified_menu_freeflow()', 'ff', 'install_plan_ff_toggle'), ('unified_menu_reality()', 'reality', 'install_plan_reality_toggle'), ('unified_menu_vltcp()', 'vltcp', 'install_plan_vltcp_toggle'), ('unified_menu_cforigin()', 'cforigin', 'install_plan_cforigin_toggle'), ('unified_menu_socks()', 'socks', 'install_plan_socks_toggle'), ('unified_menu_http()', 'http', 'install_plan_http_toggle')]:
-        body = TEXT[TEXT.index(body_name):TEXT.index('\n}\n', TEXT.index(body_name))]
-        assert_true('_unified_toggle_or_plan' in body and plan_fn in body, f"{body_name} runtime/install toggle should use shared toggle helper")
+    assert '.enabled |= not' in _function_body('_workpage_edit')
+    assert '_module_disable_commit_inner' in _function_body('_workpage_apply')
 
 
 def test_single_file_module_uninstall_update_actions():
@@ -4299,9 +4298,8 @@ def test_single_file_module_uninstall_update_actions():
         assert_true(name in TEXT, f"registry action map missing: {name}")
     for fn in ['module_ff_uninstall()', 'module_reality_uninstall()', 'module_vltcp_uninstall()', 'module_reality_update_port()', 'module_vltcp_update_port()', 'module_vlquic_update_port()', 'module_cforigin_uninstall()', 'module_cforigin_update_port()', 'module_socks_uninstall()', 'module_http_uninstall()', 'module_http_update_port()', 'module_http_update_listen()']:
         assert_true(fn in TEXT, f"module uninstall/update helper missing: {fn}")
-    for body_name in ['unified_menu_freeflow()', 'unified_menu_reality()', 'unified_menu_vltcp()', 'unified_menu_vlquic()', 'unified_menu_cforigin()', 'unified_menu_socks()', 'unified_menu_http()']:
-        body = TEXT[TEXT.index(body_name):TEXT.index('\n}\n', TEXT.index(body_name))]
-        assert_true('_menu_confirm_uninstall' in body and ' uninstall || continue' in body, f"{body_name} should provide runtime uninstall closure inside the unified workbench")
+    body = _function_body('_workpage')
+    assert body.index('_menu_confirm_uninstall') < body.index('module_dispatch "$_id" uninstall')
 
 
 def test_single_file_module_config_update_actions():
@@ -4311,7 +4309,7 @@ def test_single_file_module_config_update_actions():
         assert_true(token in dispatch_body, f"module_dispatch config update route missing: {token}")
     for fn in ['module_reality_update_transport()', 'module_vltcp_update_listen()', 'module_vlquic_update_listen()', 'module_cforigin_update_protocol()', 'module_cforigin_update_path()', 'module_cforigin_update_listen()', 'module_http_update_auth()', 'module_http_update_user()', 'module_http_update_pass()']:
         assert_true(fn in TEXT, f"module config update helper missing: {fn}")
-    assert_true('_unified_dispatch_or_plan' in TEXT and 'install_plan_cforigin_update_listen' in TEXT, "menu should route config updates through shared dispatch helper")
+    assert_true('_workpage_edit' in TEXT and 'install_plan_cforigin_update_listen' in TEXT, "menu should route config updates through shared dispatch helper")
 
 
 def test_single_file_module_argo_freeflow_actions():
@@ -4321,7 +4319,7 @@ def test_single_file_module_argo_freeflow_actions():
         assert_true(token in dispatch_body, f"module_dispatch Argo/FreeFlow route missing: {token}")
     for fn in ['module_argo_enable()', 'module_argo_disable()', 'module_argo_uninstall()', 'module_argo_update_protocol()', 'module_argo_update_port()', 'module_argo_update_domain()', 'module_argo_update_auth()', 'module_ff_update_mode()', 'module_ff_update_host_or_path()', 'module_ff_update_port()']:
         assert_true(fn in TEXT, f"Argo/FreeFlow action helper missing: {fn}")
-    assert_true('_unified_dispatch_or_plan' in TEXT and 'install_plan_ff_update_port' in TEXT, "unified workbench should route Argo/FreeFlow actions through shared dispatch helper")
+    assert_true('_workpage_edit' in TEXT and 'install_plan_ff_update_port' in TEXT, "unified workbench should route Argo/FreeFlow actions through shared dispatch helper")
 
 
 def test_single_file_module_final_complex_actions():
@@ -4330,7 +4328,7 @@ def test_single_file_module_final_complex_actions():
         assert_true(token in dispatch_body, f"module_dispatch final complex route missing: {token}")
     for fn in ['module_reality_update_sni()', 'module_reality_regenerate_keys()', 'module_vlquic_enable()', 'module_vlquic_disable()', 'module_vlquic_update_cert()', 'module_cforigin_update_cert()', 'module_cforigin_update_edge_port()', 'module_cforigin_toggle_edge_h3()', 'module_cforigin_update_domain()', 'module_socks_update_user()', 'module_socks_update_pass()', 'module_http_update_user()', 'module_http_update_pass()']:
         assert_true(fn in TEXT, f"final complex action helper missing: {fn}")
-    assert_true('_unified_dispatch_or_plan' in TEXT and 'install_plan_vlquic_update_cert' in TEXT, "unified workbench should route final complex actions through shared helpers")
+    assert_true('_workpage_edit' in TEXT and 'install_plan_vlquic_update_cert' in TEXT, "unified workbench should route final complex actions through shared helpers")
 
 def test_single_file_manage_shells_are_dispatch_only():
     assert_true(TEXT.count('unified_menu_') >= 7, "closed-loop refactor should consolidate menus into unified workbenches")
@@ -4344,9 +4342,9 @@ def test_single_file_menu_render_helpers():
     assert_true('_menu_print_action()' in TEXT and '_menu_print_back()' in TEXT, "menu render should use shared action/back helpers")
     for body_name in ['unified_menu_argo()', 'unified_menu_freeflow()', 'unified_menu_reality()', 'unified_menu_vltcp()', 'unified_menu_vlquic()', 'unified_menu_cforigin()', 'unified_menu_socks()', 'unified_menu_http()']:
         body = TEXT[TEXT.index(body_name):TEXT.index('\n}\n', TEXT.index(body_name))]
-        assert_true('_menu_print_action' in body, f"{body_name} should use shared action renderer")
-        assert_true('_menu_print_back' in body, f"{body_name} should use shared back renderer")
-        assert_true('_unified_render_mode_header' in body, f"{body_name} should print the unified mode header")
+        assert '_workpage ' in body
+    render = _function_body('_workpage_render')
+    assert '回车保存并应用' in render and '回车加入计划' in render and '0 返回' in render
 
 
 def test_single_file_module_transaction_helpers():
@@ -4355,7 +4353,8 @@ def test_single_file_module_transaction_helpers():
     assert_true('_module_update_state_transaction()' in TEXT and '_module_update_listen_transaction()' in TEXT, "state update transaction helpers missing")
     for body_name in ['unified_menu_freeflow()', 'unified_menu_reality()', 'unified_menu_vltcp()', 'unified_menu_cforigin()']:
         body = TEXT[TEXT.index(body_name):TEXT.index('\n}\n', TEXT.index(body_name))]
-        assert_true('module_dispatch' in body or '_unified_runtime_toggle' in body, f"{body_name} live actions should route through shared dispatcher/toggle helpers")
+        assert '_workpage ' in body
+    assert '_transaction_run' in _function_body('_workpage')
     save_body = TEXT[TEXT.index('_module_save_fields_inner()'):TEXT.index('\n}\n', TEXT.index('_module_save_fields_inner()'))]
     assert_true('_commit_inner' in save_body and 'st_persist' in save_body, "field saves should commit enabled modules and only persist disabled modules")
     assert_true('_module_save_fields()' in TEXT, "field updates should share a transaction")
@@ -4571,24 +4570,21 @@ def test_install_plan_menu_is_advanced_install_entry():
     for forbidden in ['ask_argo_mode', 'ask_freeflow_mode', 'ask_reality_mode', 'ask_vltcp_mode', 'ask_socks_mode', 'ask_vlquic_mode', 'ask_cforigin_mode']:
         assert_true(forbidden not in body, f"default install entry should not directly chain {forbidden}")
     plan_menu = TEXT[TEXT.index('install_plan_menu()'):TEXT.index('\n}\n', TEXT.index('install_plan_menu()'))]
-    for marker in ['1) unified_menu_argo install', '2) unified_menu_freeflow install', '3) unified_menu_reality install', '4) unified_menu_vltcp install', '5) unified_menu_socks install', '6) unified_menu_vlquic install', '7) unified_menu_cforigin install', '10) install_plan_validate', '11)', '12) unified_menu_http install', 'install_wizard_confirm && return 0']:
+    for marker in ['1) _workpage argo install', '2) _workpage ff install', '3) _workpage reality install', '4) _workpage vltcp install', '5) _workpage socks install', '6) _workpage vlquic install', '7) _workpage cforigin install', '10) install_plan_validate', '11)', '12) _workpage http install', 'install_wizard_confirm && return 0']:
         assert_true(marker in plan_menu, f"advanced install plan route missing: {marker}")
 
 
 def test_deployment_wizard_gates_argo_required_inputs():
-    assert_true('install_wizard_argo()' in TEXT, "Argo deployment wizard function missing")
-    wizard_argo = TEXT.split('install_wizard_argo() {', 1)[1].split(chr(10) + '}' + chr(10), 1)[0]
-    for marker in ['install_plan_reset_defaults', 'install_plan_argo_toggle', 'install_plan_argo_update_protocol', 'install_wizard_require_argo_domain', 'install_wizard_require_argo_auth', 'install_plan_argo_update_auth_protocol', 'install_wizard_confirm']:
-        assert_true(marker in wizard_argo, f"Argo wizard must include required step: {marker}")
-    for marker in ['install_plan_argo_update_domain', 'install_plan_argo_update_auth', 'install_execute_current_plan']:
-        assert_true(marker in TEXT, f"Argo required-input helper missing: {marker}")
-    assert_true('install_wizard_confirm' in wizard_argo, "Argo wizard should show a final confirmation step")
+    body = _function_body('_workpage_ready')
+    for marker in ['temporary', 'install_wizard_require_argo_domain', 'install_wizard_require_argo_auth']:
+        assert marker in body
+    assert 'install_execute_current_plan' in _function_body('_workpage')
 
 
 def test_deployment_wizard_exposes_recommended_paths():
     assert_true('install_wizard_menu()' in TEXT, "first-install deployment wizard function missing")
     wizard = TEXT.split('install_wizard_menu() {', 1)[1].split(chr(10) + '}' + chr(10), 1)[0]
-    for marker in ['install_wizard_render', 'install_wizard_reality', 'install_wizard_argo', 'install_plan_menu']:
+    for marker in ['install_wizard_render', '_quick_deploy reality', '_quick_deploy vltcp', '_quick_deploy cforigin', '_quick_deploy argo', 'install_plan_menu']:
         assert_true(marker in wizard, f"wizard route missing: {marker}")
     for marker in ['快速部署 Reality', '快速部署 Argo', '自定义部署']:
         assert_true(marker in TEXT, f"wizard option label missing: {marker}")
@@ -4596,8 +4592,7 @@ def test_deployment_wizard_exposes_recommended_paths():
 
 
 def test_recommended_wizard_paths_reset_to_single_plan():
-    reality = TEXT.split('install_wizard_reality() {', 1)[1].split(chr(10) + '}' + chr(10), 1)[0]
-    argo = TEXT.split('install_wizard_argo() {', 1)[1].split(chr(10) + '}' + chr(10), 1)[0]
+    reality = argo = _function_body('_quick_deploy')
     assert_true('preset_apply_reality_tcp_default' in reality, "Reality wizard should apply the single-entry preset")
     assert_true('install_plan_reset_defaults' in argo, "Argo wizard should reset a cancelled/previous draft before collecting fields")
 
@@ -4605,16 +4600,16 @@ def test_recommended_wizard_paths_reset_to_single_plan():
 def test_install_plan_field_level_submenus_exist_for_common_modules():
     for fn in ['install_plan_argo_toggle()', 'install_plan_argo_update_protocol()', 'install_plan_argo_update_port()', 'install_plan_argo_update_domain()', 'install_plan_argo_update_auth()', 'install_plan_argo_toggle_xpad()', 'install_plan_ff_toggle()', 'install_plan_ff_update_mode()', 'install_plan_ff_update_port()', 'install_plan_ff_update_host_or_path()', 'install_plan_ff_toggle_xpad()', 'install_plan_reality_toggle()', 'install_plan_reality_update_port()', 'install_plan_reality_update_sni()', 'install_plan_reality_update_transport()', 'install_plan_reality_toggle_xpad()', 'install_plan_vltcp_toggle()', 'install_plan_vltcp_update_port()', 'install_plan_vltcp_update_listen()', 'install_plan_socks_toggle()', 'install_plan_socks_update_port()', 'install_plan_socks_update_listen()', 'install_plan_socks_update_user()', 'install_plan_socks_update_pass()', 'install_plan_http_toggle()', 'install_plan_http_update_port()', 'install_plan_http_update_listen()', 'install_plan_http_update_user()', 'install_plan_http_update_pass()', 'install_plan_vlquic_toggle()', 'install_plan_vlquic_update_port()', 'install_plan_vlquic_update_listen()', 'install_plan_vlquic_update_cert()', 'install_plan_cforigin_toggle()', 'install_plan_cforigin_update_protocol()', 'install_plan_cforigin_update_domain()', 'install_plan_cforigin_update_path()', 'install_plan_cforigin_update_edge_port()', 'install_plan_cforigin_update_origin_port()', 'install_plan_cforigin_update_listen()', 'install_plan_cforigin_toggle_edge_h3()', 'install_plan_cforigin_update_cert()']:
         assert_true(fn in TEXT, f"field-level install helper missing: {fn}")
-    for body_name, marker in [('unified_menu_argo()', 'Argo 闭环工作台'), ('unified_menu_freeflow()', 'FreeFlow 闭环工作台'), ('unified_menu_reality()', 'Reality 闭环工作台'), ('unified_menu_vltcp()', 'VLESS-TCP 闭环工作台'), ('unified_menu_vlquic()', 'VLESS-XHTTP-H3 闭环工作台'), ('unified_menu_cforigin()', 'CF Origin 闭环工作台'), ('unified_menu_socks()', 'SOCKS5 闭环工作台'), ('unified_menu_http()', 'HTTP 代理闭环工作台')]:
-        body = TEXT[TEXT.index(body_name):TEXT.index('\n}\n', TEXT.index(body_name))]
-        assert_true(marker in body and '_runtime=0' in body, f"unified workbench marker missing for {body_name}")
+    for name in ('argo', 'freeflow', 'reality', 'vltcp', 'socks', 'http', 'ss2022', 'vlquic', 'cforigin'):
+        assert '_workpage ' in _function_body('unified_menu_' + name)
+    assert '待保存' in _function_body('_workpage')
 
 def test_interactive_menu_copy_is_guided_and_consistent():
     assert_true('_menu_print_action 0 "返回上一级"' in TEXT, "submenu back label should say return to upper level")
     assert_true('Xray-2go 控制台' in TEXT, "main menu title should be localized")
     assert_true('快速部署 Reality' in TEXT and '快速部署 Argo' in TEXT, "main menu install copy should name the guided deployment entry")
     assert_true('Xray-2go · 首次部署' in TEXT and '自定义部署' in TEXT, "first-install path should expose guided and advanced modes")
-    for token in ['进入 Reality 配置页', '运行安装前检查', '预览并确认安装', 'prompt "请选择部署方案 (0-3，回车选 1): " _c', '确认开始部署？(y/N): ', '选择工作台操作', '返回上一级']:
+    for token in ['进入 Reality 配置页', '运行安装前检查', '预览并确认安装', 'prompt "请选择部署方案 (0-5，回车选 1): " _c', '确认开始部署？(y/N): ', '选择工作台操作', '返回上一级']:
         assert_true(token in TEXT, f"interactive menu copy token missing: {token}")
 
 
@@ -5098,10 +5093,10 @@ def test_standalone_wizard_uses_allocated_port():
         prompt() { read -r "$2"; }
         _port_mgr_probe() { [[ $2 == 34552 ]]; }
         preset_apply_reality_tcp_default() { test "${1:-}" = 34585; }
-        install_wizard_confirm() { touch "$HOME/preview"; }
-        if install_wizard_reality <<<34552; then exit 1; fi
+        _workpage() { touch "$HOME/preview"; }
+        if _quick_deploy reality <<<34552; then exit 1; fi
         test ! -e "$HOME/preview"
-        install_wizard_reality <<<34585
+        _quick_deploy reality <<<34585
         test -e "$HOME/preview"
     """)
 
@@ -5861,7 +5856,7 @@ def test_wizard_default_previews_ports_before_confirming_install():
         prompt() {
             case "$1" in
                 请选择部署方案*) printf -v "$2" '' ;;
-                确认开始部署*) printf -v "$2" 'y' ;;
+                选择工作台操作*) printf -v "$2" '' ;;
                 *) return 1 ;;
             esac
         }
@@ -5944,7 +5939,7 @@ def test_lightweight_wizard_initializes_once():
         install_plan_reset_defaults() { ((++n)); }
         prompt() { _c=1; }
         preset_apply_reality_tcp_default() { install_plan_reset_defaults; }
-        install_wizard_confirm() { :; }
+        _workpage() { :; }
         _pause() { :; }
         install_wizard_menu
         [[ $n == 1 ]]
@@ -6385,7 +6380,7 @@ def test_reality_site_workbench_and_checked_changes():
         _reality_site_probe() { [[ $1 == site.example.com && $2 == 8443 ]]; }
         prompt() { read -r "$2"; }
         _pause() { :; }
-        unified_menu_reality install <<< $'5\n2\nsite.example.com\n8443\n0'
+        unified_menu_reality install <<< $'5\n2\nsite.example.com\n8443\n'
         [[ $(st_get '.reality.site_port') == 8443 && $(st_get '.reality.sni') == site.example.com ]]
         before=$_G_STATE
         if install_plan_reality_update_sni <<< bad.example.com; then exit 1; fi
@@ -6660,7 +6655,7 @@ ordinary = parse_qs(normal.query)
 separated = parse_qs(split.query)
 assert "downloadSettings" not in json.loads(ordinary["extra"][0])
 assert split.hostname == "203.0.113.5" and split.port == 28443
-assert separated["mode"] == ["stream-up"] and separated["security"] == ["reality"]
+assert separated["mode"] == ["auto"] and separated["security"] == ["reality"]
 assert separated["sni"] == ["target.example.com"] and separated["pbk"] == ["fixture_public_key"]
 assert ordinary["security"] == ["tls"] and normal.hostname == "edge.example.com"
 assert json.loads(separated["extra"][0])["downloadSettings"]["port"] == 8443
@@ -6810,14 +6805,14 @@ def test_argo_split_default_preserves_legacy_and_rejects_false_port():
             .reality.pbk="fixture-public" | .reality.sid="0123456789abcdef"'
         port_mgr_in_use() { return 1; }
         _argo_xhttp_set_profile 0 '{"split":{"port":28443}}'
-        [[ $(st_get '.argo.xhttp.split.mode') == stream-up ]]
-        _argo_xhttp_link split | grep -q '&mode=stream-up&'
-        _argo_xhttp_export_json split | jq -e '.streamSettings.xhttpSettings.mode == "stream-up"'
-        _argo_xhttp_export_mihomo | jq -e '.proxies[0]["xhttp-opts"].mode == "stream-up"'
+        [[ $(st_get '.argo.xhttp.split.mode') == auto ]]
+        _argo_xhttp_link split | grep -q '&mode=auto&'
+        _argo_xhttp_export_json split | jq -e '.streamSettings.xhttpSettings.mode == "auto"'
+        _argo_xhttp_export_mihomo | jq -e '.proxies[0]["xhttp-opts"].mode == "auto"'
         prompt() { IFS= read -r "$2"; }
         _xhttp_edit_field argo 0 split.port '上行端口' <<< 28444
         [[ $(st_get '.argo.xhttp.split.port') == 28444 ]]
-        [[ $(st_get '.argo.xhttp.split.mode') == stream-up ]]
+        [[ $(st_get '.argo.xhttp.split.mode') == auto ]]
         st_set 'del(.argo.xhttp.split.mode) | .argo.xhttp.split.download.port = false'
         _argo_xhttp_export_json split | jq -e '.streamSettings.xhttpSettings |
             .mode == "packet-up" and .extra.downloadSettings.port == 8443'
@@ -6827,7 +6822,7 @@ def test_argo_split_default_preserves_legacy_and_rejects_false_port():
         [[ $(st_get '.argo.xhttp.split.mode') == packet-up ]]
         _argo_xhttp_set_profile 0 null
         _xhttp_edit_field argo 0 split.port '上行端口' <<< 28446
-        [[ $(st_get '.argo.xhttp.split.mode') == stream-up ]]
+        [[ $(st_get '.argo.xhttp.split.mode') == auto ]]
     ''')
 
 
@@ -6846,7 +6841,7 @@ def test_mihomo_export_warns_for_unrepresentable_download_overrides():
             "download":{"sockopt":{},"xhttpSettings":{"extra":{"xPaddingBytes":"300-400","xmux":{"maxConnections":2}}}}}}'
         _argo_xhttp_mihomo_warn_differences
         json=$(_argo_xhttp_export_mihomo)
-        jq -e '.proxies[0]["xhttp-opts"].mode == "stream-up"' <<< "$json" >/dev/null
+        jq -e '.proxies[0]["xhttp-opts"].mode == "auto"' <<< "$json" >/dev/null
         printf '%s\n' "$json"
     ''')
     assert 'Mihomo 下行没有独立 Padding' in out
@@ -7466,8 +7461,8 @@ def test_freeflow_and_direct_h3_xhttp_workbench_profiles():
             printf '%s-legacy=%s\n' "$m" "$(plugin_collect_links "$m")"
         done
         draft='{"server":{"xPaddingBytes":"128-768"},"client":{"xmux":{"maxConnections":4}}}'
-        unified_menu_freeflow install <<< $'x\n1\n3\n2\n'"$draft"$'\n0\n0'
-        unified_menu_vlquic install <<< $'x\n1\n4\n2\n'"$draft"$'\n0\n0'
+        unified_menu_freeflow install <<< $'x\n1\n3\n2\n'"$draft"$'\n0\n'
+        unified_menu_vlquic install <<< $'x\n1\n4\n2\n'"$draft"$'\n0\n'
         for m in ff vlquic; do
             if "_${m}_xhttp_set_profile" 0 '{"client":{"xhttpModeH3":false}}'; then exit 1; fi
             printf '%s-in=%s\n' "$m" "$(plugin_call "$m" inbound | jq -ce .)"
@@ -7516,7 +7511,7 @@ def test_reality_xhttp_workbench_profiles_and_legacy_transport():
         clear() { :; }
         _pause() { :; }
         prompt() { IFS= read -r "$2"; }
-        unified_menu_reality install <<< $'x\n1\n3\n2\n{"server":{"xPaddingBytes":"128-768","scMaxBufferedPosts":35},"client":{"xmux":{"maxConnections":4}}}\n5\n3\n6\n0\n0\n0'
+        unified_menu_reality install <<< $'x\n1\n3\n2\n{"server":{"xPaddingBytes":"128-768","scMaxBufferedPosts":35},"client":{"xmux":{"maxConnections":4}}}\n5\n3\n6\n0\n0\n'
         for bad in '{"split":{"port":28443}}' '{"client":{"xhttpModeH3":true}}' '{"server":false}'; do
             if _reality_xhttp_set_profile 0 "$bad"; then exit 1; fi
         done
@@ -7547,7 +7542,7 @@ def test_reality_xhttp_workbench_profiles_and_legacy_transport():
     outbound = json.loads(records['OUTBOUND'])
     stream = outbound['streamSettings']
     extra = json.loads(link['extra'][0])
-    assert legacy['mode'] == ['stream-one'] and json.loads(legacy['extra'][0])['xPaddingObfsMode'] is True
+    assert legacy['mode'] == ['auto'] and json.loads(legacy['extra'][0])['xPaddingObfsMode'] is True
     assert inbound == {'path': '/', 'mode': 'packet-up', 'xPaddingBytes': '128-768', 'scMaxBufferedPosts': 35}
     assert stream['xhttpSettings'] == {'path': '/', 'mode': 'packet-up', 'extra': extra}
     assert extra == {'xPaddingBytes': '128-768', 'xmux': {'maxConnections': 6}}
@@ -7582,7 +7577,7 @@ def test_cforigin_xhttp_menu_profiles_and_links():
         clear() { :; }
         _pause() { :; }
         prompt() { IFS= read -r "$2"; }
-        unified_menu_cforigin install <<< $'x\n1\n3\n2\n{"server":{"xPaddingBytes":"128-768","scMaxBufferedPosts":35},"client":{"xmux":{"maxConnections":4}}}\n0\n0'
+        unified_menu_cforigin install <<< $'x\n1\n3\n2\n{"server":{"xPaddingBytes":"128-768","scMaxBufferedPosts":35},"client":{"xmux":{"maxConnections":4}}}\n0\n'
         for bad in '{"split":{"port":28443}}' '{"client":{"xmux":{"maxConnections":2,"maxConcurrency":3}}}' '{"client":{"xhttpModeH3":true}}'; do
             if _cforigin_xhttp_set_profile 0 "$bad"; then exit 1; fi
         done
@@ -7629,7 +7624,7 @@ def test_cforigin_xhttp_menu_profiles_and_links():
     ws = parse_qs(urlsplit(values['WS']).query)
     default = parse_qs(urlsplit(values['DEFAULT']).query)
     expected_extra = {'xPaddingBytes': '128-768', 'xmux': {'maxConnections': 4}}
-    assert_true(legacy['mode'] == ['stream-one'] and 'extra' not in legacy, legacy)
+    assert_true(legacy['mode'] == ['auto'] and 'extra' not in legacy, legacy)
     assert_true(inbound['streamSettings']['xhttpSettings'] == {
         'path': '/origin-test', 'mode': 'packet-up',
         'extra': {'xPaddingBytes': '128-768', 'scMaxBufferedPosts': 35},
@@ -7647,7 +7642,7 @@ def test_cforigin_xhttp_menu_profiles_and_links():
         'host': 'origin.example.com', 'path': '/origin-test', 'mode': 'packet-up', 'extra': expected_extra,
     }, stream)
     assert_true(ws['type'] == ['ws'] and 'mode' not in ws and 'extra' not in ws, ws)
-    assert_true(default['mode'] == ['stream-one'] and json.loads(default['extra'][0]) == {'xhttpModeH3': True}, default)
+    assert_true(default['mode'] == ['auto'] and json.loads(default['extra'][0]) == {'xhttpModeH3': True}, default)
 
 
 def test_cforigin_xhttp_runtime_profile_rolls_back():
@@ -7953,18 +7948,9 @@ def test_trojan_password_entry_is_wired_into_menu_and_uses_secret_prompt():
     assert_true('prompt "Trojan' not in TEXT, "Trojan password must never be read with the echoing prompt helper")
     assert_true("crypto_gen_trojan_password" in body, "Trojan password entry must support auto-generation")
     assert_true("val_trojan_password" in body, "Trojan password entry must validate before writing state")
-    menu = re.search(r"unified_menu_argo\(\) \{(?P<body>.*?)\n\}", TEXT, re.S)
-    assert_true(menu, "unified_menu_argo function missing")
-    menu_body = menu.group("body")
-    assert_true("Trojan 密码" in menu_body, "Argo workbench must expose a Trojan password action")
-    assert_true(
-        "install_plan_argo_update_trojan_password" in menu_body,
-        "Argo workbench must route the Trojan password action to the install-plan entry",
-    )
-    assert_true(
-        "update_trojan_password" in menu_body,
-        "Argo workbench must route the Trojan password action to the runtime module action",
-    )
+    assert "Trojan 密码" in _function_body("_workpage_render")
+    assert "install_plan_argo_update_trojan_password" in _function_body("_workpage_edit")
+    assert "_workpage_apply" in _function_body("_workpage")
 
 
 def test_runtime_trojan_password_update_is_dispatchable_and_persists():
@@ -9833,14 +9819,14 @@ def test_workbench_feedback_stays_visible_without_extra_pause():
         prompt() { IFS= read -r "$2"; }
         _pause() { printf 'ACTION_PAUSE\n'; }
         module_cforigin_uninstall() { printf 'UNINSTALL_RAN\n'; }
-        unified_menu_cforigin runtime <<< $'2\n3\n99\nu\n\n0'
+        unified_menu_cforigin runtime <<< $'1\n2\n\n99\nu\n\n0'
         jq -e '.cforigin.enabled == false and .cforigin.protocol == "xhttp"' "${STATE_FILE}" >/dev/null || exit 1
         printf 'CHECK_STATUS\n'
         module_dispatch cforigin update_protocol <<< '3' || exit 1
         printf 'UPDATE_RETURNED_SUCCESS\n'
     ''', timeout=30)
     menu_out, _, action_out = out.partition('CHECK_STATUS')
-    assert 'ACTION_PAUSE' not in menu_out and 'CF Origin 协议已更新: xhttp' in menu_out, menu_out
+    assert 'ACTION_PAUSE' not in menu_out and '入站配置已保存' in menu_out, menu_out
     assert '无效选项' in menu_out and 'UNINSTALL_RAN' not in menu_out, menu_out
     assert 'UPDATE_RETURNED_SUCCESS' in action_out and 'ACTION_PAUSE' not in action_out, action_out
 
@@ -9875,12 +9861,12 @@ def test_console_redraws_after_deployment_exit_and_pauses_once_for_results():
         _menu_render() { echo console; }
         install_wizard_render() { echo wizard; }
         install_plan_render_summary() { echo advanced; }
-        install_wizard_reality() { echo deployed; state=stopped; }
+        _quick_deploy() { echo deployed; state=stopped; }
         module_xray_upgrade() { echo upgraded; }
         module_config_update_shortcut() { echo update_failed; return 1; }
         prompt() { IFS= read -r "$2"; }
         _pause() { echo feedback; }
-        menu <<< $'3\n0\n1\n3\n3\n2\n0\n0'
+        menu <<< $'5\n0\n1\n3\n3\n2\n0\n0'
     ''')
     events = re.findall(r'^(console|wizard|advanced|deployed|upgraded|update_failed|feedback)$', out, re.M)
     assert_true(events == ['wizard', 'advanced', 'wizard', 'deployed', 'feedback', 'console',
@@ -9951,7 +9937,7 @@ menu <<< $'1\n2\n1\n0\n3\n1\n\n2\n3\n4\n5\n12\n0'
     unknown, ambiguous = unknown.split('AMBIGUOUS\n', 1)
     ambiguous, routes = ambiguous.split('ROUTES\n', 1)
     assert ambiguous.count('Xray-2go 控制台') == 2 and ambiguous.count('已安装 · 未运行') == 2, ambiguous
-    assert_true('1. 快速部署 Reality' in first and '3. 自定义部署' in first, first)
+    assert_true('1. 快速部署 Reality' in first and '5. 自定义部署' in first, first)
     assert_true('Xray-2go 控制台' in installed and '运行中' in installed, installed)
     for detail in ['argo.example.com', '2001:db8::42', '61107']:
         assert_true(detail in installed, installed)
@@ -10165,7 +10151,7 @@ port_mgr_in_use() { return 1; }
 clear() { :; }
 install_execute_current_plan() { printf 'unexpected installation\n'; return 95; }
 menu
-        ''', [('请选择部署方案', '1'), ('确认开始部署？', ''), ('请选择部署方案', '0')])
+        ''', [('请选择部署方案', '1'), ('选择工作台操作: ', '0'), ('请选择部署方案', '0')])
     assert '443' in pages[1] and '确认部署' in pages[1]
     assert 'unexpected installation' not in ''.join(pages)
     assert '按回车键继续' not in ''.join(pages)
@@ -10197,7 +10183,7 @@ platform_get_realip() { echo 192.0.2.10; }
 svc_exec() { return 3; }
 port_mgr_in_use() { return 1; }
 _manage_module_entry_check() { :; }
-_commit_port_change() { st_set '.ports[$id]=$port' --arg id "$1" --argjson port "$2"; }
+_transaction_run() { printf "fixture commit\n"; }
 menu
 _PLUGIN_REGISTRY=(vltcp)
 menu
@@ -10205,15 +10191,15 @@ menu
             ('输入编号 (0-3): ', '1'), ('选择节点: ', '2'), ('选择格式 (0-3): ', '3'),
             ('按回车键继续', ''), ('选择格式 (0-3): ', '0'), ('选择节点: ', '0'),
             ('输入编号 (0-3): ', '2'), ('选择入站: ', '3'), ('选择工作台操作: ', '2'),
-            ('新端口', 'bad'), ('新端口', '32443'), ('选择工作台操作: ', '0'),
+            ('端口（回车保持', 'bad'), ('端口（回车保持', '32443'), ('选择工作台操作: ', ''), ('选择工作台操作: ', '0'),
             ('选择入站: ', '0'), ('输入编号 (0-3): ', '0'), ('输入编号 (0-3): ', '1'),
             ('按回车键继续', ''), ('输入编号 (0-3): ', '0'),
         ])
     assert '当前服务未运行' in pages[1]
     assert pages[1].index('Argo-XHTTP') < pages[1].index('Argo-XHTTP-Split')
     assert '://' not in pages[1] and '"proxies"' in pages[3]
-    assert '32443' in pages[11] and '://' not in pages[11]
-    assert '选择节点' not in pages[15] and '选择格式' not in pages[15] and 'vless://' in pages[15]
+    assert '32443' in pages[12] and '://' not in pages[12]
+    assert '选择节点' not in pages[16] and '选择格式' not in pages[16] and 'vless://' in pages[16]
     assert ''.join(pages).count('按回车键继续') == 2
 
 
@@ -10822,6 +10808,213 @@ def test_service_enablement_confirms_empty_missing_unit_output():
             done
         done
     ''', timeout=40)
+
+
+def test_workpage_encryption_pair_and_rotation():
+    run_bash(r"""
+        set -e
+        source ./xray_2go.sh
+        st_init
+        mkdir -p "$WORK_DIR"
+        cat > "$XRAY_BIN" <<'SH'
+#!/bin/bash
+[ "$1" = vlessenc ] || exit 1
+echo gen >> "$HOME/count"
+echo 'Authentication: ML-KEM-768, Post-Quantum'
+printf '"decryption": "testprefix.native.600s.%086d"\n' 1
+printf '"encryption": "testprefix.native.0rtt.%01579d"\n' 2
+echo 'Authentication: X25519, not Post-Quantum'
+printf '"decryption": "testprefix.native.600s.%043d"\n' 3
+printf '"encryption": "testprefix.native.0rtt.%043d"\n' 4
+SH
+        chmod +x "$XRAY_BIN"; mkdir -p "$HOME"
+        st_set '.argo.enabled=false|.vltcp.enabled=true|.vltcp.enc={enabled:true}'
+        _enc_prepare
+        [[ $(st_get '.vltcp.enc.encryption|length') -gt 1500 ]]
+        _enc_prepare
+        [[ $(wc -l < "$HOME/count") == 1 ]]
+        st_set '.vltcp.enc={enabled:true,auth:"x25519"}'
+        _enc_prepare
+        [[ $(st_get '.vltcp.enc.encryption|length') -lt 100 ]]
+        st_set 'del(.vltcp.enc.decryption)'
+        if _enc_prepare; then exit 5; fi
+        st_set 'del(.vltcp.enc.encryption)'
+        st_persist
+        if _enc_prepare; then exit 6; fi
+        prompt(){ IFS= read -r "$2"; }
+        _workpage_edit vltcp r <<< y
+        _enc_prepare
+        [[ $(wc -l < "$HOME/count") == 3 ]]
+    """)
+
+
+def test_workpage_enc_links_and_inbounds():
+    run_bash(r"""
+        set -e
+        source ./xray_2go.sh
+        st_init
+        mkdir -p "$WORK_DIR"
+        plugin_refresh_runtime
+        platform_get_realip(){ echo 192.0.2.15; }
+        st_set '.argo.domain="a.example.org"|.cfip="a.example.org"|.cfport=80|.cforigin.domain="c.example.org"|.cforigin.origin_tls=false|.cforigin.edge_port=80|.reality.pbk="testpub"|.reality.sid="ad"|.reality.pvk="testprivate"|.ff.path="/test"'
+        for m in argo cforigin ff vltcp reality; do
+            st_set '.[$m].enabled=true|.[$m].edge_tls=false|.[$m].enc={enabled:true,auth:"x25519",decryption:("testprefix.native.600s."+("a"*43)),encryption:("testprefix.native.0rtt."+("b"*43))}' --arg m "$m"
+            for proto in ws xhttp; do
+                if [[ $m != vltcp && $m != reality ]]; then st_set '.[$m].protocol=$proto' --arg m "$m" --arg proto "$proto"; fi
+                ib=$(plugin_call "$m" inbound)
+                jq -e '.settings.decryption|startswith("testprefix.native.600s.")' <<<"$ib" >/dev/null
+                link=$(plugin_collect_links "$m")
+                [[ $link == *encryption=testprefix.native.0rtt.* && $link == *flow=xtls-rprx-vision* && $link != *600s* ]]
+                if [[ $m != reality ]]; then [[ $link == *security=none* && $link != *sni=* ]]; fi
+                if [[ $m == reality || $m == vltcp ]]; then break; fi
+                [[ $link == *type=$proto* ]]
+                if [[ $proto == xhttp ]]; then [[ $link == *mode=auto* ]]; fi
+            done
+        done
+    """, timeout=40)
+
+
+def test_workpage_batch_and_cancel():
+    run_bash(r"""
+        set -e
+        source ./xray_2go.sh
+        st_init
+        mkdir -p "$WORK_DIR"
+        st_set '.argo.enabled=false|.vltcp.enabled=true'
+        before=$_G_STATE
+        prompt(){ IFS= read -r "$2"; }
+        _transaction_run(){ echo commit >> "$WORK_DIR/count"; }
+        _manage_module_entry_check(){ :; }
+        _pause(){ :; }
+        _workpage vltcp runtime <<< $'2\n24444\n0\ny'
+        [[ $_G_STATE == "$before" && ! -e "$WORK_DIR/count" ]]
+        _workpage vltcp runtime <<< $'2\n24444\n3\n127.0.0.1\n\n0'
+        [[ $(wc -l < "$WORK_DIR/count") == 1 && $(port_of vltcp) == 24444 && $(st_get '.vltcp.listen') == 127.0.0.1 ]]
+    """)
+
+
+def test_workpage_cdn_quick_defaults():
+    run_bash(r"""
+        set -e
+        source ./xray_2go.sh
+        st_init
+        mkdir -p "$WORK_DIR"
+        prompt(){ IFS= read -r "$2"; }
+        _pause(){ :; }
+        install_execute_current_plan(){ echo done > "$WORK_DIR/result"; }
+        _install_check_port_conflicts(){ :; }
+        _quick_deploy cforigin <<< $'1\n2\n\nsite.example.org\ny'
+        test -f "$WORK_DIR/result"
+        jq -e '.cforigin | .enabled and .enc.enabled and (.edge_tls==false) and (.origin_tls==false) and .protocol=="xhttp" and .domain=="site.example.org"' <<<"$_G_STATE" >/dev/null
+        [[ $(st_get '.cforigin.path') != *"$(st_get '.uuid')"* ]]
+    """)
+
+
+def test_workpage_temporary_tunnel():
+    run_bash(r"""
+        set -e
+        source ./xray_2go.sh
+        st_init
+        mkdir -p "$WORK_DIR"
+        st_set '.argo.mode="temporary"|.ports.argo=18088'
+        _argo_prepare_fixed_tunnel_from_state
+        for init in systemd openrc; do
+            tpl=$("_svc_tpl_tunnel_$init")
+            [[ $tpl == *"--url http://127.0.0.1:18088"* && $tpl != *TUNNEL_TOKEN* ]]
+        done
+        _bin=$ARGO_BIN
+        _standalone_args
+        [[ "${_args[*]}" == *"--url http://127.0.0.1:18088"* ]]
+        svc_status(){ return 0; }
+        echo 'https://first.trycloudflare.com' > "$WORK_DIR/quick.log"
+        [[ $(_argo_domain) == first.trycloudflare.com ]]
+        echo 'https://second.trycloudflare.com' >> "$WORK_DIR/quick.log"
+        [[ $(_argo_domain) == second.trycloudflare.com ]]
+        svc_status(){ return 1; }
+        if _argo_domain; then exit 9; fi
+    """)
+
+
+def test_workpage_failed_save_keeps_original():
+    run_bash(r"""
+        set -e
+        source ./xray_2go.sh
+        st_init
+        st_set '.argo.enabled=false|.vltcp.enabled=true'
+        before=$_G_STATE
+        prompt(){ IFS= read -r "$2"; }
+        _transaction_run(){ return 23; }
+        _manage_module_entry_check(){ :; }
+        rc=0
+        _workpage vltcp runtime <<< $'2\n24444\n\n0\ny' || rc=$?
+        [[ $rc == 23 ]]
+        [[ $_G_STATE == "$before" ]]
+    """)
+
+
+def test_workpage_all_plugins_cancel_and_custom_defaults():
+    run_bash(r"""
+        set -e
+        source ./xray_2go.sh
+        st_init
+        install_plan_reset_defaults
+        prompt(){ IFS= read -r "$2"; }
+        for m in "${_BUILTIN_PLUGINS[@]}"; do
+            before=$_G_STATE
+            "${_MODULE_MENU_FN[$m]}" install <<< $'d\n0\ny'
+            [[ $_G_STATE == "$before" ]]
+        done
+        _workpage ff install <<< $'d\n'
+        [[ $(st_get '.ff.enabled') == true && $(st_get '.ff.protocol') == ws ]]
+        _workpage ss2022 install <<< $'d\n'
+        [[ $(st_get '.ss2022.server_key|length') -gt 0 ]]
+        st_set '.cforigin.protocol="xhttp"'
+        _workpage cforigin install <<< $'x\n3\n0\n'
+        [[ $(st_get '.cforigin.edge_h3') == true ]]
+        _workpage cforigin install <<< $'6\n6\n'
+        [[ $(st_get '.cforigin.edge_port') == 443 ]]
+        st_set '.cforigin.edge_port=8443'
+        _workpage cforigin install <<< $'6\n'
+        [[ $(st_get '.cforigin.edge_port') == 8443 ]]
+    """, timeout=40)
+
+
+def test_workpage_argo_dynamic_host_and_tls():
+    run_bash(r"""
+        set -e
+        source ./xray_2go.sh
+        st_init
+        plugin_refresh_runtime
+        svc_status(){ return 0; }
+        echo 'https://new-name.trycloudflare.com' > "$WORK_DIR/quick.log"
+        st_set '.argo.mode="temporary"|.argo.path="/opaque"|.argo.edge_tls=true|.argo.enc={
+            enabled:true,auth:"x25519",encryption:("abc.native.0rtt."+("A"*43)),decryption:("abc.native.600s."+("B"*43))}'
+        for n in ws xhttp; do
+            st_set '.argo.protocol=$n' --arg n "$n"
+            l=$(plugin_collect_links argo)
+            [[ $l == *@new-name.trycloudflare.com:443* && $l == *sni=new-name.trycloudflare.com* && $l != *600s* ]]
+            plugin_call argo inbound | jq -e '(.streamSettings.wsSettings // .streamSettings.xhttpSettings).path=="/opaque"' >/dev/null
+        done
+        st_set '.argo.edge_tls=false|.argo.edge_port=80|.argo.edge_address="edge.example.org"'
+        _argo_xhttp_export_json normal | jq -e '.settings.vnext[0].address=="edge.example.org" and
+            .streamSettings.security=="none" and (.streamSettings | has("tlsSettings")|not) and
+            .streamSettings.xhttpSettings.host=="new-name.trycloudflare.com"' >/dev/null
+    """, timeout=30)
+
+
+def test_workpage_quick_argo_switch_to_fixed():
+    run_bash(r"""
+        set -e
+        source ./xray_2go.sh
+        st_init
+        prompt(){ IFS= read -r "$2"; }
+        install_wizard_require_argo_auth(){ st_set '.argo.token="fixture"'; }
+        install_execute_current_plan(){ :; }
+        _install_check_port_conflicts(){ :; }
+        _quick_deploy argo <<< $'1\n2\n\nfixed.example.org\ny'
+        [[ $(st_get '.argo.mode') == fixed && $(st_get '.argo.domain') == fixed.example.org ]]
+        [[ $(st_get '.argo.edge_address // .cfip') == fixed.example.org ]]
+    """, timeout=20)
 
 
 def main():

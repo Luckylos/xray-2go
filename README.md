@@ -10,10 +10,12 @@ Xray-2go 是一个面向 Linux VPS 的交互式 Xray 安装与管理脚本，支
 - 支持 systemd 与 OpenRC，自动识别 PID 1 为 `tini` 的沙盒（实验性）
 - 支持 Debian / Ubuntu / RHEL 系 / Alpine
 - 内置协议：
-  - Argo：VLESS + WS / XHTTP + TLS，或 Trojan + WS + TLS，通过 Cloudflare Tunnel 转发
+  - Argo：VLESS + WS / XHTTP，或 Trojan + WS + TLS，通过 Cloudflare Tunnel 转发
   - FreeFlow：VLESS + WS / HTTPUpgrade / XHTTP / TCP HTTP 伪装
   - Reality：VLESS + Reality TCP Vision / XHTTP Reality
-  - VLESS-TCP：明文落地，可配置监听地址
+  - VLESS-TCP：可选原生 VLESS Encryption + Vision，未启用时为明文 TCP
+  - CF Origin：WebSocket、XHTTP 或 HTTPUpgrade，支持单独配置客户端 TLS 与回源 TLS
+  - VLESS-XHTTP-H3：UDP 直连，使用 TLS
   - SOCKS5：账号密码认证，可配置监听端口与地址
   - HTTP 代理：账号密码认证，可配置监听端口与地址；协议本身为明文 TCP，公开监听前请确认防火墙与网络边界
   - Shadowsocks 2022：复用 Xray-core 内置实现，支持 AES-128-GCM、AES-256-GCM、ChaCha20-Poly1305、TCP/UDP 与节点分享链接
@@ -23,16 +25,26 @@ Xray-2go 是一个面向 Linux VPS 的交互式 Xray 安装与管理脚本，支
 - 防火墙规则采用托管标记文件记录，只删除脚本实际创建的规则，避免误删其它服务或管理员手动规则
 - 完整卸载会清理托管服务、配置、状态、Tunnel 文件、快捷命令和防火墙规则，保留归属不明的资源
 
+### VLESS Encryption
+
+VLESS-TCP、Reality、CF Origin、Argo 和 FreeFlow 的工作台提供加密开关。WebSocket 和 XHTTP 均支持加密。HTTPUpgrade、TCP HTTP 伪装、Trojan 和 Argo 上下行分离请关闭此开关。客户端及服务端需使用支持相应传输、Vision 和 VLESS Encryption 的内核。
+
+- 脚本通过 Xray 的 `vlessenc` 生成每个入站独立的参数。默认 ML-KEM-768，按 `a` 可换为 X25519，按 `r` 轮换。确认并保存后需重新导入节点。Reality 目标和密钥另行管理。
+- 分享链接较长时，可以从节点页复制 Xray 出站 JSON，放入客户端的 `outbounds` 数组。妥善保管链接和 JSON。手动本机备份不保存加密参数，恢复时沿用当前身份。请另外安全保管受限权限的状态文件。
+- CDN 回源页的 `6` 控制客户端到 CDN 的 TLS，`9` 管理 CDN 到源站的证书和 TLS。使用 HTTP 入口时仍需启用 VLESS Encryption，Host、路径等 HTTP 元数据仍然可见。请核对 CDN 路由、HTTPS 重定向、缓存和请求缓冲，按需配置回源端口。入口地址可以与 Host 不同。
+- 临时 Argo 依赖 cloudflared 返回的域名。重启可能更换域名，请重新导出。客户端 TLS 由 `4` 控制，与 Tunnel 自身的连接独立。长期使用建议配置固定隧道。
+- 新 XHTTP 配置默认使用 `auto`，由内核按配置选择模式。保留手动设置，不保证连接失败后会重试其他模式。
+
 ### Argo 入站认证：VLESS / Trojan
 
-Argo 工作台的“修改入站认证”可在 VLESS 与 Trojan 之间切换：
+在 Argo 工作台按 `t` 切换 VLESS 与 Trojan。
 
 - Trojan 仅支持 WS 传输。当入站认证为 Trojan 时，脚本会拒绝把传输协议切换为 XHTTP；同样地，传输协议不是 WS 时也拒绝切换为 Trojan
 - 切换到 Trojan 会自动生成一个独立的随机 Trojan 密码，与 VLESS 使用的 UUID 无关
-- 可通过 Argo 工作台的“修改 Trojan 密码”单独设置或重新生成密码；输入时不回显
+- 使用 Trojan 时，按 `b` 可单独设置或重新生成密码，输入时不回显
 - 密码限制为 8-128 位 URL-safe 字符（`A-Z a-z 0-9 . _ ~ -`），避免 `#`、`?`、`@` 等字符破坏 `trojan://` 分享链接结构
 - 若状态中的 Trojan 密码为空，则回退使用 UUID 作为密码；载入状态时检测到非法存量密码会清空并回退为使用 UUID
-- 关闭或卸载 Argo 会把入站认证重置为 VLESS、传输重置为 WS，并清空 Trojan 密码
+- 停用 Argo 会保留配置。卸载 Argo 会把入站认证重置为 VLESS、传输重置为 WS，并清空 Trojan 密码
 
 ### Shadowsocks 2022
 
@@ -47,6 +59,7 @@ Shadowsocks 2022 通过 Xray-core 的 shadowsocks inbound 提供服务，不额�
 
 - Xray 下载只使用官方 GitHub Release，并校验官方 SHA256 摘要；校验失败或无法获取摘要时拒绝继续
 - Cloudflare Tunnel 遵循官方运行方式：
+  - 临时隧道无需凭证，按当前回环端口启动，从 `quick.log` 读取分配的 `trycloudflare.com` 域名。
   - Token / remote-managed：通过环境变量 `TUNNEL_TOKEN` 传入，运行 `cloudflared tunnel --no-autoupdate run`，避免在进程参数里暴露凭据。
   - Credentials / local-managed：`cloudflared tunnel --no-autoupdate --config tunnel.yml run`
 - 敏感文件使用原子写入并限制权限为 `0600`，包括 `state.json`、Tunnel env、Tunnel credentials 等
@@ -76,7 +89,17 @@ PID 1 为 `tini` 时，直接使用下方的首次部署命令。脚本自动选
 
 ### 首次部署：快速向导
 
-首次运行时，从首页选择 `1` 快速部署 Reality、`2` 快速部署 Argo 或 `3` 自定义部署。回车默认选用 VLESS + Reality TCP，优先使用 `443/tcp`，占用时会选择一个可用的随机 TCP 端口。自定义部署可以配置多个入站。安装前会预览监听端口和占用情况，输入 `y` 确认后开始。
+首次运行时可直接按回车选择 Reality。选好方案后会显示配置页，按编号修改，回车部署。缺少域名或凭证时，向导会补问并让你核对。请先确认端口和监听范围。
+
+| 选择 | 初始配置 | 操作 |
+| --- | --- | --- |
+| 1 Reality | TCP + Vision，优先 443，占用时尝试其他端口 | 回车部署 |
+| 2 VLESS Encryption | TCP + Vision，默认 443 | 可先按 `2` 改端口 |
+| 3 CDN 回源 | WebSocket + Encryption，入口和回源均为 HTTP，默认 80 | 填写已接入 CDN 的域名。改用 XHTTP 时先按 `1` 再选 `2` |
+| 4 Argo | 临时隧道、WebSocket + Encryption、客户端 TLS | 按 `2` 换传输，按 `1` 可改固定隧道并填写域名和凭证 |
+| 5 自定义部署 | 自选一个或多个入站 | 在每页按 `d` 启用，回车加入计划，最后选 `11` 预览并部署 |
+
+平台沙盒如提示填写端口，请使用分配给该服务的 TCP 端口，避开 SSH 端口。
 
 服务启动后，从首页 `1` 查看与导出节点。复制分享链接，在支持该协议和传输方式的客户端中从剪贴板导入，然后用自己的设备访问一个网页来验证连接。
 
@@ -128,8 +151,8 @@ sudo ./xray_2go.sh
 
 首页显示 Xray 状态和已启用的入站。`1` 查看与导出节点，`2` 管理入站，`3` 进入维护，`0` 退出。子菜单按 `0` 返回上一级。
 
-- **查看与导出节点**。选择节点后可导出支持的格式。单个节点会跳过节点选择，只支持分享链接时直接显示链接。多个节点可一次导出全部分享链接。服务停止或状态未知时，仍可导出配置完整的已启用节点。同一次打开节点页时，同一 XHTTP 节点的各格式使用相同连接参数。Argo 分离节点暂不可用时会显示提示，可继续导出可用的普通节点。
-- **管理入站**。已启用的入站排在前面。进入工作台后可直接改端口、协议或域名等设置。停用已启用的入站需要确认。
+- **查看与导出节点**。选择节点后可导出支持的格式。单个节点会跳过节点选择，只支持分享链接时直接显示链接。多个节点可一次导出全部分享链接。服务停止或状态未知时，仍可导出配置完整的已启用节点，临时隧道需要运行中才能取得当前域名。同一次打开节点页时，同一 XHTTP 节点的各格式使用相同连接参数。Argo 分离节点暂不可用时会显示提示，可继续导出可用的普通节点。
+- **管理入站**。已启用的入站排在前面。在同一页按编号修改端口、传输和域名，`d` 切换启用状态。出现“待保存”时，回车一次性应用，按 `0` 或 `c` 确认放弃。证书、网站、服务操作及卸载有独立流程，请先保存或放弃草稿。
 - **维护**。可重启 Xray、更新脚本或内核、更新 UUID、卸载整套服务。重启和卸载需输入 `y` 确认。
 
 如需重装，请先在维护页完成卸载。安装失败后可以重试，已下载且通过检查的 Xray 可执行文件可复用。
@@ -166,7 +189,7 @@ systemd 会区分已停止、启动失败和状态未知。状态不明时暂停
 
 ### Argo XHTTP 配置
 
-在 Argo 工作台选择 VLESS + XHTTP。`9` 上下行分离可启停分离、改模式和 REALITY 上行端口，并显示当前配置。`x` 高级设置会显示模式、Padding 和 XMUX，按 `7` 可逐项修改，输入 `-` 清除对应覆盖。
+在 Argo 工作台选择 VLESS + XHTTP。`s` 上下行分离可启停分离、改模式和 REALITY 上行端口，并显示当前配置。`x` 高级设置会显示模式、Padding 和 XMUX，按 `7` 可逐项修改，输入 `-` 清除对应覆盖。
 
 分离节点的上行使用 **XHTTP + REALITY**，直连服务器的独立公网 TCP 端口。下行使用 **XHTTP + TLS**，通过 Cloudflare CDN 和 Tunnel 回源。两条链路汇入同一个本机 `/argo` 入站。启用分离时，请为 REALITY 上行选一个可从公网访问的 TCP 端口，并在云平台安全组放行。
 
@@ -179,13 +202,13 @@ systemd 会区分已停止、启动失败和状态未知。状态不明时暂停
   "client": { "scMinPostsIntervalMs": 30, "xmux": { "maxConcurrency": "16-32" } },
   "split": {
     "port": 28443,
-    "mode": "stream-up",
+    "mode": "auto",
     "download": { "xhttpSettings": { "extra": { "xmux": { "maxConnections": 2 } } } }
   }
 }
 ```
 
-上行自动使用本机公网地址、`split.port` 和 Reality 的 SNI、公钥及 Short ID。下行默认使用 Argo 的 CDN 地址、端口和域名，域名同时用作 TLS SNI 和 HTTP Host。`split.download` 可覆盖 CDN 地址、端口、路径、Host 和 TLS 参数。覆盖路径时，转发后的请求仍需进入同一个 `/argo` 入站。新建分离配置默认保存 `stream-up`，也可显式选择 `packet-up`。历史分离配置省略模式时仍使用 `packet-up`，已有显式模式继续生效。
+上行自动使用本机公网地址、`split.port` 和 Reality 的 SNI、公钥及 Short ID。下行默认使用 Argo 的 CDN 地址、端口和域名，域名同时用作 TLS SNI 和 HTTP Host。`split.download` 可覆盖 CDN 地址、端口、路径、Host 和 TLS 参数。覆盖路径时，转发后的请求仍需进入同一个 `/argo` 入站。新建分离配置默认保存 `auto`，也可显式选择 `packet-up` 或 `stream-up`。历史分离配置省略模式时仍使用 `packet-up`，已有显式模式继续生效。
 
 升级后请重新导出并替换已导入的分离节点。旧版下行安全层会自动切换为 TLS。如果曾在 `split.download` 中手工指定 REALITY 直连地址或端口，请清除这些覆盖，或改为实际的 CDN 参数。
 
@@ -222,13 +245,13 @@ Argo 工作台的 `h` 探测域名根路径，HTTP 请求上限为 15 秒。菜�
 
 ### Reality XHTTP 配置
 
-在 Reality 工作台按 `4` 选择 XHTTP，再按 `x`。已安装的工作台和高级部署计划都提供这个入口。默认使用 `stream-one` 和根路径 `/`。切回 TCP Vision 后，保存的 XHTTP 配置可在下次切换时继续使用。
+在 Reality 工作台按 `1` 选择 XHTTP，再按 `x`。已安装的工作台和高级部署计划都提供这个入口。默认使用 `auto` 和根路径 `/`。切回 TCP Vision 后，保存的 XHTTP 配置可在下次切换时继续使用。
 
-按 `1` 选择模式，按 `2` 查看当前 Extra 并粘贴新的单行 JSON，按 `5` 逐项设置 Padding 和 XMUX，按 `3` 导出分享链接或客户端出站 JSON。设置服务端 Extra 后，该配置优先于上一级的旧版 xPadding 开关。在 XHTTP 页面按 `4` 可恢复 `stream-one` 和旧版 Padding 行为。
+按 `1` 选择模式，按 `2` 查看当前 Extra 并粘贴新的单行 JSON，按 `5` 逐项设置 Padding 和 XMUX，在首页节点页导出分享链接或客户端出站 JSON。设置服务端 Extra 后，该配置优先于上一级的旧版 xPadding 开关。在 XHTTP 页面按 `4` 可恢复 `auto` 和旧版 Padding 行为。
 
 ### FreeFlow 与直连 VLESS-XHTTP-H3 配置
 
-FreeFlow 按 `2` 选择 XHTTP 后进入 `x`，直连 VLESS-XHTTP-H3 可直接进入 `x`。两者都默认使用 `stream-one`。按 `1` 选择模式，按 `2` 编辑 Extra JSON，按 `5` 设置常用 Padding 和 XMUX，按 `3` 导出分享链接或客户端出站 JSON，按 `4` 恢复默认。FreeFlow 的旧版 xPadding 在未设置服务端 Extra 时生效。
+FreeFlow 按 `1` 选择 XHTTP 后进入 `x`，直连 VLESS-XHTTP-H3 可直接进入 `x`。两者都默认使用 `auto`。按 `1` 选择模式，按 `2` 编辑 Extra JSON，按 `5` 设置常用 Padding 和 XMUX，在首页节点页导出分享链接或客户端出站 JSON，按 `4` 恢复默认。FreeFlow 的旧版 xPadding 在未设置服务端 Extra 时生效。
 
 直连 H3 使用 UDP、根路径 `/` 和 TLS `alpn=h3`。请使用支持 XHTTP over HTTP/3 的客户端。高级部署计划会在最终确认后签发 ACME 证书。从 H3 工作台 `4` 或 CF Origin 工作台 `9` 进入证书页，可查看证书状态和到期时间。两者都默认使用 Cloudflare API Token，也可选其他签发方式或导入现有文件。提交前会预览域名、证书来源和可能受影响的已启用入站。两种入站共用证书或私钥时，换证会校验受影响入站的域名、证书有效期和私钥配对。已启用入站的证书内容或引用有变化时，Xray 会重载一次，已停止的 Xray 可能因此启动。另一会话扩大影响范围时须重新确认。失败后会尝试恢复变更前的文件、配置及服务状态，证书草稿可以继续重试。
 
@@ -236,7 +259,7 @@ FreeFlow 按 `2` 选择 XHTTP 后进入 `x`，直连 VLESS-XHTTP-H3 可直接进
 
 使用 TLS 回源时，脚本会检查证书覆盖的域名、有效期和私钥配对，支持 Cloudflare Origin CA。更换域名时，如果现有证书不覆盖新域名，请从 CF Origin 工作台的 `9` 导入或签发证书，与域名一同保存。
 
-在 CF Origin 工作台按 `2` 选择 XHTTP，再按 `x`。高级部署计划和已安装的工作台都提供该入口，页面会显示当前模式、Padding、XMUX 和 Edge HTTP/3 状态。按 `5` 逐项设置常用参数，输入 `-` 恢复该项默认值。分享链接和客户端出站 JSON 可从首页 `1` 选择 CF Origin 节点后导出。默认传输模式为 `stream-one`。
+在 CF Origin 工作台按 `1` 选择 XHTTP，再按 `x`。高级部署计划和已安装的工作台都提供该入口，页面会显示当前模式、Padding、XMUX 和 Edge HTTP/3 状态。按 `5` 逐项设置常用参数，输入 `-` 恢复该项默认值。分享链接和客户端出站 JSON 可从首页 `1` 选择 CF Origin 节点后导出。默认传输模式为 `auto`。
 
 按 `2` 查看当前高级 Extra JSON，可直接粘贴下面的单行示例。其中 `server` 设置入站 Padding，`client` 设置客户端 XMUX，省略 `mode` 时沿用当前模式。
 
@@ -244,7 +267,7 @@ FreeFlow 按 `2` 选择 XHTTP 后进入 `x`，直连 VLESS-XHTTP-H3 可直接进
 {"server":{"xPaddingBytes":"128-768"},"client":{"xmux":{"maxConnections":4}}}
 ```
 
-分享链接和出站 JSON 使用 CF Origin 域名及 Cloudflare 客户端入口端口。高级设置中的 `3` 可切换实验性的 Edge HTTP/3，启用后导出会把 HTTP/3 标记和自定义 Extra 合并。Argo 的 `split` 分离配置用于 Cloudflare Tunnel 模式。
+分享链接和出站 JSON 使用指定入口地址（默认 CF Origin 域名）及 Cloudflare 客户端入口端口。高级设置中的 `3` 可切换实验性的 Edge HTTP/3，启用后导出会把 HTTP/3 标记和自定义 Extra 合并。Argo 的 `split` 分离配置用于 Cloudflare Tunnel 模式。
 
 ## 安装后的主要路径
 
