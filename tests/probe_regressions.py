@@ -5324,6 +5324,32 @@ def test_runtime_argo_field_actions_have_single_canonical_owner():
         assert_true(f"argo_action={action}" in cp.stdout, f"Argo dispatcher must route {action} to canonical owner: {cp.stdout}")
 
 
+def test_sandbox_service_snapshot_default_is_narrow():
+    out = run_bash(r"""
+        source ./xray_2go.sh
+        svc_status() { return 2; }
+        svc_enabled_state() { printf disabled; }
+        printf 'default=%s\n' "$(_transaction_service_snapshot svc_status fixture)"
+        svc_status() { return 0; }
+        printf 'active=%s\n' "$(_transaction_service_snapshot svc_status fixture)"
+        svc_status() { return 1; }
+        printf 'stopped=%s\n' "$(_transaction_service_snapshot svc_status fixture)"
+        svc_status() { return 2; }
+        _G_INIT_SYS=systemd
+        printf 'systemd=%s\n' "$(_transaction_service_snapshot svc_status fixture)"
+        _G_INIT_SYS=openrc
+        printf 'openrc=%s\n' "$(_transaction_service_snapshot svc_status fixture)"
+        _G_INIT_SYS=''
+        X2G_TEST_SERVICES_INACTIVE=0
+        printf 'disabled=%s\n' "$(_transaction_service_snapshot svc_status fixture)"
+        X2G_TEST_SERVICES_INACTIVE=1
+        printf 'enablement=%s\n' "$(_transaction_service_snapshot svc_enabled_state fixture)"
+    """)
+    assert_true('default=0' in out and 'active=1' in out and 'stopped=0' in out, out)
+    assert_true('systemd=2' in out and 'openrc=2' in out and 'disabled=2' in out, out)
+    assert_true('enablement=disabled' in out, out)
+
+
 def test_runtime_enable_paths_no_longer_depend_on_removed_ask_helpers():
     out = run_bash("""
         source ./xray_2go.sh
@@ -11526,7 +11552,7 @@ def test_doctor_checks_http_redirect_without_following_or_leaking_url():
     """)
 
 
-def test_edge_mihomo_http11_only_for_plain_enc_xhttp():
+def test_edge_mihomo_plain_xhttp_leaves_alpn_unspecified():
     run_bash(r"""
         set -e
         source ./xray_2go.sh
@@ -11538,19 +11564,16 @@ def test_edge_mihomo_http11_only_for_plain_enc_xhttp():
                     encryption:("test.random.0rtt."+("b"*43)),decryption:("test.random.600s."+("a"*43))}}' --arg m "$m"
             out=$("_${m}_xhttp_export_json" normal)
             yaml=$(_outbound_to_mihomo XHTTP "$out")
-            grep -Fxq '    alpn: ["http/1.1"]' <<< "$yaml"
-            [[ $(grep -c 'alpn:' <<< "$yaml") == 1 ]]
             [[ $yaml == *'encryption: "test.random.0rtt.'* && $yaml == *'xhttp-opts:'* ]]
-            [[ $yaml != *'tls: true'* && $yaml != *'servername:'* && $yaml != *'600s.'* ]]
-            for change in '.streamSettings.network="ws"' '.streamSettings.security="reality"' \
-                '.settings.vnext[0].users[0].encryption="none"' 'del(.settings.vnext[0].users[0].encryption)'; do
+            [[ $yaml != *'alpn:'* && $yaml != *'tls: true'* && $yaml != *'servername:'* && $yaml != *'600s.'* ]]
+            for change in '.streamSettings.network="ws"' '.streamSettings.security="reality"'                 '.settings.vnext[0].users[0].encryption="none"' 'del(.settings.vnext[0].users[0].encryption)'; do
                 yaml=$(_outbound_to_mihomo other "$(jq "$change" <<< "$out")")
                 [[ $yaml != *'alpn:'* ]]
             done
-            tls=$(jq '.streamSettings |= (.security="tls" | .tlsSettings.alpn=["h3"])' <<< "$out")
-            yaml=$(_outbound_to_mihomo TLS "$tls")
-            [[ $yaml == *'alpn: ["h3"]'* && $yaml != *'http/1.1'* ]]
         done
+        tls=$(jq '.streamSettings |= (.security="tls" | .tlsSettings={serverName:"example.org",alpn:["h3"]})' <<< "$out")
+        yaml=$(_outbound_to_mihomo TLS "$tls")
+        [[ $yaml == *'alpn: ["h3"]'* ]]
     """)
 
 

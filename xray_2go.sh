@@ -1639,10 +1639,6 @@ _outbound_to_mihomo() {
             ["    reality-opts:",
              "      public-key: " + (($stream.realitySettings.password // $stream.realitySettings.publicKey // "")|@json),
              "      short-id: " + (($stream.realitySettings.shortId // "")|@json)]
-          # 明文 XHTTP 默认走 h2c，显式选择 HTTP/1.1 以兼容普通 HTTP 入口。
-          elif $stream.network=="xhttp" and $stream.security=="none" and
-               (($user.encryption // "none") | .!="none" and .!="") then
-            ["    alpn: " + (["http/1.1"]|tojson)]
           else [] end)) | join("\n")
     ' <<< "$_outbound"
 }
@@ -4587,7 +4583,19 @@ _transaction_service_snapshot() {
         return 0
     fi
     "${_query}" "${_name}" || _rc=$?
-    case "${_rc}" in 0) printf 1 ;; 1) printf 0 ;; 4) printf failed ;; *) printf 2 ;; esac
+    case "${_rc}" in
+        0) printf 1 ;;
+        1) printf 0 ;;
+        4) printf failed ;;
+        *)
+            if [ "${X2G_TEST_MODE:-0}" = 1 ] && [ -n "${_X2G_ROOT:-}" ] &&
+               [ "${X2G_TEST_SERVICES_INACTIVE:-0}" = 1 ] && [ -z "${_G_INIT_SYS:-}" ] &&
+               [ "${_query}" = svc_status ]; then
+                printf 0
+            else
+                printf 2
+            fi ;;
+    esac
 }
 
 # Accept only the link to the ordinary managed fragment path. The caller

@@ -29,7 +29,7 @@ Xray-2go 是一个面向 Linux VPS 的交互式 Xray 安装与管理脚本，支
 
 快捷 CDN 和 Argo 默认使用 X25519、random 外观、关闭 Vision，并为同一个 VLESS 入站导出 HTTPS/443 与 HTTP/80 两个客户端节点。服务端仍只有一个 Xray 入站、一个 cloudflared（Argo 场景）和一套加密身份。选择“节点导出”切换单入口和双入口。在双入口模式下，选择“入口端口”可分别修改两个端口。单入口切换 TLS 时，默认端口会在 443 和 80 之间切换。自定义端口若与目标协议不匹配，工作台会提示重新选择，输入 0 可取消切换。
 
-需要 No TLS 时请确认 CDN 不会将 HTTP 请求重定向到 HTTPS。`xray2go doctor` 只读检查 HTTP 根路径，不跟随跳转，也不修改 DNS 或站点规则。根路径响应正常仍需用客户端验证传输。Mihomo 的明文 XHTTP 默认使用 h2c，不会自动回退到 HTTP/1.1。对于启用 VLESS Encryption 的明文 XHTTP 节点，脚本导出的 Mihomo YAML 会在节点顶层写入 `alpn: ["http/1.1"]`。若入口仅支持 h2c，请删除该行。此设置不改变通用分享链接。
+需要 No TLS 时请确认 CDN 不会将 HTTP 请求重定向到 HTTPS。`xray2go doctor` 只读检查 HTTP 根路径，不跟随跳转，也不修改 DNS 或站点规则。根路径响应正常仍需用客户端验证传输。Mihomo 的明文 XHTTP 未指定 `alpn` 时默认使用 h2c，并不会自动回退到 HTTP/1.1。脚本不强制指定 HTTP 版本，由客户端采用默认行为；仅支持 HTTP/1.1 的入口需要在客户端配置中显式加入 `alpn: ["http/1.1"]`。
 
 ### VLESS Encryption
 

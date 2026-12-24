@@ -17,6 +17,7 @@ class XraySandbox:
     def environment(self) -> dict[str, str]:
         env = os.environ.copy()
         env["X2G_TEST_MODE"] = "1"
+        env["X2G_TEST_SERVICES_INACTIVE"] = "1"
         env["X2G_TEST_ROOT"] = str(self.root)
         env["HOME"] = str(self.root / "home")
         env["TMPDIR"] = str(self.root / "tmp")
