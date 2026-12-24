@@ -1386,8 +1386,7 @@ plugin_load_all() {
 
 # 调用插件方法
 # 只解析官方 vlessenc 生成的 native 成对参数，不依赖分组顺序。
-_enc_valid() {
-    jq -e '
+readonly _ENC_CHECK='def valid_pair:
         def part($mode;$size): split(".") as $p | ($p|length)==4 and
             ($p[0]|test("^[a-zA-Z0-9_-]+$")) and $p[1]=="native" and $p[2]==$mode and
             ($p[3]|length)==$size and ($p[3]|test("^[a-zA-Z0-9_-]+$"));
@@ -1397,8 +1396,7 @@ _enc_valid() {
         (.encryption | part("0rtt"; if $a=="mlkem768" then 1579 else 43 end)) and
         (.decryption|split(".")[0])==(.encryption|split(".")[0]) and
         (.decryption|split(".")[3])!=(.encryption|split(".")[3])
-    ' >/dev/null 2>&1
-}
+    ;'
 
 _enc_generate() {
     local _header
@@ -1417,27 +1415,26 @@ _enc_generate() {
 
 _enc_prepare() {
     [[ $_G_STATE == *'"enc"'* ]] || return 0
-    local _ids _id _pair _next
-    _ids=$(jq -r '("argo","ff","reality","vltcp","cforigin") as $m |
-        select(.[$m].enabled and .[$m].enc.enabled)|$m' <<< "$_G_STATE") || return 1
-    for _id in $_ids; do
-        _pair=$(st_get '.[$m].enc' --arg m "$_id") || return 1
-        if jq -e 'has("decryption") or has("encryption")' <<< "$_pair" >/dev/null; then
-            _enc_valid <<< "$_pair" || { log_error "加密参数不完整，请恢复备份或手动轮换"; return 1; }
-            continue
-        fi
-        # 持久化的身份丢失时不能静默换钥。仅新配置或已确认的轮换可生成。
-        if ! jq -e '.pending==true' <<< "$_pair" >/dev/null &&
-            jq -e --arg m "$_id" '.[$m].enc | .enabled or .decryption or .encryption' <<< "$_G_STATE_BASE" >/dev/null; then
-            log_error "已有加密参数丢失，请恢复原状态或确认轮换"
-            return 1
-        fi
-        _pair=$(_enc_generate "$(jq -r '.auth // "mlkem768"' <<< "$_pair")") && _enc_valid <<< "$_pair" ||
-            { log_error "无法生成加密参数，请检查 Xray 的 vlessenc 支持"; return 1; }
-        _next=$(jq -s --arg m "$_id" '.[1] as $pair|.[0]|.[$m].enc=$pair' <<< "$_G_STATE
-$_pair") || return 1
+    local _plans _id _auth _pair _next
+    # 一次检查所有启用的身份，只有新建和主动轮换才调用内核。
+    _plans=$(jq -rs "$_ENC_CHECK"'
+        .[0] as $old | .[1] |
+        ("argo","ff","reality","vltcp","cforigin") as $m |
+        select(.[$m].enabled and .[$m].enc.enabled) | .[$m].enc |
+        if has("decryption") or has("encryption") then
+            if valid_pair then empty else error("invalid") end
+        elif .pending!=true and ($old[$m].enc | .enabled or .decryption or .encryption) then
+            error("missing")
+        else [$m, (.auth // "mlkem768")] | @tsv end' 2>/dev/null <<< "${_G_STATE_BASE:-null}
+$_G_STATE") || { log_error "已有加密参数丢失或不完整，请恢复原状态或确认轮换"; return 1; }
+    [ -n "$_plans" ] || return 0
+    while IFS=$'\t' read -r _id _auth; do
+        _pair=$(_enc_generate "$_auth") &&
+        _next=$(jq -es --arg m "$_id" "$_ENC_CHECK"'select(.[1]|valid_pair) |
+            .[1] as $pair|.[0]|.[$m].enc=$pair' 2>/dev/null <<< "$_G_STATE
+$_pair") || { log_error "无法生成加密参数，请检查 Xray 的 vlessenc 支持"; return 1; }
         _G_STATE=$_next
-    done
+    done <<< "$_plans"
 }
 
 _enc_enabled() {
@@ -1445,13 +1442,12 @@ _enc_enabled() {
 }
 
 _enc_inbound() {
-    local _input _pair
+    local _input
     _input=$("$2") || return 1
     [ -n "$_input" ] || return 0
-    _pair=$(st_get '.[$m].enc' --arg m "$1")
-    _enc_valid <<< "$_pair" || return 1
-    jq -es --arg m "$1" --arg p "$(st_get '.argo.path // "/argo"')" '
-        .[1].decryption as $d | .[0] |
+    jq -es --arg m "$1" "$_ENC_CHECK"'
+        (.[1].argo.path // "/argo") as $p | .[1][$m].enc as $pair |
+        select($pair|valid_pair) | $pair.decryption as $d | .[0] |
         if $m=="argo" and $p then
             if .streamSettings.network=="ws" then .streamSettings.wsSettings.path=$p
             else .streamSettings.xhttpSettings.path=$p end
@@ -1461,7 +1457,7 @@ _enc_inbound() {
            .settings.decryption=$d | .settings.clients[].flow="xtls-rprx-vision"
         end
     ' <<< "$_input
-$_pair"
+$_G_STATE"
 }
 
 # WS 与 TCP 的链接和 JSON 来自同一个出站。
@@ -1501,6 +1497,11 @@ _enc_link() {
         return
     fi
     _out=$(_enc_outbound "$_id") || return 1
+    _enc_link_from_outbound "$_id" "$_out"
+}
+
+_enc_link_from_outbound() {
+    local _id=$1 _out=$2
     jq -r --arg m "$_id" '
         .settings.vnext[0] as $p | $p.users[0] as $u | .streamSettings as $s |
         ($p.address | if contains(":") then "["+.+"]" else . end) as $a |
@@ -1513,14 +1514,20 @@ _enc_link() {
     ' <<< "$_out"
 }
 
+# 可选能力独立于必需的 inbound/link/ports/enabled 接口。
+_plugin_has_capability() {
+    local _fn="_plg_${1}_capabilities" _caps
+    declare -F "$_fn" >/dev/null && _caps=$("$_fn") && [[ " $_caps " == *" $2 "* ]]
+}
+
 plugin_call() {
     local _name="$1" _method="$2"; shift 2
     local _fn="_plg_${_name}_${_method}"
     declare -f "${_fn}" >/dev/null 2>&1 \
         || { log_error "插件方法未找到: ${_fn}"; return 1; }
-    case "$_method:$_name" in
-        inbound:argo|inbound:ff|inbound:cforigin|inbound:reality|inbound:vltcp|link:argo|link:ff|link:cforigin|link:reality|link:vltcp)
-            if _enc_enabled "$_name"; then
+    case "$_method" in
+        inbound|link)
+            if _plugin_has_capability "$_name" encryption && _enc_enabled "$_name"; then
                 if [ "$_method" = inbound ]; then _enc_inbound "$_name" "$_fn"; return; fi
                 "_plg_${_name}_enabled" || return 0
                 _enc_link "$_name"
@@ -1573,6 +1580,26 @@ _plugin_port_rules() {
     done <<< "${_ports}"
 }
 
+_plugin_unchanged_builtin() {
+    local _code
+    [[ -n ${_BUILTIN_CODE[$1]:-} && -n ${_PLUGIN_FUNCTIONS[$1]:-} ]] &&
+        _code=$(declare -f -- ${_PLUGIN_FUNCTIONS[$1]}) && [[ $_code == "${_BUILTIN_CODE[$1]}" ]]
+}
+
+# 只有未改动的内置实现可根据 enabled=false 跳过。外部插件始终自行判断。
+_plugin_candidates() {
+    local _disabled _id
+    _candidates=()
+    _disabled=$(jq -r '[to_entries[]|select(.value|type=="object")|
+        select(.value.enabled==false)|.key|select(test("^[a-z0-9_]+$"))]|join(" ")' <<< "$_G_STATE") || return 1
+    for _id in "${_PLUGIN_REGISTRY[@]}"; do
+        if [[ " $_disabled " == *" $_id "* ]] && _plugin_unchanged_builtin "$_id"; then
+            continue
+        fi
+        _candidates+=("$_id")
+    done
+}
+
 _plugin_snapshot_rebuild() {
     local _uuid_check _name _p _ibs='' _ib _rows _port _listen _proto _transports _key _socket
     local -A _used_ports=() _used_wild_ports=() _used_exact_keys=()
@@ -1591,7 +1618,9 @@ _plugin_snapshot_rebuild() {
     fi
     _PLUGIN_SNAPSHOT_PORTS=""
 
-    for _name in "${_PLUGIN_REGISTRY[@]}"; do
+    local -a _candidates=()
+    _plugin_candidates || return 1
+    for _name in "${_candidates[@]}"; do
         _p=$(_plugin_port_rules "${_name}") || return 1
         [ -z "${_p}" ] || _PLUGIN_SNAPSHOT_PORTS+="${_p}"$'\n'
 
@@ -1644,7 +1673,9 @@ _plugin_snapshot_ensure() {
 plugin_collect_ports_raw() {
     local _name _ports
     if [ "${1:-}" = preview ]; then
-        for _name in "${_PLUGIN_REGISTRY[@]}"; do
+        local -a _candidates=()
+        _plugin_candidates || return 1
+        for _name in "${_candidates[@]}"; do
             _ports=$(_plugin_port_rules "${_name}") || return 1
             [ -z "${_ports}" ] || printf '%s\n' "${_ports}"
         done
@@ -1987,6 +2018,15 @@ cat << 'PLUGIN_EOF'
 # xray-2go plugin: argo
 # 接口：_plg_argo_inbound / _plg_argo_link / _plg_argo_ports / _plg_argo_enabled
 
+_plg_argo_capabilities() { echo 'encryption ws xhttp'; }
+
+_plg_argo_workpage_edit() {
+    case "$1" in
+        x) _argo_xhttp_menu 0 ;;
+        *) log_error '无效选项'; return 1 ;;
+    esac
+}
+
 _plg_argo_enabled() {
     [ "$(st_get '.argo.enabled')" = "true" ]
 }
@@ -2077,6 +2117,8 @@ PLUGIN_EOF
 _plugin_write_ff() {
 cat << 'PLUGIN_EOF'
 # xray-2go plugin: ff (FreeFlow)
+
+_plg_ff_capabilities() { echo 'encryption ws xhttp'; }
 
 _plg_ff_enabled() {
     [ "$(st_get '.ff.enabled')" = "true" ] && \
@@ -2170,6 +2212,8 @@ _plugin_write_reality() {
 cat << 'PLUGIN_EOF'
 # xray-2go plugin: reality
 
+_plg_reality_capabilities() { echo 'encryption tcp xhttp'; }
+
 _plg_reality_enabled() {
     [ "$(st_get '.reality.enabled')" = "true" ]
 }
@@ -2236,6 +2280,8 @@ PLUGIN_EOF
 _plugin_write_vltcp() {
 cat << 'PLUGIN_EOF'
 # xray-2go plugin: vltcp
+
+_plg_vltcp_capabilities() { echo 'encryption tcp'; }
 
 _plg_vltcp_enabled() {
     [ "$(st_get '.vltcp.enabled')" = "true" ]
@@ -2437,6 +2483,15 @@ _cf_origin_tls_json() {
     }'
 }
 
+_plg_cforigin_capabilities() { echo 'encryption ws xhttp'; }
+
+_plg_cforigin_workpage_edit() {
+    case "$1" in
+        x) _cforigin_xhttp_menu 0 ;;
+        *) log_error '无效选项'; return 1 ;;
+    esac
+}
+
 _plg_cforigin_enabled() {
     [ "$(st_get '.cforigin.enabled')" = "true" ]
 }
@@ -2508,6 +2563,8 @@ PLUGIN_EOF
 _plugin_write_vlquic() {
 cat << 'PLUGIN_EOF'
 # xray-2go plugin: vlquic (VLESS + XHTTP H3)
+
+_plg_vlquic_capabilities() { echo 'xhttp'; }
 
 _plg_vlquic_enabled() {
     [ "$(st_get '.vlquic.enabled')" = "true" ]
@@ -3212,10 +3269,16 @@ _standalone_status() {
 
 _argo_temporary() { [ "$(st_get '.argo.mode')" = temporary ]; }
 
+_argo_quick_log_safe() {
+    local _log="$WORK_DIR/quick.log"
+    [ ! -L "$_log" ] && { [ ! -e "$_log" ] ||
+        { [ -f "$_log" ] && [ "$(stat -c '%u:%h' "$_log")" = "$EUID:1" ]; }; }
+}
+
 _argo_domain() {
     if ! _argo_temporary; then st_get '.argo.domain'; return; fi
     local _log="$WORK_DIR/quick.log" _host
-    svc_status "$_SVC_TUNNEL" && [ -f "$_log" ] && [ ! -L "$_log" ] || return 1
+    svc_status "$_SVC_TUNNEL" && [ -f "$_log" ] && _argo_quick_log_safe || return 1
     _host=$(awk '
         /Requesting new quick Tunnel/ {host=""}
         match($0,/https:\/\/[a-z0-9-]+\.trycloudflare\.com([ |"]|$)/) {
@@ -3480,7 +3543,24 @@ _SVC_LOCK_FILE="${WORK_DIR}/.svc_lock"
 svc_exec_mut() {
     # 用法同 svc_exec，但对 mutating 操作加独立锁
     [ "$1" != status ] || { svc_exec "$@"; return $?; }
-    _svc_with_lock svc_exec "$@"
+    if [[ $2 == "$_SVC_TUNNEL" && ( $1 == start || $1 == restart ) ]] && _argo_temporary; then
+        _svc_with_lock _argo_quick_start "$@"
+    else
+        _svc_with_lock svc_exec "$@"
+    fi
+}
+
+# 换用新文件，旧进程退出前的日志仍写到旧 inode。
+_argo_quick_start() {
+    local _log="$WORK_DIR/quick.log" _new _rc=0
+    if [ "$1" = start ]; then
+        svc_status "$2" || _rc=$?
+        case "$_rc" in 0) return 0 ;; 1|3|4) : ;; *) return 1 ;; esac
+    fi
+    _argo_quick_log_safe || return 1
+    _new=$(mktemp "$WORK_DIR/.quick.XXXXXX") || return 1
+    mv -fT -- "$_new" "$_log" || { rm -f -- "$_new"; return 1; }
+    svc_exec "$@"
 }
 
 _svc_with_lock() {
@@ -4114,6 +4194,7 @@ config_print_nodes() {
 # 统一事务：锁定、快照、应用失败回滚
 # ==============================================================================
 _transaction_collect_artifacts() {
+    # quick.log 属于运行中的隧道。回滚重启时重新获取域名，不能恢复历史日志。
     _TXN_ARTIFACT_PATHS=(
         "${CONFIG_FILE}"
         "${STATE_FILE}"
@@ -4122,7 +4203,6 @@ _transaction_collect_artifacts() {
         "${_ACME_ENV_FILE}"
         "${WORK_DIR}/tunnel.yml"
         "${WORK_DIR}/tunnel.json"
-        "${WORK_DIR}/quick.log"
         "${_SVC_SYSTEMD_DIR}/${_SVC_XRAY}.service"
         "${_SVC_SYSTEMD_DIR}/${_SVC_TUNNEL}.service"
         "${_SVC_OPENRC_DIR}/${_SVC_XRAY}"
@@ -6442,7 +6522,7 @@ _tls_cert_config() {
         [ "${_source}" != 0 ] || return 1
         _menu_index_valid "${_source}" "${_last}" || { log_error '无效证书来源'; continue; }
         [ "$_source" -ge "$_first" ] || continue
-        if is_standalone && [ "$_source" != 6 ]; then platform_pkg_require openssl || return 1; fi
+        if [ "$_source" = 4 ] || [ "$_source" = 5 ]; then platform_pkg_require openssl || return 1; fi
         if [ "${_source}" = 5 ]; then
             _cert=$(st_get '.cforigin.cert'); _key=$(st_get '.cforigin.key')
             _check_tls_certificate "${_label}" "${_domain}" "${_cert}" "${_key}" || continue
@@ -6662,12 +6742,7 @@ argo_apply_fixed_tunnel() {
 
 
 _argo_prepare_fixed_tunnel_from_state() {
-    if _argo_temporary; then
-        [ ! -L "$WORK_DIR/quick.log" ] && { [ ! -e "$WORK_DIR/quick.log" ] ||
-            [ "$(stat -c '%u:%h' "$WORK_DIR/quick.log")" = "$EUID:1" ]; } || return 1
-        (umask 077; : > "$WORK_DIR/quick.log") || return 1
-        return 0
-    fi
+    if _argo_temporary; then _argo_quick_log_safe; return; fi
     local _domain _token _cred _tid _cred_b64
     _domain=$(st_get '.argo.domain')
     case "${_domain:-}" in ''|null|*' '*|*'/'*|*$'\t'*)
@@ -6715,9 +6790,13 @@ argo_apply_fixed_tunnel_from_state() {
         log_error "Argo 服务启用失败"
         return 1
     }
-    config_apply || return 1
+    if [ "${1:-}" != credentials ]; then config_apply || return 1; fi
     _argo_activate_tunnel restart || return 1
-    _commit_state_and_firewall || return 1
+    if [ "${1:-}" = credentials ]; then
+        st_persist || return 1
+    else
+        _commit_state_and_firewall || return 1
+    fi
     log_ok "隧道本地配置已同步"
 }
 
@@ -7352,7 +7431,23 @@ _install_detect_existing_xray() {
 
 _install_check_port_conflicts() {
     local _display="${1:-}" _preview=preview _rules _rule _port _proto
-    _rules=$(fw_desired_rules "${_preview}") || return 1
+    # 仅在同一确认页复用内置端口规则，每次仍重新检查系统占用。
+    local _stamp='' _id
+    if [ "${_preview_stamp+x}" = x ]; then
+        _stamp=$(_plugin_snapshot_stamp) || return 1
+        for _id in "${_PLUGIN_REGISTRY[@]}"; do
+            _plugin_unchanged_builtin "$_id" || { _stamp=''; break; }
+        done
+    fi
+    if [[ -n $_stamp && $_stamp == "${_preview_stamp:-}" ]]; then
+        _rules=$_preview_rules
+    else
+        _rules=$(fw_desired_rules "${_preview}") || return 1
+        if [[ -n $_stamp && $_display == preview ]]; then
+            _preview_stamp=$_stamp
+            _preview_rules=$_rules
+        fi
+    fi
     if [ "${_display}" = preview ]; then
         printf '  计划监听端口（端口/协议）\n'
     else
@@ -8707,7 +8802,9 @@ _menu_nodes() { _with_export_address _menu_nodes_inner "$@"; }
 _menu_nodes_inner() {
     local _filter="${1:-}" _module _links _link _name _kind _choice _index _count _total _outbound
     local -a _node_names=() _node_links=() _node_outbounds=() _node_kinds=() _unavailable=() _kinds=()
-    for _module in "${_PLUGIN_REGISTRY[@]}"; do
+    local -a _candidates=()
+    _plugin_candidates || return 1
+    for _module in "${_candidates[@]}"; do
         [ -z "${_filter}" ] || [ "${_module}" = "${_filter}" ] || continue
         plugin_call "${_module}" enabled || continue
         _kinds=()
@@ -8745,7 +8842,15 @@ _menu_nodes_inner() {
             done
             continue
         fi
-        if ! _links=$(plugin_collect_links "${_module}" 2>/dev/null) || [ -z "${_links}" ]; then
+        _outbound=''
+        if _plugin_has_capability "$_module" encryption && _enc_enabled "$_module"; then
+            if ! _outbound=$(_enc_outbound "$_module") ||
+                ! _links=$(_enc_link_from_outbound "$_module" "$_outbound" | plugin_filter_links "$_module") ||
+                [ -z "$_links" ]; then
+                _unavailable+=("$(module_label "$_module")")
+                continue
+            fi
+        elif ! _links=$(plugin_collect_links "${_module}" 2>/dev/null) || [ -z "${_links}" ]; then
             _unavailable+=("$(module_label "${_module}")")
             continue
         fi
@@ -8756,8 +8861,7 @@ _menu_nodes_inner() {
             [ "${_count}" -eq 1 ] || _name+=" · ${_count}"
             _node_names+=("${_name}")
             _node_links+=("${_link}")
-            if _enc_enabled "$_module"; then
-                _outbound=$(_enc_outbound "$_module") || return 1
+            if [ -n "$_outbound" ]; then
                 _node_outbounds+=("$_outbound")
                 _node_kinds+=(direct)
             else
@@ -9648,19 +9752,15 @@ _xhttp_set_profile() {
 _argo_xhttp_set_profile() { _xhttp_set_profile argo "$@"; }
 
 _xhttp_export_vless_outbound() {
-    local _m="${4:-}" _enc=none _pair _stream="$3"
-    if [ -n "$_m" ] && _enc_enabled "$_m"; then
-        _pair=$(st_get '.[$m].enc' --arg m "$_m")
-        _enc_valid <<< "$_pair" || return 1
-        _enc=$(jq -r '.encryption' <<< "$_pair")
-        if [ "$(st_get '.[$m].edge_tls' --arg m "$_m")" = false ] && [ "$_m" != reality ]; then
-            _stream=$(jq -c '.security="none"|del(.tlsSettings)' <<< "$_stream") || return 1
-        fi
-    fi
-    jq -n --arg address "$1" --argjson port "$2" --arg enc "$_enc" \
-        --arg uuid "$(st_get '.uuid')" --argjson stream "$_stream" '
+    jq -e --arg m "${4:-}" --arg address "$1" --argjson port "$2" --argjson raw "$3" "$_ENC_CHECK"'
+        .uuid as $uuid | .[$m] as $v |
+        (if $m!="" and $v.enc.enabled==true then
+            $v.enc | select(valid_pair) | .encryption
+         else "none" end) as $enc |
+        ($raw | if $enc!="none" and $v.edge_tls==false and $m!="reality"
+            then .security="none"|del(.tlsSettings) else . end) as $stream |
         {protocol:"vless",settings:{vnext:[{address:$address,port:$port,users:[({id:$uuid,encryption:$enc} + if $enc=="none" then {} else {flow:"xtls-rprx-vision"} end)]}]},
-         streamSettings:$stream}'
+         streamSettings:$stream}' <<< "$_G_STATE"
 }
 
 _argo_xhttp_export_json() {
@@ -10093,6 +10193,7 @@ install_wizard_render() {
     _menu_print_action 0 '退出'
 }
 install_wizard_confirm() {
+    local _preview_stamp='' _preview_rules=''
     local _c
     clear; echo ""
     log_title "══ 确认部署 ══"
@@ -10147,6 +10248,20 @@ install_wizard_require_argo_auth() {
     done
 }
 
+# 仅忽略明确属于客户端的字段，其他变更仍走完整服务端校验。
+_workpage_scope() {
+    jq -ers --arg m "$1" '
+        def server: del(.[$m].edge_address,.[$m].edge_port,.[$m].edge_tls,.[$m].edge_h3);
+        def tunnel: [.argo.enabled,.argo.mode,.argo.domain,.argo.token,.argo.cred_b64,.ports.argo];
+        if (.[0]|server)==(.[1]|server) then "client"
+        elif $m=="argo" and .[0].argo.mode=="fixed" and
+            (.[0]|server|del(.argo.token,.argo.cred_b64))==(.[1]|server|del(.argo.token,.argo.cred_b64))
+            then "credentials"
+        elif $m=="argo" and (.[0]|tunnel)!=(.[1]|tunnel) then "tunnel"
+        else "server" end' <<< "$2
+$_G_STATE"
+}
+
 _workpage_apply() {
     local _id="$1" _was="$2"
     if [ "$(st_get '.[$m].enabled' --arg m "$_id")" != true ]; then
@@ -10155,6 +10270,11 @@ _workpage_apply() {
         _module_disable_commit_inner "$_id"
         return
     fi
+    local _scope=server
+    if [[ $_id == argo || $_id == cforigin ]]; then
+        _scope=$(_workpage_scope "$_id" "$3") || return 1
+        if [ "$_scope" = client ]; then st_persist; return; fi
+    fi
     case "$_id" in
         reality) _module_reality_enable_prepare || return 1 ;;
         ss2022) _module_ss2022_enable_prepare || return 1 ;;
@@ -10162,12 +10282,14 @@ _workpage_apply() {
         vlquic) _vlquic_check_ready || return 1 ;;
         ff) _module_ff_enable_prepare || return 1 ;;
     esac
+    local _before_enc=$_G_STATE
     _enc_prepare || return 1
-    if [ "$_id" = argo ]; then
+    if [[ $_scope == credentials && $_before_enc != "$_G_STATE" ]]; then _scope=tunnel; fi
+    if [[ $_scope == tunnel || $_scope == credentials ]]; then
         if [ ! -x "$ARGO_BIN" ]; then
             _transaction_snapshot_argo_binary && download_cloudflared || return 1
         fi
-        argo_apply_fixed_tunnel_from_state
+        argo_apply_fixed_tunnel_from_state "$_scope"
     else
         _commit_inner
     fi
@@ -10189,11 +10311,15 @@ _workpage_render() {
             "  1 传输 \($v.protocol)    2 域名 \(if $v.domain=="" then "待填写" else $v.domain end)",
             "  3 回源端口 \($p)    4 入口端口 \($v.edge_port)    5 加密 \($e)",
             "  6 客户端 TLS \($v.edge_tls!=false|yn)    7 入口地址 \($v.edge_address // "随域名")",
-            "  8 路径 \($v.path)    9 回源证书 / TLS \($v.origin_tls|yn)    l 监听 \($v.listen)    h H3"
+            "  8 路径 \($v.path)    9 回源证书 / TLS \($v.origin_tls|yn)    l 监听 \($v.listen)",
+            (if $v.protocol=="xhttp" and $v.edge_tls!=false then "  h H3 \($v.edge_h3|yn)" else empty end)
         elif $m=="argo" then
-            "  1 隧道 \(if $v.mode=="temporary" then "临时，重启后需重新导出" else "固定" end)    2 传输 \($v.protocol)    3 加密 \($e)",
+            "  1 隧道 \(if $v.mode=="temporary" then "临时，重启后需重新导出" else "固定" end)    2 传输 \($v.protocol)" +
+                (if $v.auth_protocol=="vless" then "    3 加密 \($e)" else "" end),
             "  4 客户端 TLS \($v.edge_tls!=false|yn)    5 入口地址 \($v.edge_address // (if $v.mode=="temporary" then "随临时域名" else .cfip // $v.domain // "随域名" end))    6 入口端口 \($v.edge_port // .cfport)",
-            "  p 回源端口 \($p)    t 认证 \($v.auth_protocol)    s 分离设置",
+            "  p 回源端口 \($p)" +
+                (if $v.protocol=="ws" and ($v.enc.enabled|not) then "    t 认证 \($v.auth_protocol)" else "" end) +
+                (if $v.protocol=="xhttp" and ($v.enc.enabled|not) then "    s 分离设置" else "" end),
             (if $v.auth_protocol=="trojan" then "  b Trojan 密码" else empty end),
             (if $v.mode!="temporary" then "  7 域名 \($v.domain // "待填写")    8 凭证（隐藏）" else empty end)
         elif $m=="reality" then
@@ -10203,7 +10329,7 @@ _workpage_render() {
             "  1 传输 \($v.protocol)    2 端口 \($p)    3 Host / 路径 \($v.host) \($v.path)    4 加密 \($e)"
         else
             "  2 端口 \($p)    3 监听 \($v.listen)",
-            (if $m=="vltcp" then "  1 TCP    4 加密 \($e)"
+            (if $m=="vltcp" then "  传输 TCP    4 加密 \($e)"
              elif $m=="vlquic" then "  4 域名与证书 \($v.domain)"
              elif $m=="ss2022" then "  4 算法 \($v.method)    r 重置密钥"
              else "  4 用户名 \($v.user)    5 密码（隐藏）" end)
@@ -10312,10 +10438,13 @@ _workpage_edit() {
             prompt '保存后旧客户端将失效，确认轮换？(y/N): ' _field || return 1
             [[ $_field = [yY] ]] || return 1
             st_set '.[$m].enc={enabled:true,auth:$v,pending:true}' --arg m "$_id" --arg v "$_value" ;;
-        argo:x) _argo_xhttp_menu 0 ;;
-        cforigin:x) _cforigin_xhttp_menu 0 ;;
         reality:x|ff:x|vlquic:x) _direct_xhttp_menu "$_id" 0 "$(st_get '.[$m].network // .[$m].protocol // "xhttp"' --arg m "$_id")" ;;
-        *) log_error '无效选项'; return 1 ;;
+        *)
+            if declare -F "_plg_${_id}_workpage_edit" >/dev/null; then
+                plugin_call "$_id" workpage_edit "$_key"
+            else
+                log_error '无效选项'; return 1
+            fi ;;
     esac
 }
 
@@ -10360,6 +10489,7 @@ _workpage_ready() {
 }
 
 _workpage() {
+    local _preview_stamp='' _preview_rules=''
     local _id=$1 _mode=$2 _base=$_G_STATE _key _answer _dirty _was _rc _previous
     local -a _cf=("${_CFORIGIN_ISSUE[@]}") _vl=("${_VLQUIC_ISSUE[@]}")
     if [ "$_mode" = runtime ]; then _manage_module_entry_check || return 1; fi
@@ -10391,7 +10521,7 @@ _workpage() {
                     install_execute_current_plan interactive
                     return
                 fi
-                if _transaction_run '保存入站' _workpage_apply "$_id" "$_was"; then
+                if _transaction_run '保存入站' _workpage_apply "$_id" "$_was" "$_base"; then
                     log_ok '入站配置已保存'
                     _base=$_G_STATE
                     _was=$(st_get '.[$m].enabled' --arg m "$_id")

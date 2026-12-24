@@ -9835,6 +9835,7 @@ def test_menu_back_redraws_parent_without_pause():
     out = run_bash(r'''
 source ./xray_2go.sh
 st_init >/dev/null
+plugin_refresh_runtime
 st_set '.argo.protocol="xhttp"'
 clear() { :; }
 svc_exec() { return 0; }
@@ -10241,7 +10242,7 @@ menu
 
 
 def _function_body(name):
-    start = TEXT.index(f"{name}()")
+    start = TEXT.index(f"\n{name}()") + 1
     end = TEXT.index("\n}\n", start)
     return TEXT[start:end]
 
@@ -10957,6 +10958,7 @@ def test_workpage_all_plugins_cancel_and_custom_defaults():
         set -e
         source ./xray_2go.sh
         st_init
+        plugin_refresh_runtime
         install_plan_reset_defaults
         prompt(){ IFS= read -r "$2"; }
         for m in "${_BUILTIN_PLUGINS[@]}"; do
@@ -11015,6 +11017,193 @@ def test_workpage_quick_argo_switch_to_fixed():
         [[ $(st_get '.argo.mode') == fixed && $(st_get '.argo.domain') == fixed.example.org ]]
         [[ $(st_get '.argo.edge_address // .cfip') == fixed.example.org ]]
     """, timeout=20)
+
+
+def test_lean_argo_change_scope():
+    run_bash(r"""
+        set -e
+        source ./xray_2go.sh
+        st_init
+        mkdir -p "$WORK_DIR"
+        touch "$ARGO_BIN"; chmod 700 "$ARGO_BIN"
+        st_set '.argo.mode="temporary"|.argo.enabled=true'
+        _manage_module_entry_check(){ :; }
+        _transaction_run(){ shift; "$@"; }
+        prompt(){ IFS= read -r "$2"; }
+        st_persist(){ echo state >>"$WORK_DIR/ops"; }
+        _commit_inner(){ echo server >>"$WORK_DIR/ops"; }
+        argo_apply_fixed_tunnel_from_state(){ echo tunnel >>"$WORK_DIR/ops"; }
+        _workpage argo runtime <<< $'5\nedge.example.org\n\n2\n2\n\n0'
+        [[ $(cat "$WORK_DIR/ops") == $'state\nserver' ]]
+        [[ $(st_get '.argo.protocol') == xhttp ]]
+        _workpage argo runtime <<< $'p\n24562\n\n0'
+        [[ $(tail -1 "$WORK_DIR/ops") == tunnel ]]
+    """)
+
+
+def test_lean_temporary_restart_fresh_log():
+    run_bash(r"""
+        set -e
+        source ./xray_2go.sh
+        st_init; mkdir -p "$WORK_DIR"
+        st_set '.argo.mode="temporary"'
+        svc_status(){ return 0; }
+        svc_exec(){ :; }
+        echo https://old.trycloudflare.com >"$WORK_DIR/quick.log"
+        svc_exec_mut restart "$_SVC_TUNNEL"
+        if _argo_domain; then exit 1; fi
+        echo https://current.trycloudflare.com >>"$WORK_DIR/quick.log"
+        [[ $(_argo_domain) == current.trycloudflare.com ]]
+        svc_exec_mut start "$_SVC_TUNNEL"
+        [[ $(_argo_domain) == current.trycloudflare.com ]]
+    """)
+
+
+def test_lean_native_certificate_tools():
+    run_bash(r"""
+        set -e
+        source ./xray_2go.sh
+        st_init; mkdir -p "$WORK_DIR"
+        prompt(){ IFS= read -r "$2"; }
+        platform_pkg_require(){ echo "$1" >>"$WORK_DIR/deps"; return 1; }
+        _tls_cert_config cforigin <<< $'demo.example.org\n6'
+        [[ ! -f $WORK_DIR/deps ]]
+        if _tls_cert_config cforigin <<< $'demo.example.org\n4\n0'; then exit 9; fi
+        [[ $(cat "$WORK_DIR/deps") == openssl ]]
+    """)
+
+
+def test_lean_plugin_filter_and_export():
+    run_bash(r"""
+        set -e
+        source ./xray_2go.sh
+        st_init; plugin_refresh_runtime
+        st_set '.argo.enabled=false|.vltcp.enabled=true|.vltcp.listen="127.0.0.1"|
+            .vltcp.enc={enabled:true,auth:"x25519",decryption:("test.native.600s."+("a"*43)),encryption:("test.native.0rtt."+("b"*43))}'
+        eval "$(declare -f plugin_call | sed '1s/plugin_call/original_call/')"
+        plugin_call(){ echo "$1 $2" >>"$WORK_DIR/calls"; original_call "$@"; }
+        _plg_extra_ports(){ echo 28877; }
+        _plg_extra_inbound(){ :; }
+        _PLUGIN_REGISTRY+=(extra)
+        _plugin_snapshot_rebuild
+        grep -qx 'extra inbound' "$WORK_DIR/calls"
+        if grep -q '^argo ' "$WORK_DIR/calls"; then exit 6; fi
+        _plg_http_ports(){ echo 29999; }
+        _plugin_snapshot_rebuild
+        grep -qx 'http ports' "$WORK_DIR/calls"
+        eval "$(declare -f _enc_outbound | sed '1s/_enc_outbound/original_out/')"
+        _enc_outbound(){ echo build >>"$WORK_DIR/build"; original_out "$@"; }
+        _menu_node_health(){ :; }
+        prompt(){ printf -v "$2" 0; }
+        _pause(){ :; }
+        _menu_nodes vltcp >/dev/null
+        [[ $(wc -l <"$WORK_DIR/build") == 1 ]]
+        jq(){ echo call >>"$WORK_DIR/jqs"; command jq "$@"; }
+        _enc_prepare
+        [[ $(wc -l <"$WORK_DIR/jqs") == 1 ]]
+    """, timeout=25)
+
+
+def test_lean_preview_rechecks_live_ports():
+    run_bash(r"""
+        set -e
+        source ./xray_2go.sh
+        st_init; plugin_refresh_runtime
+        st_set '.argo.enabled=false|.vltcp.enabled=true'
+        _port_mgr_in_use_proto(){ echo "$2" >>"$WORK_DIR/probes"; return 1; }
+        eval "$(declare -f fw_desired_rules | sed '1s/fw_desired_rules/original_rules/')"
+        fw_desired_rules(){ echo build >>"$WORK_DIR/rules"; original_rules "$@"; }
+        preview(){
+            local _preview_stamp='' _preview_rules=''
+            _install_check_port_conflicts preview
+            _install_check_port_conflicts
+            [[ $(wc -l <"$WORK_DIR/probes") == 2 && $(wc -l <"$WORK_DIR/rules") == 1 ]]
+            st_set '.ports.vltcp=18181'
+            _install_check_port_conflicts
+            [[ $(tail -1 "$WORK_DIR/probes") == 18181 ]]
+            _plg_vltcp_ports(){ echo 18182; }
+            _install_check_port_conflicts
+            [[ $(tail -1 "$WORK_DIR/probes") == 18182 ]]
+        }
+        preview
+    """)
+
+
+def test_lean_log_and_client_transaction():
+    run_bash(r"""
+        set -e
+        source ./xray_2go.sh
+        st_init; mkdir -p "$WORK_DIR"
+        st_set '.argo.enabled=false|.cforigin.enabled=true|.cforigin.domain="demo.example.org"'
+        echo log >"$WORK_DIR/quick.log"
+        _transaction_collect_artifacts
+        for f in "${_TXN_ARTIFACT_PATHS[@]}"; do [[ $f != "$WORK_DIR/quick.log" ]]; done
+        base=$_G_STATE
+        st_set '.cforigin.edge_port=8443'
+        st_persist(){ echo saved >"$WORK_DIR/marker"; }
+        _commit_inner(){ return 88; }
+        _workpage_apply cforigin true "$base"
+        [[ -f $WORK_DIR/marker ]]
+        st_set '.cforigin.path="/new"'
+        [[ $(_workpage_scope cforigin "$base") == server ]]
+    """)
+
+
+def test_lean_workpage_capabilities():
+    run_bash(r"""
+        set -e
+        source ./xray_2go.sh
+        st_init; plugin_refresh_runtime
+        page=$(_workpage_render vltcp runtime '')
+        [[ $page == *TCP* && $page != *'1 TCP'* ]]
+        st_set '.argo.mode="temporary"|.argo.protocol="ws"|.argo.enc.enabled=true'
+        page=$(_workpage_render argo quick '')
+        [[ $page != *分离设置* && $page != *凭证* && $page != *'t 认证'* ]]
+        st_set '.argo.protocol="xhttp"|.argo.enc.enabled=false'
+        page=$(_workpage_render argo runtime '')
+        [[ $page == *分离设置* && $page == *高级设置* ]]
+        page=$(_workpage_render cforigin install '')
+        [[ $page != *'h H3'* ]]
+        for m in reality argo ff cforigin vltcp; do _plugin_has_capability "$m" encryption; done
+        if _plugin_has_capability http encryption; then exit 6; fi
+        _plg_example_capabilities(){ echo "ws xhttp"; }
+        _plg_example_workpage_edit(){ [[ $1 == z ]] && echo edited; }
+        _plugin_has_capability example xhttp
+        [[ $(_workpage_edit example z) == edited ]]
+    """)
+
+
+def test_lean_tunnel_credentials_only_and_timeout():
+    run_bash(r"""
+        set -e
+        source ./xray_2go.sh
+        st_init; mkdir -p "$WORK_DIR"
+        st_set '.argo.enabled=true|.argo.mode="fixed"|.argo.domain="demo.example.org"'
+        before=$_G_STATE
+        st_set '.argo.token="fixture"'
+        touch "$ARGO_BIN"; chmod 700 "$ARGO_BIN"
+        _argo_prepare_fixed_tunnel_from_state(){ :; }
+        svc_apply_tunnel(){ :; }
+        svc_reload_daemon(){ :; }
+        svc_exec_mut(){ :; }
+        config_apply(){ return 91; }
+        fw_reconcile(){ return 92; }
+        st_persist(){ echo saved >>"$WORK_DIR/ops"; }
+        _argo_activate_tunnel(){ echo "$1" >>"$WORK_DIR/ops"; }
+        _workpage_apply argo true "$before"
+        [[ $(cat "$WORK_DIR/ops") == $'restart\nsaved' ]]
+        st_set '.argo.mode="temporary"'
+        _argo_temporary(){ return 0; }
+        svc_exec(){ :; }
+        svc_status(){ :; }
+        ticks=0
+        sleep(){ ticks=$((ticks+1)); }
+        if svc_verify_health "$_SVC_TUNNEL"; then exit 3; fi
+        [[ $ticks == 25 ]]
+        sleep(){ ticks=$((ticks+1)); if ((ticks==28)); then echo https://current.trycloudflare.com >"$WORK_DIR/quick.log"; fi; }
+        svc_verify_health "$_SVC_TUNNEL"
+        [[ $ticks == 28 ]]
+    """)
 
 
 def main():

@@ -27,6 +27,12 @@ Xray-2go 是一个面向 Linux VPS 的交互式 Xray 安装与管理脚本，支
 
 ### VLESS Encryption
 
+工作台按当前配置显示可用选项。VLESS-TCP 的传输固定为 TCP。CF Origin 选择 XHTTP 并开启客户端 TLS 后才显示 H3 快捷键。
+
+仅修改 Argo 或 CF Origin 的客户端入口地址、端口或 TLS 时，保存不会重启 Xray 或隧道。切换 WS/XHTTP 或轮换 VLESS 加密参数需要更新 Xray。修改隧道类型、固定隧道凭证或本地回源端口会重新配置隧道。仅更换固定隧道凭证时，无需重新应用 Xray 配置和防火墙。
+
+脚本启动或重启临时隧道时会更换日志文件，等到新域名出现才允许导出。事务备份不复制或恢复临时日志。若绕过脚本直接重启 cloudflared，请确认域名已经重新分配后再导出。
+
 VLESS-TCP、Reality、CF Origin、Argo 和 FreeFlow 的工作台提供加密开关。WebSocket 和 XHTTP 均支持加密。HTTPUpgrade、TCP HTTP 伪装、Trojan 和 Argo 上下行分离请关闭此开关。客户端及服务端需使用支持相应传输、Vision 和 VLESS Encryption 的内核。
 
 - 脚本通过 Xray 的 `vlessenc` 生成每个入站独立的参数。默认 ML-KEM-768，按 `a` 可换为 X25519，按 `r` 轮换。确认并保存后需重新导入节点。Reality 目标和密钥另行管理。
@@ -37,7 +43,7 @@ VLESS-TCP、Reality、CF Origin、Argo 和 FreeFlow 的工作台提供加密开�
 
 ### Argo 入站认证：VLESS / Trojan
 
-在 Argo 工作台按 `t` 切换 VLESS 与 Trojan。
+在 Argo 工作台选择 WebSocket 并关闭 VLESS Encryption 后，按 `t` 切换 VLESS 与 Trojan。
 
 - Trojan 仅支持 WS 传输。当入站认证为 Trojan 时，脚本会拒绝把传输协议切换为 XHTTP；同样地，传输协议不是 WS 时也拒绝切换为 Trojan
 - 切换到 Trojan 会自动生成一个独立的随机 Trojan 密码，与 VLESS 使用的 UUID 无关
@@ -189,7 +195,7 @@ systemd 会区分已停止、启动失败和状态未知。状态不明时暂停
 
 ### Argo XHTTP 配置
 
-在 Argo 工作台选择 VLESS + XHTTP。`s` 上下行分离可启停分离、改模式和 REALITY 上行端口，并显示当前配置。`x` 高级设置会显示模式、Padding 和 XMUX，按 `7` 可逐项修改，输入 `-` 清除对应覆盖。
+在 Argo 工作台选择 VLESS + XHTTP，关闭 VLESS Encryption 后再配置分离。`s` 上下行分离可启停分离、改模式和 REALITY 上行端口，并显示当前配置。`x` 高级设置会显示模式、Padding 和 XMUX，按 `7` 可逐项修改，输入 `-` 清除对应覆盖。
 
 分离节点的上行使用 **XHTTP + REALITY**，直连服务器的独立公网 TCP 端口。下行使用 **XHTTP + TLS**，通过 Cloudflare CDN 和 Tunnel 回源。两条链路汇入同一个本机 `/argo` 入站。启用分离时，请为 REALITY 上行选一个可从公网访问的 TCP 端口，并在云平台安全组放行。
 
@@ -257,7 +263,7 @@ FreeFlow 按 `1` 选择 XHTTP 后进入 `x`，直连 VLESS-XHTTP-H3 可直接进
 
 ### CF Origin XHTTP 配置
 
-使用 TLS 回源时，脚本会检查证书覆盖的域名、有效期和私钥配对，支持 Cloudflare Origin CA。更换域名时，如果现有证书不覆盖新域名，请从 CF Origin 工作台的 `9` 导入或签发证书，与域名一同保存。
+手动导入或复用证书时，脚本会按需准备 OpenSSL。只读诊断不会安装工具。使用 TLS 回源时，脚本会检查证书覆盖的域名、有效期和私钥配对，支持 Cloudflare Origin CA。更换域名时，如果现有证书不覆盖新域名，请从 CF Origin 工作台的 `9` 导入或签发证书，与域名一同保存。
 
 在 CF Origin 工作台按 `1` 选择 XHTTP，再按 `x`。高级部署计划和已安装的工作台都提供该入口，页面会显示当前模式、Padding、XMUX 和 Edge HTTP/3 状态。按 `5` 逐项设置常用参数，输入 `-` 恢复该项默认值。分享链接和客户端出站 JSON 可从首页 `1` 选择 CF Origin 节点后导出。默认传输模式为 `auto`。
 
@@ -285,6 +291,12 @@ FreeFlow 按 `1` 选择 XHTTP 后进入 `x`，直连 VLESS-XHTTP-H3 可直接进
 内置插件名由脚本保留。启动时会刷新有对应托管标记的内置插件文件。同名文件缺少托管标记时会保留原件，运行时仍使用脚本自带的实现。自定义插件请使用独立文件名。
 
 插件的 `ports` 接口每行返回一个 `端口` 或 `端口/tcp`、`端口/udp`，省略协议时按 TCP 处理。`link` 接口每行返回一个 `scheme://…` 分享链接，支持插件自定义的 scheme。诊断信息写到标准错误。首页 `1` 汇总可用节点，插件返回的多条链接均可选择或一并导出。
+
+### 插件扩展
+
+插件仍需提供 `inbound`、`link`、`ports`、`enabled` 四个方法。脚本只跳过已明确关闭且实现未变的内置插件，外部插件会照常执行。
+
+可选的 `_plg_<名称>_capabilities` 输出以空格分隔的能力名。内置 VLESS 插件通过 `encryption` 使用共享的入站和链接处理。新增协议仍需接入密钥准备和对应的客户端导出逻辑。工作台将未被公共操作处理的按键传给可选的 `_plg_<名称>_workpage_edit`，第一个参数为按键。回调只修改草稿，保存和取消由工作台统一处理。
 
 ## 服务名称
 
