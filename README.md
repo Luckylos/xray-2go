@@ -25,9 +25,17 @@ Xray-2go 是一个面向 Linux VPS 的交互式 Xray 安装与管理脚本，支
 - 防火墙规则采用托管标记文件记录，只删除脚本实际创建的规则，避免误删其它服务或管理员手动规则
 - 完整卸载会清理托管服务、配置、状态、Tunnel 文件、快捷命令和防火墙规则，保留归属不明的资源
 
+### CDN 与 Argo 双入口
+
+快捷 CDN 和 Argo 默认使用 X25519、random 外观、关闭 Vision，并为同一个 VLESS 入站导出 HTTPS/443 与 HTTP/80 两个客户端节点。服务端仍只有一个 Xray 入站、一个 cloudflared（Argo 场景）和一套加密身份。按 `g` 切换单入口和双入口。在双入口模式下，按 Argo 的 `6` 或 CDN 的 `4` 可分别修改两个端口。单入口切换 TLS 时，默认端口会在 443 和 80 之间切换。自定义端口若与目标协议不匹配，工作台会提示重新选择，输入 0 可取消切换。
+
+需要 No TLS 时请确认 CDN 不会将 HTTP 请求重定向到 HTTPS。`xray2go doctor` 只读检查 HTTP 根路径，不跟随跳转，也不修改 DNS 或站点规则。根路径响应正常仍需用客户端验证传输。实测 Mihomo 1.19.35 使用 XHTTP `auto` 连接明文入口时需要入口支持明文 HTTP/2（h2c）。只支持 HTTP/1.1 的入口可选 WS 或改用 HTTPS。
+
 ### VLESS Encryption
 
-工作台按当前配置显示可用选项。VLESS-TCP 的传输固定为 TCP。CF Origin 选择 XHTTP 并开启客户端 TLS 后才显示 H3 快捷键。
+九个入站使用同一套工作台。终端宽度为 20 至 39 列时，字段和值上下排列。按 `+` 展开加密与连接设置，运行时按 `!` 展开维护操作。重置 Reality 密钥与 Short ID 需要二次确认，确认后旧客户端需重新导入。回车按页尾提示保存或加入安装计划，`0` 返回，未保存的改动会提示确认放弃。
+
+VLESS-TCP 的传输固定为 TCP。CF Origin 选择 XHTTP 并启用 HTTPS 入口后才显示 H3 快捷键。
 
 仅修改 Argo 或 CF Origin 的客户端入口地址、端口或 TLS 时，保存不会重启 Xray 或隧道。切换 WS/XHTTP 或轮换 VLESS 加密参数需要更新 Xray。修改隧道类型、固定隧道凭证或本地回源端口会重新配置隧道。仅更换固定隧道凭证时，无需重新应用 Xray 配置和防火墙。
 
@@ -35,11 +43,11 @@ Xray-2go 是一个面向 Linux VPS 的交互式 Xray 安装与管理脚本，支
 
 VLESS-TCP、Reality、CF Origin、Argo 和 FreeFlow 的工作台提供加密开关。WebSocket 和 XHTTP 均支持加密。HTTPUpgrade、TCP HTTP 伪装、Trojan 和 Argo 上下行分离请关闭此开关。客户端及服务端需使用支持相应传输、Vision 和 VLESS Encryption 的内核。
 
-- 脚本通过 Xray 的 `vlessenc` 生成每个入站独立的参数。默认 ML-KEM-768，按 `a` 可换为 X25519，按 `r` 轮换。确认并保存后需重新导入节点。Reality 目标和密钥另行管理。
-- 分享链接较长时，可以从节点页复制 Xray 出站 JSON，放入客户端的 `outbounds` 数组。妥善保管链接和 JSON。手动本机备份不保存加密参数，恢复时沿用当前身份。请另外安全保管受限权限的状态文件。
-- CDN 回源页的 `6` 控制客户端到 CDN 的 TLS，`9` 管理 CDN 到源站的证书和 TLS。使用 HTTP 入口时仍需启用 VLESS Encryption，Host、路径等 HTTP 元数据仍然可见。请核对 CDN 路由、HTTPS 重定向、缓存和请求缓冲，按需配置回源端口。入口地址可以与 Host 不同。
-- 临时 Argo 依赖 cloudflared 返回的域名。重启可能更换域名，请重新导出。客户端 TLS 由 `4` 控制，与 Tunnel 自身的连接独立。长期使用建议配置固定隧道。
-- 新 XHTTP 配置默认使用 `auto`，由内核按配置选择模式。保留手动设置，不保证连接失败后会重试其他模式。
+- 脚本通过官方 vlessenc 为每个入站生成独立参数。自定义部署仍默认 ML-KEM-768、native 和 Vision；快捷 CDN/Argo 默认 X25519、random，关闭 Vision，并导出 TLS 与 HTTP 两种入口。按 a 选择认证、m 选择 native/random/xorpub、f 切换 Vision、r 轮换。确认保存后需重新导入节点。
+- 节点页可导出 Xray 出站 JSON；启用 ENC 的 VLESS WS 节点和 VLESS XHTTP 节点也可导出 Mihomo YAML。Argo XHTTP 分离继续提供专用 Mihomo provider。妥善保管链接和 JSON。手动本机备份不保存加密参数，恢复时沿用当前身份。
+- 单入口模式下，CDN 回源页的 `6` 控制客户端到 CDN 的 TLS，`9` 管理 CDN 到源站的证书和 TLS。使用 HTTP 入口时仍需启用 VLESS Encryption，Host、路径等 HTTP 元数据仍然可见。请核对 CDN 路由、HTTPS 重定向、缓存和请求缓冲，按需配置回源端口。入口地址可以与 Host 不同。
+- 临时 Argo 依赖 cloudflared 返回的域名。重启可能更换域名，请重新导出。单入口模式下客户端 TLS 由 `4` 控制，与 Tunnel 自身的连接独立。长期使用建议配置固定隧道。
+- 新 XHTTP 配置默认使用 `auto`，由内核按配置选择模式。保留手动设置，不保证连接失败后会重试其他模式。WS 工作台按 w 设置 0–3600 秒心跳，0 为关闭。
 
 ### Argo 入站认证：VLESS / Trojan
 
@@ -101,8 +109,8 @@ PID 1 为 `tini` 时，直接使用下方的首次部署命令。脚本自动选
 | --- | --- | --- |
 | 1 Reality | TCP + Vision，优先 443，占用时尝试其他端口 | 回车部署 |
 | 2 VLESS Encryption | TCP + Vision，默认 443 | 可先按 `2` 改端口 |
-| 3 CDN 回源 | WebSocket + Encryption，入口和回源均为 HTTP，默认 80 | 填写已接入 CDN 的域名。改用 XHTTP 时先按 `1` 再选 `2` |
-| 4 Argo | 临时隧道、WebSocket + Encryption、客户端 TLS | 按 `2` 换传输，按 `1` 可改固定隧道并填写域名和凭证 |
+| 3 CDN 回源 | WebSocket + Encryption，默认 HTTP/80 回源，导出 HTTPS 和 HTTP | 填写已接入 CDN 的域名。改用 XHTTP 时先按 `1` 再选 `2` |
+| 4 Argo | 临时隧道、WebSocket + Encryption、导出 HTTPS 和 HTTP | 按 `2` 换传输，按 `1` 可改固定隧道并填写域名和凭证 |
 | 5 自定义部署 | 自选一个或多个入站 | 在每页按 `d` 启用，回车加入计划，最后选 `11` 预览并部署 |
 
 平台沙盒如提示填写端口，请使用分配给该服务的 TCP 端口，避开 SSH 端口。
@@ -185,7 +193,7 @@ sudo ./xray_2go.sh
 
 维护菜单的 `6` 查询内核版本，`7` 接受稳定版标签 `vX.Y.Z` 或 `reinstall`。降级可能丢失安全修复，安装前会用目标内核测试现有配置。`8` 显示系统和托管 cloudflared 的版本，确认后复制系统版本。Alpine 上只有托管副本时，可从同一入口更新至官方稳定版。内容一致时跳过替换，实际更新时运行中的 Tunnel 会短暂重启。
 
-`9` 覆盖本机备份 `/etc/xray2go/local-backup.json`（权限 0600），`10` 从备份参数重新生成配置。备份包含证书路径和防火墙账本，恢复时会重新计算规则。请保留当前证书、密钥和凭据，恢复时会复用它们。Tunnel 身份、启用状态或证书路径变更时会拒绝恢复。备份可能包含自定义插件数据，请妥善保管，卸载后仍会保留。
+`9` 覆盖本机备份 `/etc/xray2go/local-backup.json`（权限 0600），`10` 从备份参数重新生成配置。备份包含证书路径和防火墙账本，恢复时会重新计算规则。请保留当前证书、密钥和凭据，恢复时会复用它们。Tunnel 身份、启用状态或证书路径变更时会拒绝恢复。旧备份未记录的双入口和 WS 心跳默认关闭。如果备份要求 HTTP 入口而当前未启用 VLESS 加密，或端口与协议不匹配，恢复会停止并保留当前配置。备份可能包含自定义插件数据，请妥善保管，卸载后仍会保留。
 
 证书页显示当前用户的 acme.sh 定时任务是否可见，实际续期结果需要单独核对。安装支持回调的管理脚本后，新签发的 ACME 证书会先暂存再校验。已有证书可从证书页选 `3` 注册回调并应用。若影响运行中的入站，脚本会重启 Xray 并检查服务状态，失败时尝试恢复旧文件和服务。未安装管理脚本时沿用 acme.sh 直接写入方式。暂存文件位于 acme.sh 目录，卸载不会清理该目录或撤销外部续期任务。
 
@@ -297,6 +305,8 @@ FreeFlow 按 `1` 选择 XHTTP 后进入 `x`，直连 VLESS-XHTTP-H3 可直接进
 插件仍需提供 `inbound`、`link`、`ports`、`enabled` 四个方法。脚本只跳过已明确关闭且实现未变的内置插件，外部插件会照常执行。
 
 可选的 `_plg_<名称>_capabilities` 输出以空格分隔的能力名。内置 VLESS 插件通过 `encryption` 使用共享的入站和链接处理。新增协议仍需接入密钥准备和对应的客户端导出逻辑。工作台将未被公共操作处理的按键传给可选的 `_plg_<名称>_workpage_edit`，第一个参数为按键。回调只修改草稿，保存和取消由工作台统一处理。
+
+Tunnel Token 继续通过权限为 0600 的环境文件交给 cloudflared，而不放在命令参数中。官方 --token-file 要求 cloudflared 2025.4.0 或更新版本；为兼容旧版和不同系统后端，本版不依赖该参数。
 
 ## 服务名称
 

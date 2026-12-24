@@ -994,18 +994,60 @@ val_ss2022_key() {
     printf '%s' "$_key"
 }
 
-cf_edge_port_valid() {
-    case "${1:-}" in
-        80|8080|8880|2052|2082|2086|2095|443|2053|2083|2087|2096|8443) return 0 ;;
-        *) log_error "Cloudflare 入口端口不在普通橙云支持列表: ${1:-}"; return 1 ;;
+_edge_scheme() {
+    case "$1" in
+        80|8080|8880|2052|2082|2086|2095) printf HTTP ;;
+        443|2053|2083|2087|2096|8443) printf HTTPS ;;
+        *) return 1 ;;
     esac
+}
+
+cf_edge_port_valid() {
+    local _scheme
+    _scheme=$(_edge_scheme "$1") || { log_error "Cloudflare 不支持入口端口 $1"; return 1; }
+    if [ -n "${2:-}" ] && [ "$_scheme" != "$2" ]; then
+        log_error "$1 是 $_scheme 端口，请选择 $2 端口"
+        return 1
+    fi
+}
+
+# 旧 Argo 的单入口端口保存在根字段 cfport。
+readonly _EDGE_PORT='def edge_port($m): .[$m].edge_port // (if $m=="argo" then .cfport else null end) // 443;'
+
+_edge_port() {
+    jq -er --arg m "$1" "$_EDGE_PORT"'edge_port($m)' <<< "$_G_STATE"
+}
+
+_edge_single_port_valid() {
+    local _scheme=HTTPS
+    [ "$(st_get '.[$m].edge_tls' --arg m "$1")" != false ] || _scheme=HTTP
+    cf_edge_port_valid "$2" "$_scheme"
+}
+
+_edge_toggle_tls() {
+    local _id=$1 _port _next=HTTP _tls=false _default=80
+    _edge_dual "$_id" && { log_warn '双入口已包含 HTTP 和 HTTPS，按 g 可改为单入口'; return 1; }
+    if [ "$(st_get '.[$m].edge_tls' --arg m "$_id")" = false ]; then
+        _next=HTTPS; _tls=true; _default=443
+    fi
+    _port=$(_edge_port "$_id") || return 1
+    if [ "$(_edge_scheme "$_port")" != "$_next" ]; then
+        if [[ $_port == 443 || $_port == 80 ]]; then
+            _port=$_default
+        else
+            prompt "切换为 $_next，请输入对应端口（0 取消）: " _port || return 1
+            [[ -n $_port && $_port != 0 ]] || return 1
+        fi
+    fi
+    cf_edge_port_valid "$_port" "$_next" || return 1
+    st_set '.[$m].edge_tls=$tls | .[$m].edge_port=$p' --arg m "$_id" --argjson tls "$_tls" --argjson p "$_port"
 }
 
 cforigin_print_cloudflare_hint() {
     [ "$(st_get '.cforigin.enabled')" = "true" ] || return 0
     local _domain _edge _origin _path _tls _proto _edge_h3
     _domain=$(st_get '.cforigin.domain')
-    _edge=$(st_get '.cforigin.edge_port')
+    _edge=$(st_get 'if .cforigin.edge_dual then "HTTP \(.cforigin.http_port // 80) / HTTPS \(.cforigin.https_port // 443)" else .cforigin.edge_port end')
     _origin=$(port_of cforigin)
     _path=$(st_get '.cforigin.path')
     _tls=$(st_get '.cforigin.origin_tls')
@@ -1387,35 +1429,44 @@ plugin_load_all() {
 # 调用插件方法
 # 只解析官方 vlessenc 生成的 native 成对参数，不依赖分组顺序。
 readonly _ENC_CHECK='def valid_pair:
-        def part($mode;$size): split(".") as $p | ($p|length)==4 and
-            ($p[0]|test("^[a-zA-Z0-9_-]+$")) and $p[1]=="native" and $p[2]==$mode and
+        def part($variant;$purpose;$size): split(".") as $p | ($p|length)==4 and
+            ($p[0]|test("^[a-zA-Z0-9_-]+$")) and $p[1]==$variant and $p[2]==$purpose and
             ($p[3]|length)==$size and ($p[3]|test("^[a-zA-Z0-9_-]+$"));
-        (.auth // "mlkem768") as $a |
-        ($a=="mlkem768" or $a=="x25519") and
-        (.decryption | part("600s"; if $a=="mlkem768" then 86 else 43 end)) and
-        (.encryption | part("0rtt"; if $a=="mlkem768" then 1579 else 43 end)) and
+        (.auth // "mlkem768") as $a | (.mode // "native") as $mode |
+        ($a=="mlkem768" or $a=="x25519") and ($mode|IN("native","random","xorpub")) and
+        ((has("vision")|not) or (.vision|type)=="boolean") and
+        (.decryption | part($mode;"600s"; if $a=="mlkem768" then 86 else 43 end)) and
+        (.encryption | part($mode;"0rtt"; if $a=="mlkem768" then 1579 else 43 end)) and
         (.decryption|split(".")[0])==(.encryption|split(".")[0]) and
         (.decryption|split(".")[3])!=(.encryption|split(".")[3])
     ;'
 
 _enc_generate() {
-    local _header
+    local _header _mode=${2:-native}
     case "$1" in
         mlkem768) _header=ML-KEM-768 ;;
         x25519) _header=X25519 ;;
         *) return 1 ;;
     esac
+    case "$_mode" in native|random|xorpub) ;; *) return 1 ;; esac
     "$XRAY_BIN" vlessenc 2>/dev/null | awk -F'"' -v h="$_header" '
         /^Authentication:/ { group=index($0,"Authentication: " h ",")==1; next }
         group && $2=="decryption" {d=$4; nd++}
         group && $2=="encryption" {e=$4; ne++}
         END { if(nd!=1 || ne!=1) exit 1; print d;print e }
-    ' | jq -Rsc --arg auth "$1" 'split("\n")|{enabled:true,auth:$auth,decryption:.[0],encryption:.[1]}'
+    ' | jq -Rsc --arg auth "$1" --arg mode "$_mode" "$_ENC_CHECK"'
+        split("\n") as $lines |
+        {auth:$auth,mode:"native",decryption:$lines[0],encryption:$lines[1]} |
+        if valid_pair then .mode=$mode |
+            .decryption |= sub("\\.native\\."; "."+$mode+".") |
+            .encryption |= sub("\\.native\\."; "."+$mode+".")
+        else error("invalid native vlessenc pair") end |
+        if valid_pair then .enabled=true else error("invalid vlessenc pair") end'
 }
 
 _enc_prepare() {
     [[ $_G_STATE == *'"enc"'* ]] || return 0
-    local _plans _id _auth _pair _next
+    local _plans _id _auth _mode _pair _next
     # 一次检查所有启用的身份，只有新建和主动轮换才调用内核。
     _plans=$(jq -rs "$_ENC_CHECK"'
         .[0] as $old | .[1] |
@@ -1425,13 +1476,13 @@ _enc_prepare() {
             if valid_pair then empty else error("invalid") end
         elif .pending!=true and ($old[$m].enc | .enabled or .decryption or .encryption) then
             error("missing")
-        else [$m, (.auth // "mlkem768")] | @tsv end' 2>/dev/null <<< "${_G_STATE_BASE:-null}
+        else [$m, (.auth // "mlkem768"), (.mode // "native")] | @tsv end' 2>/dev/null <<< "${_G_STATE_BASE:-null}
 $_G_STATE") || { log_error "已有加密参数丢失或不完整，请恢复原状态或确认轮换"; return 1; }
     [ -n "$_plans" ] || return 0
-    while IFS=$'\t' read -r _id _auth; do
-        _pair=$(_enc_generate "$_auth") &&
+    while IFS=$'\t' read -r _id _auth _mode; do
+        _pair=$(_enc_generate "$_auth" "$_mode") &&
         _next=$(jq -es --arg m "$_id" "$_ENC_CHECK"'select(.[1]|valid_pair) |
-            .[1] as $pair|.[0]|.[$m].enc=$pair' 2>/dev/null <<< "$_G_STATE
+            .[1] as $pair|.[0]|.[$m].enc |= (del(.pending) + $pair)' 2>/dev/null <<< "$_G_STATE
 $_pair") || { log_error "无法生成加密参数，请检查 Xray 的 vlessenc 支持"; return 1; }
         _G_STATE=$_next
     done <<< "$_plans"
@@ -1454,7 +1505,9 @@ _enc_inbound() {
         else . end |
         if .protocol!="vless" or ((.streamSettings.network // "tcp")|IN("ws","xhttp","raw","tcp")|not)
            or .streamSettings.tcpSettings.header.type=="http" then error("不支持此加密组合") else
-           .settings.decryption=$d | .settings.clients[].flow="xtls-rprx-vision"
+           .settings.decryption=$d |
+           if $pair.vision==false then .settings.clients[] |= del(.flow)
+           else .settings.clients[].flow="xtls-rprx-vision" end
         end
     ' <<< "$_input
 $_G_STATE"
@@ -1476,7 +1529,10 @@ _enc_outbound() {
     _addr=$(st_get '.[$m].edge_address // (if $m=="argo" then .cfip elif $m=="cforigin" then .cforigin.domain else $ip end)' --arg m "$_id" --arg ip "$_ip")
     _addr="${_addr#[}"; _addr="${_addr%]}"
     [ -n "$_addr" ] || return 1
-    _port=$(st_get '.[$m].edge_port // (if $m=="argo" then .cfport else .ports[$m] end)' --arg m "$_id")
+    case "$_id" in
+        argo|cforigin) _port=$(_edge_port "$_id") || return 1 ;;
+        *) _port=$(st_get '.ports[$m]' --arg m "$_id") ;;
+    esac
     _stream=$(jq -ce --arg m "$_id" '
         .[$m] as $v | ($v.protocol // $v.network // "tcp") as $n |
         {network:$n,security:"none"} |
@@ -1505,13 +1561,86 @@ _enc_link_from_outbound() {
     jq -r --arg m "$_id" '
         .settings.vnext[0] as $p | $p.users[0] as $u | .streamSettings as $s |
         ($p.address | if contains(":") then "["+.+"]" else . end) as $a |
-        "vless://\($u.id)@\($a):\($p.port)?encryption=\($u.encryption|@uri)&flow=\($u.flow)&security=\($s.security)&type=\($s.network)" +
+        "vless://\($u.id)@\($a):\($p.port)?encryption=\($u.encryption|@uri)" +
+        (if $u.flow == null or $u.flow == "" then "" else "&flow=\($u.flow|@uri)" end) +
+        "&security=\($s.security)&type=\($s.network)" +
         (if $s.wsSettings then "&host=\($s.wsSettings.host|@uri)&path=\($s.wsSettings.path|@uri)" else "" end) +
         (if $s.tlsSettings then "&sni=\($s.tlsSettings.serverName|@uri)&fp=chrome"
          elif $s.realitySettings then $s.realitySettings |
            "&sni=\(.serverName|@uri)&pbk=\(.password|@uri)&sid=\(.shortId|@uri)&fp=chrome&support-x25519mlkem768=true"
          else "" end) + "#\($m)-\($s.network)-ENC"
     ' <<< "$_out"
+}
+
+# 将通用 Xray VLESS 出站转换为 Mihomo 的 WS/XHTTP 节点 YAML。
+readonly _MIHOMO_XHTTP='
+        def omit_null: with_entries(select(.value != null));
+        def string_or_null: if . == null then null else tostring end;
+        def reuse_settings:
+            if . == null then null else
+                {"max-concurrency": (.maxConcurrency | string_or_null),
+                 "max-connections": (.maxConnections | string_or_null),
+                 "c-max-reuse-times": (.cMaxReuseTimes | string_or_null),
+                 "h-max-request-times": (.hMaxRequestTimes | string_or_null),
+                 "h-max-reusable-secs": (.hMaxReusableSecs | string_or_null),
+                 "h-keep-alive-period": .hKeepAlivePeriod} | omit_null
+            end;
+        def xhttp_opts:
+            {path, host, mode, headers: (.headers // .extra.headers),
+             "x-padding-bytes": .extra.xPaddingBytes, "x-padding-obfs-mode": .extra.xPaddingObfsMode,
+             "x-padding-key": .extra.xPaddingKey, "x-padding-header": .extra.xPaddingHeader,
+             "x-padding-placement": .extra.xPaddingPlacement, "x-padding-method": .extra.xPaddingMethod,
+             "uplink-http-method": .extra.uplinkHTTPMethod, "no-grpc-header": .extra.noGRPCHeader,
+             "session-placement": (.extra.sessionIDPlacement // .extra.sessionPlacement),
+             "session-key": (.extra.sessionIDKey // .extra.sessionKey),
+             "session-table": .extra.sessionIDTable, "session-length": (.extra.sessionIDLength | string_or_null),
+             "seq-placement": .extra.seqPlacement, "seq-key": .extra.seqKey,
+             "uplink-data-placement": .extra.uplinkDataPlacement, "uplink-data-key": .extra.uplinkDataKey,
+             "uplink-chunk-size": (.extra.uplinkChunkSize | string_or_null),
+             "sc-max-each-post-bytes": (.extra.scMaxEachPostBytes | string_or_null),
+             "sc-min-posts-interval-ms": (.extra.scMinPostsIntervalMs | string_or_null),
+             "reuse-settings": (.extra.xmux | reuse_settings)} | omit_null;
+'
+
+_outbound_to_mihomo() {
+    local _outbound=$2
+    jq -er --arg name "xray2go-$1" "$_MIHOMO_XHTTP"'
+        . as $out | .settings.vnext[0] as $peer | $peer.users[0] as $user |
+        .streamSettings as $stream |
+        select(.protocol=="vless" and ($peer.address|type)=="string" and ($peer.port|type)=="number") |
+        (["proxies:",
+          "  - name: " + ($name|@json),
+          "    type: vless",
+          "    server: " + ($peer.address|@json),
+          "    port: \($peer.port)",
+          "    uuid: " + ($user.id|@json),
+          "    encryption: " + (($user.encryption // "none")|@json),
+          "    udp: true"] +
+         (if ($user.flow // "") != "" then ["    flow: " + ($user.flow|@json)] else [] end) +
+         (if $stream.network=="ws" then
+            ["    network: ws", "    ws-opts:",
+             "      path: " + (($stream.wsSettings.path // "/")|@json)] +
+            (if ($stream.wsSettings.host // "") != "" then
+                ["      headers:", "        Host: " + ($stream.wsSettings.host|@json)] else [] end)
+          elif $stream.network=="xhttp" then
+            ["    network: xhttp", "    xhttp-opts:"] +
+            [$stream.xhttpSettings | xhttp_opts | to_entries[] |
+                "      \(.key): \(.value|tojson)"]
+          else [] end) +
+         (if $stream.security=="tls" then
+            ["    tls: true"] +
+            (if ($stream.tlsSettings.serverName // "") != "" then ["    servername: " + ($stream.tlsSettings.serverName|@json)] else [] end) +
+            (if ($stream.tlsSettings.fingerprint // "") != "" then ["    client-fingerprint: " + ($stream.tlsSettings.fingerprint|@json)] else [] end) +
+            (if (($stream.tlsSettings.alpn // [])|length) > 0 then ["    alpn: " + ($stream.tlsSettings.alpn|tojson)] else [] end)
+          elif $stream.security=="reality" then
+            ["    tls: true"] +
+            (if ($stream.realitySettings.serverName // "") != "" then ["    servername: " + ($stream.realitySettings.serverName|@json)] else [] end) +
+            (if ($stream.realitySettings.fingerprint // "") != "" then ["    client-fingerprint: " + ($stream.realitySettings.fingerprint|@json)] else [] end) +
+            ["    reality-opts:",
+             "      public-key: " + (($stream.realitySettings.password // $stream.realitySettings.publicKey // "")|@json),
+             "      short-id: " + (($stream.realitySettings.shortId // "")|@json)]
+          else [] end)) | join("\n")
+    ' <<< "$_outbound"
 }
 
 # 可选能力独立于必需的 inbound/link/ports/enabled 接口。
@@ -1701,17 +1830,109 @@ plugin_collect_links() {
     fi
 }
 
+_edge_dual() {
+    [[ $1 == argo || $1 == cforigin ]] && [[ $_G_STATE == *'"edge_dual"'* ]] &&
+        jq -e --arg m "$1" '.[$m].edge_dual==true' <<< "$_G_STATE" >/dev/null
+}
+
+_edge_ports_valid() {
+    cf_edge_port_valid "$1" HTTP && cf_edge_port_valid "$2" HTTPS
+}
+
+# 工作台、备份恢复和实际生成配置共用，不提示输入、不修改状态。
+_edge_validate() {
+    local _rows _id _enc _dual _tls _h3 _single _http _https
+    _rows=$(jq -r --arg only "${1:-}" "$_EDGE_PORT"'
+        def port_text: if type=="number" or type=="string" then
+            tostring | if test("^[0-9]+$") then . else "-" end else "-" end;
+        ("argo","cforigin") as $m | .[$m] as $v |
+        select(($only=="" or $only==$m) and $v.enabled==true) |
+        if $v.enc.enabled and
+            (($v.protocol|IN("ws","xhttp")|not) or
+             ($m=="argo" and ($v.auth_protocol!="vless" or
+                ($v.protocol=="xhttp" and .reality.enabled and ($v.xhttp.split|type)=="object"))))
+        then error("加密需要 VLESS WS 或普通 XHTTP")
+        else [$m,$v.enc.enabled==true,$v.edge_dual==true,$v.edge_tls!=false,$v.edge_h3==true,
+            (edge_port($m)|port_text),($v.http_port // 80|port_text),($v.https_port // 443|port_text)] | @tsv end' <<< "$_G_STATE") || return 1
+    [ -n "$_rows" ] || return 0
+    while IFS=$'\t' read -r _id _enc _dual _tls _h3 _single _http _https; do
+        if [[ $_enc != true && ( $_dual == true || $_tls == false ) ]]; then
+            log_error "$_id 的 HTTP 入口需要 VLESS 加密，请核对当前加密设置"
+            return 1
+        fi
+        if [ "$_dual" = true ]; then
+            _edge_ports_valid "$_http" "$_https" || return 1
+        elif [ "$_tls" = false ]; then
+            [ "$_h3" != true ] || { log_error 'HTTP/3 需要入口 TLS'; return 1; }
+            cf_edge_port_valid "$_single" HTTP || return 1
+        else
+            cf_edge_port_valid "$_single" HTTPS || return 1
+        fi
+    done <<< "$_rows"
+}
+
+_edge_edit_ports() {
+    local _http _https _a _b
+    _a=$(st_get '.[$m].http_port // 80' --arg m "$1")
+    _b=$(st_get '.[$m].https_port // 443' --arg m "$1")
+    prompt "HTTP 端口（回车保持 $_a）: " _http && prompt "HTTPS 端口（回车保持 $_b）: " _https || return 1
+    _http=${_http:-$_a}; _https=${_https:-$_b}
+    _edge_ports_valid "$_http" "$_https" || return 1
+    st_set '.[$m].http_port=$a | .[$m].https_port=$b' --arg m "$1" --argjson a "$_http" --argjson b "$_https"
+}
+
+# 同一次导出只解析一次临时域名。局部状态不改变单入口偏好。
+_edge_nodes() {
+    local _m=$1 _G_STATE="$_G_STATE" _net _http _https _tls _plain _label _out _link _format
+    _enc_enabled "$_m" || return 1
+    _http=$(st_get '.[$m].http_port // 80' --arg m "$_m")
+    _https=$(st_get '.[$m].https_port // 443' --arg m "$_m")
+    _edge_ports_valid "$_http" "$_https" || return 1
+    st_set '.[$m].edge_tls=true|.[$m].edge_port=$p' --arg m "$_m" --argjson p "$_https" || return 1
+    _net=$(st_get '.[$m].protocol' --arg m "$_m")
+    case "$_net" in
+        ws) _tls=$(_enc_outbound "$_m") && _format=_enc_link_from_outbound || return 1 ;;
+        xhttp) _tls=$("_${_m}_xhttp_export_json" normal) && _format=_xhttp_link_from_outbound || return 1 ;;
+        *) return 1 ;;
+    esac
+    _plain=$(jq -e --argjson port "$_http" '.settings.vnext[0].port=$port |
+        .streamSettings.security="none" | del(.streamSettings.tlsSettings)' <<< "$_tls") || return 1
+    local -a _labels=("HTTPS-$_https" "HTTP-$_http") _outputs=("$_tls" "$_plain") _uris=()
+    for _out in "${_outputs[@]}"; do
+        _link=$("$_format" "$_m" "$_out" | plugin_filter_links "$_m") && [ -n "$_link" ] || return 1
+        _uris+=("$_link-${_labels[${#_uris[@]}]}")
+    done
+    if [ "${2:-}" = menu ]; then
+        _label="$(module_label "$_m") · ${_net^^}"
+        _node_names+=("$_label · ${_labels[0]}" "$_label · ${_labels[1]}")
+        _node_outbounds+=("${_outputs[@]}")
+        _node_links+=("${_uris[@]}")
+        _node_kinds+=(direct direct)
+    else
+        printf '%s\n' "${_uris[@]}"
+    fi
+}
+
+_plugin_collect_module_links() {
+    local _links
+    if _edge_dual "$1"; then
+        plugin_call "$1" enabled || return 0
+        _edge_nodes "$1"
+    else
+        _links=$(plugin_call "$1" link) || return 1
+        plugin_filter_links "$1" <<< "$_links"
+    fi
+}
+
 _plugin_collect_links() {
     local _mod="${1:-}" _links _name
     if [ -n "${_mod}" ]; then
         plugin_is_loaded "${_mod}" || return 0
-        _links=$(plugin_call "${_mod}" link) || return 1
-        plugin_filter_links "${_mod}" <<< "${_links}"
+        _plugin_collect_module_links "${_mod}"
         return
     fi
     for _name in "${_PLUGIN_REGISTRY[@]}"; do
-        _links=$(plugin_call "${_name}" link 2>/dev/null) || continue
-        plugin_filter_links "${_name}" <<< "${_links}"
+        _plugin_collect_module_links "$_name" 2>/dev/null || continue
     done
 }
 
@@ -2013,6 +2234,13 @@ _argo_xhttp_split_inbound() {
              realitySettings:{target:$target,serverNames:[$sni],privateKey:$private,shortIds:[$sid]}}}'
 }
 
+_ws_heartbeat() {
+    [[ $_G_STATE == *'"heartbeat"'* ]] || return 0
+    jq -r --arg m "$1" '.[$m] | select(.protocol=="ws") | .heartbeat // 0 |
+        if type!="number" or floor!=. or .<0 or .>3600 then error("WS 心跳无效")
+        elif .>0 then . else empty end' <<< "$_G_STATE"
+}
+
 _plugin_write_argo() {
 cat << 'PLUGIN_EOF'
 # xray-2go plugin: argo
@@ -2048,13 +2276,15 @@ _plg_argo_inbound() {
     _uuid=$(st_get '.uuid')
     _password=$(st_get '.argo.trojan_password')
     [ -n "${_password:-}" ] || _password="${_uuid}"
-    local _xpad _origin _split
+    local _xpad _origin _split _heartbeat
+    _heartbeat=$(_ws_heartbeat argo) || return 1
     case "${_auth}:${_proto}" in
         trojan:ws)
-            jq -n --argjson port "${_port}" --arg password "${_password}" '{
+            jq -n --argjson port "${_port}" --arg password "${_password}" --arg hb "${_heartbeat}" '{
                 port:$port, listen:"127.0.0.1", protocol:"trojan",
                 settings:{clients:[{password:$password}]},
-                streamSettings:{network:"ws", wsSettings:{path:"/argo"}}}' ;;
+                streamSettings:{network:"ws", wsSettings:({path:"/argo"} +
+                    (if $hb=="" then {} else {heartbeatPeriod:($hb|tonumber)} end))}}' ;;
         trojan:*)
             log_error "Trojan Argo 当前仅支持 WS 传输"; return 1 ;;
         vless:xhttp)
@@ -2074,10 +2304,11 @@ _plg_argo_inbound() {
                 printf '%s\n' "${_origin}"
             fi ;;
         *)
-            jq -n --argjson port "${_port}" --arg uuid "${_uuid}" '{
+            jq -n --argjson port "${_port}" --arg uuid "${_uuid}" --arg hb "${_heartbeat}" '{
                 port:$port, listen:"127.0.0.1", protocol:"vless",
                 settings:{clients:[{id:$uuid}], decryption:"none"},
-                streamSettings:{network:"ws", wsSettings:{path:"/argo"}}}' ;;
+                streamSettings:{network:"ws", wsSettings:({path:"/argo"} +
+                    (if $hb=="" then {} else {heartbeatPeriod:($hb|tonumber)} end))}}' ;;
     esac
 }
 
@@ -2093,11 +2324,13 @@ _plg_argo_link() {
     [ -n "${_password:-}" ] || _password="${_uuid}"
     _cfip=$(st_get '.argo.edge_address // .cfip')
     if _argo_temporary && [ -z "$(st_get '.argo.edge_address')" ]; then _cfip=$_domain; fi
-    _cfport=$(st_get '.argo.edge_port // .cfport')
+    _cfport=$(_edge_port argo) || return 1
+    local _tls='tls'
+    [ "$(st_get '.argo.edge_tls')" != false ] || _tls='none'
     if [ "${_auth}" = "trojan" ]; then
         [ "${_proto}" = "ws" ] || return 0
-        printf 'trojan://%s@%s:%s?security=tls&sni=%s&type=ws&host=%s&path=%%2Fargo%%3Fed%%3D2560#Argo-Trojan\n' \
-            "${_password}" "${_cfip}" "${_cfport}" "${_domain}" "${_domain}"
+        printf 'trojan://%s@%s:%s?security=%s&sni=%s&type=ws&host=%s&path=%%2Fargo%%3Fed%%3D2560#Argo-Trojan\n' \
+            "${_password}" "${_cfip}" "${_cfport}" "${_tls}" "${_domain}" "${_domain}"
         return 0
     fi
     case "${_proto}" in
@@ -2107,8 +2340,8 @@ _plg_argo_link() {
                 _argo_xhttp_link split || log_warn "Argo XHTTP 分离节点暂不可导出，请检查 Reality 公钥和公网地址"
             fi ;;
         *)
-            printf 'vless://%s@%s:%s?encryption=none&security=tls&sni=%s&fp=chrome&type=ws&host=%s&path=%%2Fargo%%3Fed%%3D2560#Argo-WS\n' \
-                "${_uuid}" "${_cfip}" "${_cfport}" "${_domain}" "${_domain}" ;;
+            printf 'vless://%s@%s:%s?encryption=none&security=%s&sni=%s&fp=chrome&type=ws&host=%s&path=%%2Fargo%%3Fed%%3D2560#Argo-WS\n' \
+                "${_uuid}" "${_cfip}" "${_cfport}" "${_tls}" "${_domain}" "${_domain}" ;;
     esac
 }
 PLUGIN_EOF
@@ -2140,10 +2373,12 @@ _plg_ff_inbound() {
     local _mode _extra
     case "${_proto}" in
         ws)
-            jq -n --argjson port "${_port}" --arg uuid "${_uuid}" --arg path "${_path}" '{
+            local _heartbeat
+            _heartbeat=$(_ws_heartbeat ff) || return 1
+            jq -n --arg hb "$_heartbeat" --argjson port "${_port}" --arg uuid "${_uuid}" --arg path "${_path}" '{
                 port:$port, listen:"::", protocol:"vless",
                 settings:{clients:[{id:$uuid}], decryption:"none"},
-                streamSettings:{network:"ws", wsSettings:{path:$path}}}' ;;
+                streamSettings:{network:"ws", wsSettings:({path:$path} + (if $hb=="" then {} else {heartbeatPeriod:($hb|tonumber)} end))}}' ;;
         httpupgrade)
             jq -n --argjson port "${_port}" --arg uuid "${_uuid}" --arg path "${_path}" '{
                 port:$port, listen:"::", protocol:"vless",
@@ -2503,20 +2738,22 @@ _plg_cforigin_ports() {
 
 _plg_cforigin_inbound() {
     _plg_cforigin_enabled || return 0
-    local _port _listen _uuid _proto _path _tls _profile
+    local _port _listen _uuid _proto _path _tls _profile _heartbeat
     _port=$(port_of cforigin)
     _listen=$(st_get '.cforigin.listen')
     _uuid=$(st_get '.uuid')
     _proto=$(st_get '.cforigin.protocol')
     _path=$(st_get '.cforigin.path')
     _tls=$(_cf_origin_tls_json) || return 1
+    _heartbeat=$(_ws_heartbeat cforigin) || return 1
     case "${_proto}" in
         ws)
             jq -n --argjson port "${_port}" --arg listen "${_listen}" --arg uuid "${_uuid}" \
-                  --arg path "${_path}" --argjson tls "${_tls}" '{
+                  --arg path "${_path}" --argjson tls "${_tls}" --arg hb "${_heartbeat}" '{
                 port:$port, listen:$listen, protocol:"vless",
                 settings:{clients:[{id:$uuid}], decryption:"none"},
-                streamSettings:({network:"ws", wsSettings:{path:$path}} + $tls)}' ;;
+                streamSettings:({network:"ws", wsSettings:({path:$path} +
+                    (if $hb=="" then {} else {heartbeatPeriod:($hb|tonumber)} end))} + $tls)}' ;;
         httpupgrade)
             jq -n --argjson port "${_port}" --arg listen "${_listen}" --arg uuid "${_uuid}" \
                   --arg path "${_path}" --argjson tls "${_tls}" '{
@@ -2543,17 +2780,19 @@ _plg_cforigin_link() {
     [ -n "${_domain:-}" ] && [ "${_domain}" != "null" ] || return 0
     _proto=$(st_get '.cforigin.protocol')
     _uuid=$(st_get '.uuid')
-    _edge_port=$(st_get '.cforigin.edge_port')
+    _edge_port=$(_edge_port cforigin) || return 1
     _address=$(st_get '.cforigin.edge_address // .cforigin.domain')
     [[ $_address != *:* ]] || _address="[$_address]"
     _penc=$(urlencode_path "$(st_get '.cforigin.path')")
+    local _tls='tls'
+    [ "$(st_get '.cforigin.edge_tls')" != false ] || _tls='none'
     case "${_proto}" in
         ws)
-            printf 'vless://%s@%s:%s?encryption=none&security=tls&sni=%s&fp=chrome&type=ws&host=%s&path=%s#CF-Origin-WS\n' \
-                "${_uuid}" "${_address}" "${_edge_port}" "${_domain}" "${_domain}" "${_penc}" ;;
+            printf 'vless://%s@%s:%s?encryption=none&security=%s&sni=%s&fp=chrome&type=ws&host=%s&path=%s#CF-Origin-WS\n' \
+                "${_uuid}" "${_address}" "${_edge_port}" "${_tls}" "${_domain}" "${_domain}" "${_penc}" ;;
         httpupgrade)
-            printf 'vless://%s@%s:%s?encryption=none&security=tls&sni=%s&fp=chrome&type=httpupgrade&host=%s&path=%s#CF-Origin-HTTPUpgrade\n' \
-                "${_uuid}" "${_address}" "${_edge_port}" "${_domain}" "${_domain}" "${_penc}" ;;
+            printf 'vless://%s@%s:%s?encryption=none&security=%s&sni=%s&fp=chrome&type=httpupgrade&host=%s&path=%s#CF-Origin-HTTPUpgrade\n' \
+                "${_uuid}" "${_address}" "${_edge_port}" "${_tls}" "${_domain}" "${_domain}" "${_penc}" ;;
         xhttp) _cforigin_xhttp_link ;;
     esac
 }
@@ -4115,6 +4354,7 @@ config_build_inbounds() {
 
 config_synthesize() {
     local _ibs
+    _edge_validate || return 1
     _ibs=$(config_build_inbounds) || return 1
     [ "$(printf '%s' "${_ibs}" | jq 'length')" -eq 0 ] && \
         log_warn "所有入站均已禁用，xray 将以零入站模式运行"
@@ -5041,7 +5281,7 @@ module_cforigin_disable() {
 }
 
 module_ff_uninstall() {
-    _module_disable_transaction FreeFlow st_set '.ff.enabled = false | .ff.protocol = "none" | .ff.path = "/" | .ff.host = "" | del(.ff.xhttp,.ff.enc)' || return 1
+    _module_disable_transaction FreeFlow st_set '.ff.enabled = false | .ff.protocol = "none" | .ff.path = "/" | .ff.host = "" | del(.ff.heartbeat,.ff.xhttp,.ff.enc)' || return 1
     log_ok "FreeFlow 已卸载"
 }
 
@@ -5177,7 +5417,7 @@ module_vlquic_uninstall() {
 }
 
 module_cforigin_uninstall() {
-    _module_disable_transaction "CF Origin" st_set '.cforigin.enabled = false | .cforigin.domain = "" | .cforigin.protocol = "ws" | .cforigin.path = "/origin" | .cforigin.listen = "::" | .cforigin.edge_port = 443 | .cforigin.edge_h3 = false | .cforigin.xhttp = null | .cforigin.origin_tls = true | .cforigin.cert = "" | .cforigin.key = "" | .cforigin.acme_method = "manual" | .ports.cforigin = 28888 | del(.cforigin.enc,.cforigin.edge_tls,.cforigin.edge_address)' || return 1
+    _module_disable_transaction "CF Origin" st_set '.cforigin.enabled = false | .cforigin.domain = "" | .cforigin.protocol = "ws" | .cforigin.path = "/origin" | .cforigin.listen = "::" | .cforigin.edge_port = 443 | .cforigin.edge_h3 = false | .cforigin.xhttp = null | .cforigin.origin_tls = true | .cforigin.cert = "" | .cforigin.key = "" | .cforigin.acme_method = "manual" | .ports.cforigin = 28888 | del(.cforigin.heartbeat,.cforigin.edge_dual,.cforigin.http_port,.cforigin.https_port,.cforigin.enc,.cforigin.edge_tls,.cforigin.edge_address)' || return 1
     log_ok "CF Origin 已卸载"
 }
 
@@ -5383,7 +5623,7 @@ module_argo_uninstall_inner() {
     _svc_remove_units "${_SVC_TUNNEL}" || return 1
     rm -f -- "${ARGO_BIN}" "${WORK_DIR}/tunnel.yml" \
           "${WORK_DIR}/quick.log" "${WORK_DIR}/tunnel.json" "${_ARGO_ENV_FILE}" || return 1
-    st_set '.argo.enabled = false | .argo.domain = null | .argo.token = null | .argo.cred_b64 = null | .argo.mode = "fixed" | .argo.protocol = "ws" | .argo.auth_protocol = "vless" | .argo.trojan_password = "" | del(.argo.xhttp,.argo.path,.argo.enc,.argo.edge_tls,.argo.edge_port,.argo.edge_address)' || return 1
+    st_set '.argo.enabled = false | .argo.domain = null | .argo.token = null | .argo.cred_b64 = null | .argo.mode = "fixed" | .argo.protocol = "ws" | .argo.auth_protocol = "vless" | .argo.trojan_password = "" | del(.argo.heartbeat,.argo.edge_dual,.argo.http_port,.argo.https_port,.argo.xhttp,.argo.path,.argo.enc,.argo.edge_tls,.argo.edge_port,.argo.edge_address)' || return 1
     _module_disable_commit Argo || return 1
     log_ok "Argo 已完全卸载"
 }
@@ -6041,7 +6281,7 @@ module_cforigin_update_edge_port() {
     _edge=$(st_get '.cforigin.edge_port')
     prompt "新 Edge 入口端口（Cloudflare 支持端口，回车保持 ${_edge}）: " _ep || return 1
     [ -n "${_ep:-}" ] || return 0
-    val_port "${_ep}" >/dev/null && cf_edge_port_valid "${_ep}" || return 1
+    val_port "${_ep}" >/dev/null && _edge_single_port_valid cforigin "${_ep}" || return 1
     _module_update_state_transaction "更新 Edge 入口端口" _module_save_state_field \
         '.cforigin.edge_port = ($p|tonumber)' --arg p "${_ep}" || return 1
     log_ok "Edge 入口端口已更新: ${_ep}"; config_print_nodes cforigin; cforigin_print_cloudflare_hint
@@ -8696,8 +8936,11 @@ _restore_local_read() {
             .cforigin.cert==$now.cforigin.cert and .cforigin.key==$now.cforigin.key) |
         del(.uuid,.reality.pvk,.reality.pbk,.reality.sid,.argo.token,.argo.cred_b64,.argo.trojan_password,.argo.enc,.cforigin.enc,.vltcp.enc,.reality.enc,.ff.enc,
             .ss2022.server_key,.ss2022.user_key,.http.pass,.socks.pass,._managed_cert_domains) |
-        ($now | del(.reality.site_port)) * .' <<< "$_G_STATE") || return 1
-    ( _G_STATE=$_next; _reality_site_port >/dev/null ) || return 1
+        ($now | del(.reality.site_port,.ff.heartbeat) |
+            .argo |= del(.heartbeat,.edge_dual,.http_port,.https_port,.edge_tls,.edge_port,.edge_address) |
+            .cforigin |= (del(.heartbeat,.edge_dual,.http_port,.https_port,.edge_tls,.edge_address) |
+                .edge_port=443)) * .' <<< "$_G_STATE") || return 1
+    ( _G_STATE=$_next; _reality_site_port >/dev/null && _edge_validate ) || return 1
     _G_STATE=$_next
 }
 
@@ -8775,22 +9018,30 @@ _menu_node_formats() {
         _pause
         return 0
     fi
-    [ "${_kind}" != split ] || _formats=3
+    _formats=3
     while true; do
         log_title "${_node_names[_node]}"
         _menu_node_health
         _menu_print_action 1 '分享链接'
         _menu_print_action 2 'Xray 出站 JSON'
-        [ "${_formats}" -ne 3 ] || _menu_print_action 3 'Mihomo provider'
+        if [ "${_kind}" = split ]; then
+            _menu_print_action 3 'Mihomo provider'
+        else
+            _menu_print_action 3 'Mihomo YAML'
+        fi
         _menu_print_back
         prompt "选择格式 (0-${_formats}): " _choice || return 0
         case "${_choice}" in
             0) return 0 ;;
             1) _print_link "${_node_links[_node]}" ;;
             2) printf '%s\n' "${_outbound}" ;;
-            3) if [ "${_kind}" != split ]; then log_error '无效格式编号'; continue; fi
-               _argo_xhttp_mihomo_warn_differences "${_outbound}" || log_warn '无法检查 Mihomo 下行覆盖差异'
-               _argo_xhttp_export_mihomo "${_outbound}" || log_error '无法生成 Mihomo provider' ;;
+            3) if [ "${_kind}" = split ]; then
+                   _argo_xhttp_mihomo_warn_differences "${_outbound}" || log_warn '无法检查 Mihomo 下行覆盖差异'
+                   _argo_xhttp_export_mihomo "${_outbound}" || log_error '无法生成 Mihomo provider'
+               else
+                   _outbound_to_mihomo "${_node_names[_node]}" "${_outbound}" "${_node_names[_node]}" ||
+                       log_error '无法生成 Mihomo YAML'
+               fi ;;
             *) log_error '无效格式编号'; continue ;;
         esac
         _pause
@@ -8807,6 +9058,10 @@ _menu_nodes_inner() {
     for _module in "${_candidates[@]}"; do
         [ -z "${_filter}" ] || [ "${_module}" = "${_filter}" ] || continue
         plugin_call "${_module}" enabled || continue
+        if _edge_dual "$_module"; then
+            _edge_nodes "$_module" menu || _unavailable+=("$(module_label "$_module")")
+            continue
+        fi
         _kinds=()
         case "${_module}" in
             argo)
@@ -8969,68 +9224,31 @@ install_plan_has_enabled_module() {
     return 1
 }
 
-install_plan_module_summary() {
-    local _mod="$1"
-    case "${_mod}" in
-        argo)
-            [ "$(st_get '.argo.enabled')" = "true" ]                 && printf '%s' "已启用 ($(st_get '.argo.protocol'), port=$(port_of argo), domain=$(st_get '.argo.domain'))"                 || printf '未启用' ;;
-        ff)
-            if [ "$(st_get '.ff.enabled')" = "true" ] && [ "$(st_get '.ff.protocol')" != "none" ]; then
-                if [ "$(st_get '.ff.protocol')" = "tcphttp" ]; then
-                    printf '%s' "已启用 (tcphttp, host=$(st_get '.ff.host'), port=$(port_of ff))"
-                else
-                    printf '%s' "已启用 ($(st_get '.ff.protocol'), path=$(st_get '.ff.path'), port=$(port_of ff))"
-                fi
-            else
-                printf '未启用'
-            fi ;;
-        reality)
-            [ "$(st_get '.reality.enabled')" = "true" ]                 && printf '%s' "已启用 ($(st_get '.reality.network'), port=$(port_of reality), sni=$(st_get '.reality.sni'))"                 || printf '未启用' ;;
-        vltcp)
-            [ "$(st_get '.vltcp.enabled')" = "true" ]                 && printf '%s' "已启用 (port=$(port_of vltcp), listen=$(st_get '.vltcp.listen'))"                 || printf '未启用' ;;
-        socks)
-            [ "$(st_get '.socks.enabled')" = "true" ]                 && printf '%s' "已启用 (port=$(port_of socks), listen=$(st_get '.socks.listen'), user=$(st_get '.socks.user'))"                 || printf '未启用' ;;
-        http)
-            [ "$(st_get '.http.enabled')" = "true" ]                 && printf '%s' "已启用 (port=$(port_of http), listen=$(st_get '.http.listen'), user=$(st_get '.http.user'))"                 || printf '未启用' ;;
-        vlquic)
-            [ "$(st_get '.vlquic.enabled')" = "true" ]                 && printf '%s' "已启用 (udp=$(port_of vlquic), domain=$(st_get '.vlquic.domain'))"                 || printf '未启用' ;;
-        cforigin)
-            [ "$(st_get '.cforigin.enabled')" = "true" ]                 && printf '%s' "已启用 ($(st_get '.cforigin.protocol'), edge=$(st_get '.cforigin.edge_port'), origin=$(port_of cforigin), domain=$(st_get '.cforigin.domain'))"                 || printf '未启用' ;;
-        ss2022)
-            [ "$(st_get '.ss2022.enabled')" = "true" ] \
-                && printf '%s' "已启用 (port=$(port_of ss2022), listen=$(st_get '.ss2022.listen'), method=$(st_get '.ss2022.method'))" \
-                || printf '未启用' ;;
-        *) printf 'unknown' ;;
-    esac
+_install_plan_rows() {
+    jq --arg view "$1" '
+        . as $root | [
+        (["1","argo","Argo"],["2","ff","FreeFlow"],["3","reality","Reality"],
+         ["4","vltcp","VLESS-TCP"],["5","socks","SOCKS5"],["6","vlquic","XHTTP-H3"],
+         ["7","cforigin","CF Origin"],["12","http","HTTP 代理"],["13","ss2022","SS2022"]) as $item |
+        $item[1] as $m | $root[$m] as $v |
+        select($view=="edit" or $v.enabled) |
+        ["row",if $view=="edit" then $item[0] else "✓" end,$item[2],
+            if $v.enabled then
+                [$v.protocol // $v.network, "端口 \($root.ports[$m])",
+                 (if $m=="argo" and $v.mode=="temporary" then "临时隧道" else $v.domain // $v.sni // $v.listen end),
+                 (if $v.enc.enabled then "ENC" else null end),
+                 (if $v.edge_dual then "HTTP \($v.http_port // 80) / HTTPS \($v.https_port // 443)" else null end)]
+                | map(select(.!=null and .!="")) | join(" · ")
+            else "未启用" end]
+        ]' <<< "$_G_STATE" | _workpage_ui_table
 }
 
 install_plan_render_summary() {
-    clear; echo ""
-    log_title "══ 自定义安装计划 ══"
-    printf "  说明      : ${C_YLW}选择要启用的模块，完成配置后选择 11 预览并确认安装${C_RST}\n"
-    printf "  UUID：已配置\n"
-    printf "  Argo      : %s\n" "$(install_plan_module_summary argo)"
-    printf "  FreeFlow  : %s\n" "$(install_plan_module_summary ff)"
-    printf "  Reality   : %s\n" "$(install_plan_module_summary reality)"
-    printf "  VLESS-TCP : %s\n" "$(install_plan_module_summary vltcp)"
-    printf "  SOCKS5    : %s\n" "$(install_plan_module_summary socks)"
-    printf "  HTTP代理  : %s\n" "$(install_plan_module_summary http)"
-    printf "  SS2022   : %s\n" "$(install_plan_module_summary ss2022)"
-    printf "  XHTTP-H3  : %s\n" "$(install_plan_module_summary vlquic)"
-    printf "  CF-Origin : %s\n" "$(install_plan_module_summary cforigin)"
+    clear
+    log_title "自定义安装计划"
+    echo '  按编号配置入站，完成后选 11 预览'
+    _install_plan_rows edit
     _hr
-    printf "  ${C_BOLD}模块配置${C_RST}\n"
-    _menu_print_action 1 "进入 Argo 配置页"
-    _menu_print_action 2 "进入 FreeFlow 配置页"
-    _menu_print_action 3 "进入 Reality 配置页"
-    _menu_print_action 4 "进入 VLESS-TCP 配置页"
-    _menu_print_action 5 "进入 SOCKS5 配置页"
-    _menu_print_action 6 "进入 VLESS-XHTTP-H3 配置页"
-    _menu_print_action 7 "进入 CF Origin 配置页"
-    _menu_print_action 12 "进入 HTTP 代理配置页"
-    _menu_print_action 13 "进入 Shadowsocks 2022 配置页"
-    _hr
-    printf "  ${C_BOLD}全局操作${C_RST}\n"
     _menu_print_action 8 "更新 UUID"
     _menu_print_action 9 "重置为初始安装计划" "${C_YLW}"
     _menu_print_action 10 "运行安装前检查"
@@ -9382,7 +9600,7 @@ install_plan_cforigin_update_edge_port() {
     _edge=$(st_get '.cforigin.edge_port')
     prompt "CF Origin Edge 入口端口（回车保持 ${_edge}）: " _ep || return 1
     [ -n "${_ep:-}" ] || { log_info "保持 Edge 入口端口: ${_edge}"; return 0; }
-    val_port "${_ep}" >/dev/null && cf_edge_port_valid "${_ep}" || return 1
+    val_port "${_ep}" >/dev/null && _edge_single_port_valid cforigin "${_ep}" || return 1
     st_set '.cforigin.edge_port = ($p|tonumber)' --arg p "${_ep}" || return 1
     log_ok "CF Origin Edge 入口端口已设置为: $(st_get '.cforigin.edge_port')"
 }
@@ -9755,11 +9973,12 @@ _xhttp_export_vless_outbound() {
     jq -e --arg m "${4:-}" --arg address "$1" --argjson port "$2" --argjson raw "$3" "$_ENC_CHECK"'
         .uuid as $uuid | .[$m] as $v |
         (if $m!="" and $v.enc.enabled==true then
-            $v.enc | select(valid_pair) | .encryption
-         else "none" end) as $enc |
-        ($raw | if $enc!="none" and $v.edge_tls==false and $m!="reality"
+            $v.enc | select(valid_pair) as $pair |
+            {encryption:$pair.encryption,vision:($pair.vision!=false)}
+         else {encryption:"none",vision:false} end) as $enc |
+        ($raw | if $enc.encryption!="none" and $v.edge_tls==false and $m!="reality"
             then .security="none"|del(.tlsSettings) else . end) as $stream |
-        {protocol:"vless",settings:{vnext:[{address:$address,port:$port,users:[({id:$uuid,encryption:$enc} + if $enc=="none" then {} else {flow:"xtls-rprx-vision"} end)]}]},
+        {protocol:"vless",settings:{vnext:[{address:$address,port:$port,users:[({id:$uuid,encryption:$enc.encryption} + if $enc.encryption=="none" or $enc.vision==false then {} else {flow:"xtls-rprx-vision"} end)]}]},
          streamSettings:$stream}' <<< "$_G_STATE"
 }
 
@@ -9774,7 +9993,7 @@ _argo_xhttp_export_json() {
         if _argo_temporary && [ -z "$(st_get '.argo.edge_address')" ]; then
             _address=$(jq -r '.xhttpSettings.host' <<< "$_stream") || return 1
         fi
-        _port=$(st_get '.argo.edge_port // .cfport') || return 1
+        _port=$(_edge_port argo) || return 1
     fi
     _address="${_address#[}"
     [ -n "${_address%]}" ] || return 1
@@ -9805,33 +10024,7 @@ _argo_xhttp_mihomo_warn_differences() {
 _argo_xhttp_export_mihomo() {
     local _outbound="${1:-}"
     [ -n "${_outbound}" ] || _outbound=$(_argo_xhttp_export_json split) || return 1
-    jq '
-        def omit_null: with_entries(select(.value != null));
-        def string_or_null: if . == null then null else tostring end;
-        def reuse_settings:
-            if . == null then null else
-                {"max-concurrency": (.maxConcurrency | string_or_null),
-                 "max-connections": (.maxConnections | string_or_null),
-                 "c-max-reuse-times": (.cMaxReuseTimes | string_or_null),
-                 "h-max-request-times": (.hMaxRequestTimes | string_or_null),
-                 "h-max-reusable-secs": (.hMaxReusableSecs | string_or_null),
-                 "h-keep-alive-period": .hKeepAlivePeriod} | omit_null
-            end;
-        def xhttp_opts:
-            {path, host, mode, headers: (.headers // .extra.headers),
-             "x-padding-bytes": .extra.xPaddingBytes, "x-padding-obfs-mode": .extra.xPaddingObfsMode,
-             "x-padding-key": .extra.xPaddingKey, "x-padding-header": .extra.xPaddingHeader,
-             "x-padding-placement": .extra.xPaddingPlacement, "x-padding-method": .extra.xPaddingMethod,
-             "uplink-http-method": .extra.uplinkHTTPMethod, "no-grpc-header": .extra.noGRPCHeader,
-             "session-placement": (.extra.sessionIDPlacement // .extra.sessionPlacement),
-             "session-key": (.extra.sessionIDKey // .extra.sessionKey),
-             "session-table": .extra.sessionIDTable, "session-length": (.extra.sessionIDLength | string_or_null),
-             "seq-placement": .extra.seqPlacement, "seq-key": .extra.seqKey,
-             "uplink-data-placement": .extra.uplinkDataPlacement, "uplink-data-key": .extra.uplinkDataKey,
-             "uplink-chunk-size": (.extra.uplinkChunkSize | string_or_null),
-             "sc-max-each-post-bytes": (.extra.scMaxEachPostBytes | string_or_null),
-             "sc-min-posts-interval-ms": (.extra.scMinPostsIntervalMs | string_or_null),
-             "reuse-settings": (.extra.xmux | reuse_settings)} | omit_null;
+    jq "$_MIHOMO_XHTTP"'
         .settings.vnext[0] as $peer | .streamSettings as $stream |
         $stream.xhttpSettings.extra.downloadSettings as $down |
         ($down.xhttpSettings | {path,host,headers:(.headers // .extra.headers),
@@ -9912,6 +10105,7 @@ _xhttp_edit_common() {
     while true; do
         log_title "══ $(module_label "${_module}") XHTTP 常用参数 ══"
         "_${_module}_xhttp_render_status"
+        _hr
         _menu_print_action 1 "传输模式"
         _menu_print_action 2 "Padding 字节范围"
         _menu_print_action 3 "XMUX 最大连接数"
@@ -9988,12 +10182,13 @@ _argo_xhttp_menu() {
         return 1
     fi
     while true; do
-        log_title 'Argo / 高级设置'
+        log_title 'Argo · 高级设置（XHTTP）'
         _argo_xhttp_render_status
-        _menu_print_action 1 '恢复默认模式和 Extra，保留分离配置'
-        _menu_print_action 2 '编辑 Extra 与下行覆盖 JSON'
-        _menu_print_action 5 '恢复旧版 xPadding 配置'
+        _hr
         _menu_print_action 7 '逐项编辑模式、Padding 和 XMUX'
+        _menu_print_action 2 '编辑 Extra 与下行覆盖 JSON'
+        _menu_print_action 1 '恢复默认模式和 Extra，保留分离配置'
+        _menu_print_action 5 '恢复旧版 xPadding 配置'
         _menu_print_action 8 '切换旧版 xPadding'
         _menu_print_back
         prompt '选择高级设置: ' _choice || return 0
@@ -10101,7 +10296,7 @@ _cforigin_xhttp_export_json() {
     _domain=$(st_get '.cforigin.domain') || return 1
     [ -n "${_domain}" ] || { log_warn "请先配置 CF Origin 域名，再导出出站 JSON"; return 1; }
     _stream=$(_cforigin_xhttp_client_stream) || return 1
-    _xhttp_export_vless_outbound "$(st_get '.cforigin.edge_address // .cforigin.domain')" "$(st_get '.cforigin.edge_port')" "${_stream}" cforigin
+    _xhttp_export_vless_outbound "$(st_get '.cforigin.edge_address // .cforigin.domain')" "$(_edge_port cforigin)" "${_stream}" cforigin
 }
 
 _cforigin_xhttp_render_status() {
@@ -10119,8 +10314,9 @@ _direct_xhttp_menu() {
     _label=$(module_label "${_module}")
     [ "${_transport}" = xhttp ] || { log_warn "请先选择 ${_label} 的 XHTTP 传输"; return 1; }
     while true; do
-        log_title "${_label} / XHTTP"
+        log_title "${_label} · 高级设置（XHTTP）"
         "_${_module}_xhttp_render_status"
+        _hr
         _menu_print_action 1 "选择传输模式"
         _menu_print_action 2 "编辑服务端和客户端 Extra JSON"
         case "${_module}" in
@@ -10197,15 +10393,7 @@ install_wizard_confirm() {
     local _c
     clear; echo ""
     log_title "══ 确认部署 ══"
-    printf "  Argo      : %s\n" "$(install_plan_module_summary argo)"
-    printf "  FreeFlow  : %s\n" "$(install_plan_module_summary ff)"
-    printf "  Reality   : %s\n" "$(install_plan_module_summary reality)"
-    printf "  VLESS-TCP : %s\n" "$(install_plan_module_summary vltcp)"
-    printf "  SOCKS5    : %s\n" "$(install_plan_module_summary socks)"
-    printf "  HTTP代理  : %s\n" "$(install_plan_module_summary http)"
-    printf "  SS2022   : %s\n" "$(install_plan_module_summary ss2022)"
-    printf "  XHTTP-H3  : %s\n" "$(install_plan_module_summary vlquic)"
-    printf "  CF-Origin : %s\n" "$(install_plan_module_summary cforigin)"
+    _install_plan_rows confirm
     if [ "$(st_get '.cforigin.enabled')" = true ] && [ "${#_CFORIGIN_ISSUE[@]}" -gt 0 ]; then
         printf '  CF-Origin 证书将在确认部署后签发。\n'
     fi
@@ -10251,7 +10439,8 @@ install_wizard_require_argo_auth() {
 # 仅忽略明确属于客户端的字段，其他变更仍走完整服务端校验。
 _workpage_scope() {
     jq -ers --arg m "$1" '
-        def server: del(.[$m].edge_address,.[$m].edge_port,.[$m].edge_tls,.[$m].edge_h3);
+        def server: del(.[$m].edge_address,.[$m].edge_port,.[$m].edge_tls,.[$m].edge_h3,
+            .[$m].edge_dual,.[$m].http_port,.[$m].https_port);
         def tunnel: [.argo.enabled,.argo.mode,.argo.domain,.argo.token,.argo.cred_b64,.ports.argo];
         if (.[0]|server)==(.[1]|server) then "client"
         elif $m=="argo" and .[0].argo.mode=="fixed" and
@@ -10295,58 +10484,174 @@ _workpage_apply() {
     fi
 }
 
+# 工作台专用 UI：宽度为终端显示列数；中日韩全角字符占两列，长值在值列续行。
+_workpage_ui_width() {
+    local _cols=${1:-${COLUMNS:-}}
+    if [ -z "$_cols" ] && command -v tput >/dev/null 2>&1; then
+        _cols=$(tput cols 2>/dev/null) || _cols=80
+    fi
+    [[ $_cols =~ ^[0-9]{1,4}$ ]] || _cols=80
+    _cols=$((10#$_cols))
+    [ "$_cols" -ge 20 ] || _cols=20
+    [ "$_cols" -le 88 ] || _cols=88
+    printf '%s\n' "$_cols"
+}
+
+# stdin: JSON 记录数组。row=["row",键,字段,值]；其余=[类型,文本]。
+# 类型：title/status/notice/warn/section/primary/hint/rule；不输出状态中的控制字符。
+_workpage_ui_table() {
+    local _cols _accent='' _bold='' _reset=''
+    _cols=$(_workpage_ui_width "${1:-}")
+    if [ -t 1 ] && [ -z "${NO_COLOR+x}" ]; then
+        _accent=$C_CYN; _bold=$C_BOLD; _reset=$C_RST
+    fi
+    jq -r --argjson cols "$_cols" --arg accent "$_accent" --arg bold "$_bold" --arg reset "$_reset" '
+        def clean: tostring | explode | map(if .<32 or (.>=127 and .<160) then 32 else . end) | implode;
+        def cw:
+            if (.>=768 and .<=879) or (.>=6832 and .<=6911) or
+               (.>=7616 and .<=7679) or (.>=8400 and .<=8447) or
+               (.>=65024 and .<=65039) or (.>=65056 and .<=65071) then 0
+            elif (.>=4352 and .<=4447) or .==9001 or .==9002 or
+                 (.>=11904 and .<=42191 and .!=12351) or (.>=44032 and .<=55203) or
+                 (.>=63744 and .<=64255) or (.>=65040 and .<=65049) or
+                 (.>=65072 and .<=65135) or (.>=65280 and .<=65376) or
+                 (.>=65504 and .<=65510) or (.>=127744 and .<=129791) or
+                 (.>=131072 and .<=262141) then 2 else 1 end;
+        def width: [explode[] | cw] | add // 0;
+        def pad($n): . + (" " * ([$n-width,0]|max));
+        def wrap($n):
+            reduce explode[] as $c ({lines:[],line:"",w:0};
+                ($c|cw) as $w |
+                if .w+$w>$n then .lines += [.line] | .line=([$c]|implode) | .w=$w
+                else .line+=([$c]|implode) | .w+=$w end) | .lines+[.line];
+        def prose($prefix): clean | wrap($cols-($prefix|width))[] | $prefix+. ;
+        .[] |
+        if .[0]=="row" and $cols<40 then
+            if .[1]!="键" then
+                ("["+(.[1]|clean)+"] ") as $key |
+                (.[2]|prose($key)), (.[3]|prose("    "))
+            else empty end
+        elif .[0]=="row" then
+            (.[1]|clean|"["+.+"]"|pad(5)) as $key |
+            (.[2]|clean|pad(10)) as $field |
+            (.[3]|clean|wrap($cols-20)) | to_entries[] |
+            if .key==0 then "  "+$key+" "+$field+"  "+.value else (" "*20)+.value end
+        elif .[0]=="rule" then "  "+("─"*($cols-4))
+        elif .[0]=="title" then "", (.[1]|prose("  ")|$bold+.+$reset)
+        elif .[0]=="section" then "", (.[1]|prose("  ")|$bold+.+$reset)
+        elif .[0]=="warn" then (.[1]|prose("  ! "))
+        elif .[0]=="notice" then (.[1]|prose("  > ")|$accent+.+$reset)
+        elif .[0]=="primary" then (.[1]|prose("  ")|$accent+$bold+.+$reset)
+        else (.[1]|prose("  ")) end
+    '
+}
+
+# 可选参数：更多配置、维护工具（0/1）、本轮反馈。折叠不影响直接快捷键。
 _workpage_render() {
-    local _id=$1 _mode=$2 _dirty=$3
-    log_title "$(module_label "$_id") · $([ "$_mode" = quick ] && printf 确认部署 || printf 配置工作台) $_dirty"
-    jq -r --arg m "$_id" '
+    local _id=$1 _mode=$2 _dirty=$3 _more=${4:-0} _maintenance=${5:-0} _notice=${6:-}
+    jq --arg m "$_id" --arg mode "$_mode" --arg dirty "$_dirty" \
+        --arg heading "$(module_label "$_id")" --arg more "$_more" \
+        --arg maintenance "$_maintenance" --arg notice "$_notice" "$_EDGE_PORT"'
         def yn: if . then "开" else "关" end;
-        .[$m] as $v | .ports[$m] as $p |
-        (if $v.enc.enabled then ($v.enc.auth // "mlkem768") + " + Vision" else "关" end) as $e |
-        "  当前状态  \($v.enabled|yn)    d 切换启用",
-        (if $m=="http" then "  HTTP 代理为明文 TCP 协议，请限制监听与访问范围"
-         elif $m=="vltcp" and ($v.enc.enabled|not) then "  当前未加密，请仅在受信网络中使用"
-         elif ($m=="argo" or $m=="cforigin") and $v.edge_tls==false then "  HTTP 明文入口，Host 和路径可见，请检查 CDN HTTPS 重定向"
+        def shown($fallback): if .==null or .=="" then $fallback else tostring end;
+        . as $root | .[$m] as $v | .ports[$m] as $p |
+        ($v.enc.enabled | yn) as $e |
+        (if $v.protocol=="ws" then "WebSocket" elif $v.protocol=="xhttp" then "XHTTP"
+         else $v.protocol end) as $transport |
+        [
+        ["title",$heading+" · "+(if $mode=="quick" then "确认部署" else "配置工作台" end)],
+        ["status",if $dirty!="" then "当前状态 · 待保存 · 草稿尚未应用"
+            elif $mode=="runtime" then "当前状态 · 已保存 · 当前配置" else "当前状态 · 待确认 · 尚未部署" end],
+        (if $notice!="" then ["notice",$notice] else empty end),
+        (if $m=="http" then ["warn","HTTP 代理为明文 TCP 协议，请限制监听与访问范围"]
+         elif $m=="vltcp" and ($v.enc.enabled|not) then ["warn","当前未加密，请仅在受信网络中使用"]
+         elif ($m=="argo" or $m=="cforigin") and ($v.edge_tls==false or $v.edge_dual==true) then
+            ["warn","明文入口暴露 Host 和路径，请检查 HTTPS 重定向"]
          else empty end),
-        (if $m=="cforigin" then
-            "  1 传输 \($v.protocol)    2 域名 \(if $v.domain=="" then "待填写" else $v.domain end)",
-            "  3 回源端口 \($p)    4 入口端口 \($v.edge_port)    5 加密 \($e)",
-            "  6 客户端 TLS \($v.edge_tls!=false|yn)    7 入口地址 \($v.edge_address // "随域名")",
-            "  8 路径 \($v.path)    9 回源证书 / TLS \($v.origin_tls|yn)    l 监听 \($v.listen)",
-            (if $v.protocol=="xhttp" and $v.edge_tls!=false then "  h H3 \($v.edge_h3|yn)" else empty end)
-        elif $m=="argo" then
-            "  1 隧道 \(if $v.mode=="temporary" then "临时，重启后需重新导出" else "固定" end)    2 传输 \($v.protocol)" +
-                (if $v.auth_protocol=="vless" then "    3 加密 \($e)" else "" end),
-            "  4 客户端 TLS \($v.edge_tls!=false|yn)    5 入口地址 \($v.edge_address // (if $v.mode=="temporary" then "随临时域名" else .cfip // $v.domain // "随域名" end))    6 入口端口 \($v.edge_port // .cfport)",
-            "  p 回源端口 \($p)" +
-                (if $v.protocol=="ws" and ($v.enc.enabled|not) then "    t 认证 \($v.auth_protocol)" else "" end) +
-                (if $v.protocol=="xhttp" and ($v.enc.enabled|not) then "    s 分离设置" else "" end),
-            (if $v.auth_protocol=="trojan" then "  b Trojan 密码" else empty end),
-            (if $v.mode!="temporary" then "  7 域名 \($v.domain // "待填写")    8 凭证（隐藏）" else empty end)
-        elif $m=="reality" then
-            "  1 传输 \($v.network)    2 端口 \($p)    3 SNI \($v.sni)",
-            "  4 加密 \($e)    5 目标网站"
-        elif $m=="ff" then
-            "  1 传输 \($v.protocol)    2 端口 \($p)    3 Host / 路径 \($v.host) \($v.path)    4 加密 \($e)"
-        else
-            "  2 端口 \($p)    3 监听 \($v.listen)",
-            (if $m=="vltcp" then "  传输 TCP    4 加密 \($e)"
-             elif $m=="vlquic" then "  4 域名与证书 \($v.domain)"
-             elif $m=="ss2022" then "  4 算法 \($v.method)    r 重置密钥"
-             else "  4 用户名 \($v.user)    5 密码（隐藏）" end)
-        end),
-        (if $v.enc.enabled then "  a 更换认证方式    r 轮换加密参数" else empty end),
-        (if $v.protocol=="xhttp" or $v.network=="xhttp" or $m=="vlquic" then "  x 高级设置（XHTTP）" else empty end)
-    ' <<< "$_G_STATE" || return 1
-    case "$_mode" in
-        quick) echo '  回车部署    0 返回' ;;
-        install) echo '  回车加入计划    0 返回' ;;
-        runtime)
-            case "$_id" in
-                argo) echo '  h 连接检查    j 重启隧道' ;;
-                reality) echo '  k 重置 REALITY 密钥' ;;
-            esac
-            echo '  回车保存并应用    v 查看节点    u 卸载    0 返回' ;;
-    esac
+        (if $m=="argo" and $v.mode=="temporary" then
+            ["warn","临时域名可能随重启变化，变更后请重新导出"] else empty end),
+        ["section","常用配置"], ["row","键","字段","当前值"],
+        ["row","d","启用状态",($v.enabled|yn)],
+        (if $m=="argo" then
+            ["row","1","隧道",if $v.mode=="temporary" then "临时" else "固定" end],
+            ["row","2","传输方式",$transport],
+            (if $v.mode!="temporary" then ["row","7","域名",($v.domain|shown("待填写"))] else empty end),
+            (if $v.auth_protocol=="trojan" then ["row","b","Trojan 密码","隐藏 · 按 b 修改"] else empty end)
+         elif $m=="cforigin" then
+            ["row","1","传输方式",$transport], ["row","2","域名",($v.domain|shown("待填写"))]
+         elif $m=="reality" then
+            ["row","1","传输",$v.network], ["row","2","端口",$p], ["row","3","SNI",$v.sni],
+            ["row","4","VLESS 加密",$e]
+         elif $m=="ff" then
+            ["row","1","传输方式",$transport], ["row","2","端口",$p], ["row","4","VLESS 加密",$e]
+         else
+            ["row","2","端口",$p],
+            (if $m=="vltcp" then ["row","-","传输","TCP"], ["row","4","VLESS 加密",$e]
+             elif $m=="vlquic" then ["row","4","域名与证书",($v.domain|shown("待填写"))]
+             elif $m=="ss2022" then ["row","4","算法",$v.method]
+             else ["row","4","用户名",$v.user], ["row","5","密码","隐藏 · 按 5 修改"] end)
+         end),
+        (if $m=="argo" or $m=="cforigin" then
+            (if $v.enc.enabled or $v.edge_dual then ["row","g","节点导出",if $v.edge_dual==true then "HTTPS + HTTP" elif $v.edge_tls==false then "仅 HTTP" else "仅 HTTPS" end] else empty end),
+            (if $v.edge_dual!=true then
+                ["row",if $m=="argo" then "4" else "6" end,"客户端 TLS",($v.edge_tls!=false|yn)] else empty end),
+            ["row",if $m=="argo" then "6" else "4" end,"入口端口",
+                if $v.edge_dual==true then "HTTP \($v.http_port // 80) · HTTPS \($v.https_port // 443)"
+                else edge_port($m) end],
+            (if $m=="cforigin" then ["row","3","回源端口",$p], ["row","5","VLESS 加密",$e]
+             elif $v.auth_protocol=="vless" then ["row","3","VLESS 加密",$e] else empty end)
+         else empty end),
+        ["row","+","更多配置",if $more=="1" then "收起" else "展开" end],
+        (if $more=="1" then
+            (if $v.enc.enabled then
+                ["section","加密设置"],
+                ["row","a","认证方式",($v.enc.auth // "mlkem768")],
+                ["row","m","加密外观",($v.enc.mode // "native")],
+                ["row","f","Vision",($v.enc.vision!=false|yn)],
+                ["row","r","轮换参数","保存后旧客户端将失效"]
+             else empty end),
+            ["section","连接设置"],
+            (if $v.protocol=="ws" then ["row","w","WS 心跳",
+                if ($v.heartbeat // 0)==0 then "关闭" else "\($v.heartbeat) 秒" end] else empty end),
+            (if $m=="argo" then
+                ["row","5","入口地址",($v.edge_address //
+                    (if $v.mode=="temporary" then "随临时域名" else $root.cfip // $v.domain // "随域名" end))],
+                ["row","p","回源端口",$p],
+                (if $v.mode!="temporary" then ["row","8","隧道凭证",
+                    if ($v.token // "")=="" then "待填写（隐藏）" else "已设置（隐藏）" end] else empty end),
+                (if $v.protocol=="ws" and ($v.enc.enabled|not) then ["row","t","认证",$v.auth_protocol] else empty end),
+                (if $v.protocol=="xhttp" and ($v.enc.enabled|not) then ["row","s","分离设置","编辑 XHTTP 上下行"] else empty end)
+             elif $m=="cforigin" then
+                ["row","7","入口地址",($v.edge_address|shown("随域名"))],
+                ["row","8","路径",$v.path], ["row","9","回源证书",("TLS "+($v.origin_tls|yn))],
+                ["row","l","监听",$v.listen],
+                (if $v.protocol=="xhttp" and ($v.edge_tls!=false or $v.edge_dual==true) then
+                    ["row","h","H3",($v.edge_h3|yn)] else empty end)
+             elif $m=="reality" then ["row","5","目标网站","编辑目标网站"]
+             elif $m=="ff" then ["row","3","Host / 路径",(($v.host|shown("随地址"))+" · "+($v.path // "/"))]
+             else
+                ["row","3","监听",$v.listen],
+                (if $m=="ss2022" then
+                    ["row","-","密钥模式",if $v.key_mode=="dual" then "双密钥" else "单密钥" end],
+                    ["row","r","重置密钥","保存后旧客户端将失效"] else empty end)
+             end),
+            (if $v.protocol=="xhttp" or $v.network=="xhttp" or $m=="vlquic" then
+                ["row","x","高级设置","XHTTP · 模式与 Extra"] else empty end)
+         else empty end),
+        (if $mode=="runtime" then
+            ["row","!","维护工具",if $maintenance=="1" then "收起" else "展开" end],
+            (if $maintenance=="1" then
+                ["section","维护操作"], ["hint","维护前请先保存或放弃草稿"], ["row","v","查看节点","查看 / 导出"],
+                (if $m=="argo" then ["row","h","连接检查","检查隧道"], ["row","j","重启隧道","需确认中断"]
+                 elif $m=="reality" then ["row","k","重置密钥","REALITY · 旧客户端将失效"] else empty end),
+                ["row","u","卸载","危险操作 · 需确认"] else empty end)
+         else empty end),
+        ["rule"],
+        ["primary",if $mode=="quick" then "回车部署"
+            elif $mode=="install" then "回车加入计划" else "回车保存并应用" end],
+        ["hint","0 返回（或 c）· 放弃修改需确认"]
+        ]
+    ' <<< "$_G_STATE" | _workpage_ui_table
 }
 
 _workpage_edit() {
@@ -10370,7 +10675,15 @@ _workpage_edit() {
             st_set '.[$m].protocol=$n' --arg m "$_id" --arg n "$_value" ;;
         cforigin:2) install_plan_cforigin_update_domain ;;
         cforigin:3) install_plan_cforigin_update_origin_port ;;
-        cforigin:4) install_plan_cforigin_update_edge_port ;;
+        cforigin:4|argo:6)
+            if _edge_dual "$_id"; then
+                _edge_edit_ports "$_id"
+            elif [ "$_id" = cforigin ]; then
+                install_plan_cforigin_update_edge_port
+            else
+                prompt '入口端口: ' _value && _edge_single_port_valid argo "$_value" &&
+                    st_set '.argo.edge_port=($p|tonumber)' --arg p "$_value"
+            fi ;;
         cforigin:8) install_plan_cforigin_update_path ;;
         cforigin:l) install_plan_cforigin_update_listen ;;
         cforigin:h) install_plan_cforigin_toggle_edge_h3 ;;
@@ -10382,11 +10695,7 @@ _workpage_edit() {
                 val_domain "$_value" >/dev/null 2>&1 || val_listen_addr "$_value" >/dev/null || return 1
                 st_set '.[$m].edge_address=$v' --arg m "$_id" --arg v "$_value"
             fi ;;
-        cforigin:6|argo:4)
-            st_set '(.[$m].edge_tls!=false) as $old |
-                .[$m].edge_tls=($old|not) |
-                if ((.[$m].edge_port // .cfport)|tonumber)==(if $old then 443 else 80 end)
-                then .[$m].edge_port=(if $old then 80 else 443 end) else . end' --arg m "$_id" ;;
+        cforigin:6|argo:4) _edge_toggle_tls "$_id" ;;
         cforigin:5|argo:3|ff:4|reality:4|vltcp:4)
             if _enc_enabled "$_id"; then
                 prompt '关闭 VLESS 加密会使原节点失效，确认？(y/N): ' _value || return 1
@@ -10398,6 +10707,57 @@ _workpage_edit() {
                     .[$m].enc.enabled=true |
                     if $m=="argo" then .argo.path //= ("/"+$p) else . end' --arg m "$_id" --arg p "$_path"
             fi ;;
+        argo:g|cforigin:g)
+            if [ "$(st_get '.[$m].edge_dual' --arg m "$_id")" = true ]; then
+                st_set '.[$m].edge_dual=false' --arg m "$_id"
+            else
+                _enc_enabled "$_id" || { log_warn '双入口需要先开启 VLESS 加密'; return 1; }
+                local _port _http=80 _https=443
+                _port=$(_edge_port "$_id") || return 1
+                case "$(_edge_scheme "$_port")" in
+                    HTTP) _http=$_port ;;
+                    HTTPS) _https=$_port ;;
+                esac
+                st_set '.[$m] |= (.edge_dual=true | .http_port //= $http | .https_port //= $https)' \
+                    --arg m "$_id" --argjson http "$_http" --argjson https "$_https"
+            fi ;;
+        *:m)
+            _enc_enabled "$_id" || return 1
+            prompt '加密模式（1 native，2 random，3 xorpub）: ' _value || return 1
+            case "$_value" in
+                1|native) _value=native ;;
+                2|random) _value=random ;;
+                3|xorpub) _value=xorpub ;;
+                *) log_error '无效的加密模式'; return 1 ;;
+            esac
+            local _next
+            _next=$(jq -e --arg m "$_id" --arg mode "$_value" "$_ENC_CHECK"'
+                .[$m].enc |= (
+                    if has("decryption") or has("encryption") then
+                        if valid_pair then .mode=$mode |
+                            (.decryption,.encryption) |= (split(".") | .[1]=$mode | join("."))
+                        else error("invalid") end
+                    else .mode=$mode end)' <<< "$_G_STATE" 2>/dev/null) ||
+                { log_error '已有加密参数不完整，无法切换模式'; return 1; }
+            _G_STATE=$_next ;;
+        *:f)
+            _enc_enabled "$_id" || return 1
+            prompt 'Vision 流控（y/n）: ' _value || return 1
+            case "$_value" in
+                y|Y|yes|YES) _value=true ;;
+                n|N|no|NO) _value=false ;;
+                *) log_error '请输入 y 或 n'; return 1 ;;
+            esac
+            st_set 'if .[$m].enc==null then .[$m].enc={} else . end | .[$m].enc.vision=$v' --arg m "$_id" --argjson v "$_value" ;;
+        argo:w|ff:w|cforigin:w)
+            [ "$(st_get '.[$m].protocol' --arg m "$_id")" = ws ] || {
+                log_error 'WS 心跳仅适用于 WebSocket'; return 1; }
+            prompt 'WS 心跳秒数（0-3600）: ' _value || return 1
+            case "$_value" in ''|*[!0-9]*) log_error '请输入 0 到 3600 的整数'; return 1 ;; esac
+            while [ "${#_value}" -gt 1 ] && [[ $_value == 0* ]]; do _value=${_value#0}; done
+            [ "${#_value}" -le 4 ] && (( 10#$_value <= 3600 )) || {
+                log_error '请输入 0 到 3600 的整数'; return 1; }
+            st_set '.[$m].heartbeat=($v|tonumber)' --arg m "$_id" --arg v "$_value" ;;
         argo:1)
             prompt '1 临时隧道   2 固定隧道: ' _value || return 1
             case "$_value" in
@@ -10405,9 +10765,6 @@ _workpage_edit() {
                 2) st_set '.argo.mode="fixed"' ;;
                 *) return 1 ;;
             esac ;;
-        argo:6)
-            prompt '入口端口: ' _value && cf_edge_port_valid "$_value" &&
-                st_set '.argo.edge_port=($p|tonumber)' --arg p "$_value" ;;
         argo:7|argo:8)
             [ "$(st_get '.argo.mode')" != temporary ] || return 1
             if [ "$_key" = 7 ]; then install_plan_argo_update_domain; else install_plan_argo_update_auth; fi ;;
@@ -10437,7 +10794,7 @@ _workpage_edit() {
             fi
             prompt '保存后旧客户端将失效，确认轮换？(y/N): ' _field || return 1
             [[ $_field = [yY] ]] || return 1
-            st_set '.[$m].enc={enabled:true,auth:$v,pending:true}' --arg m "$_id" --arg v "$_value" ;;
+            st_set '.[$m].enc |= (del(.decryption,.encryption) + {enabled:true,auth:$v,pending:true})' --arg m "$_id" --arg v "$_value" ;;
         reality:x|ff:x|vlquic:x) _direct_xhttp_menu "$_id" 0 "$(st_get '.[$m].network // .[$m].protocol // "xhttp"' --arg m "$_id")" ;;
         *)
             if declare -F "_plg_${_id}_workpage_edit" >/dev/null; then
@@ -10454,19 +10811,11 @@ _workpage_ready() {
     if is_standalone && [ "$(port_of "$_id")" = "${SERVER_PORT:-}" ]; then
         log_error '不能使用 SSH 端口'; return 1
     fi
-    if [ "$_id" = argo ] || [ "$_id" = cforigin ]; then
-        if [ "$(st_get '.[$m].edge_tls' --arg m "$_id")" = false ]; then
-            _enc_enabled "$_id" || { log_error '关闭入口 TLS 时请启用 VLESS 加密'; return 1; }
-            [ "$(st_get '.[$m].edge_h3' --arg m "$_id")" != true ] ||
-                { log_error 'HTTP/3 需要入口 TLS'; return 1; }
-        fi
-    fi
-    if _enc_enabled "$_id"; then
-        case "$_id" in
-            argo) [ "$(st_get '.argo.auth_protocol')" = vless ] && ! _argo_xhttp_split_active ||
-                { log_error '加密需要 VLESS 普通隧道，请关闭上下行分离'; return 1; } ;;
-            ff|cforigin) case "$(st_get '.[$m].protocol' --arg m "$_id")" in
-                ws|xhttp) : ;; *) log_error '加密需要 WebSocket 或 XHTTP'; return 1 ;; esac ;;
+    if [[ $_id == argo || $_id == cforigin ]]; then
+        _edge_validate "$_id" || return 1
+    elif [ "$_id" = ff ] && _enc_enabled ff; then
+        case "$(st_get '.ff.protocol')" in
+            ws|xhttp) : ;; *) log_error '加密需要 WebSocket 或 XHTTP'; return 1 ;;
         esac
     fi
     case "$_id" in
@@ -10491,15 +10840,25 @@ _workpage_ready() {
 _workpage() {
     local _preview_stamp='' _preview_rules=''
     local _id=$1 _mode=$2 _base=$_G_STATE _key _answer _dirty _was _rc _previous
+    local _more=0 _maintenance=0 _notice=''
     local -a _cf=("${_CFORIGIN_ISSUE[@]}") _vl=("${_VLQUIC_ISSUE[@]}")
     if [ "$_mode" = runtime ]; then _manage_module_entry_check || return 1; fi
     _was=$(st_get '.[$m].enabled' --arg m "$_id")
     while true; do
         _dirty=''
         [ "$_G_STATE" = "$_base" ] || _dirty='* 待保存'
-        _workpage_render "$_id" "$_mode" "$_dirty" || break
+        _workpage_render "$_id" "$_mode" "$_dirty" "$_more" "$_maintenance" "$_notice" || break
+        _notice=''
         prompt '选择工作台操作: ' _key || break
         case "$_key" in
+            +)
+                if [ "$_more" = 1 ]; then _more=0; else _more=1; fi
+                ;;
+            !)
+                if [ "$_mode" = runtime ]; then
+                    if [ "$_maintenance" = 1 ]; then _maintenance=0; else _maintenance=1; fi
+                fi
+                ;;
             0|c)
                 if [ -n "$_dirty" ]; then
                     prompt '放弃未保存的修改？(y/N): ' _answer || break
@@ -10510,19 +10869,29 @@ _workpage() {
                 if [ "$_mode" = runtime ] && [ -z "$_dirty" ]; then log_info '没有待保存的修改'; continue; fi
                 _previous=$_G_STATE
                 _workpage_ready "$_id" || continue
-                if [ "$_mode" = install ]; then return 0; fi
+                if [ "$_mode" = install ]; then
+                    log_ok '已加入安装计划'
+                    return 0
+                fi
                 if [ "$_mode" = quick ]; then
                     _install_check_port_conflicts preview || continue
                     if [ "$_previous" != "$_G_STATE" ]; then
-                        _workpage_render "$_id" quick ''
+                        _workpage_render "$_id" quick '' "$_more" "$_maintenance"
                         prompt '确认开始部署？(y/N): ' _answer || break
                         [[ $_answer = [yY] ]] || continue
                     fi
-                    install_execute_current_plan interactive
-                    return
+                    if install_execute_current_plan interactive; then
+                        log_ok '部署完成'
+                        return 0
+                    else
+                        _rc=$?
+                        log_error "部署失败（$_rc）"
+                        return "$_rc"
+                    fi
                 fi
                 if _transaction_run '保存入站' _workpage_apply "$_id" "$_was" "$_base"; then
                     log_ok '入站配置已保存'
+                    _notice='已保存并应用'
                     _base=$_G_STATE
                     _was=$(st_get '.[$m].enabled' --arg m "$_id")
                 else
@@ -10543,7 +10912,8 @@ _workpage() {
                                 u) _menu_confirm_uninstall "$(module_label "$_id")" || continue
                                    module_dispatch "$_id" uninstall; return ;;
                                 5) _reality_site_menu 1 ;;
-                                k) module_dispatch reality regenerate_keys ;;
+                                k) prompt '重置 Reality 密钥和 Short ID 会使旧客户端失效，确认重置？(y/N): ' _answer &&
+                                    [[ $_answer = [yY] ]] && module_dispatch reality regenerate_keys ;;
                                 *) _workbench_certificates "$_id" 1 ;;
                             esac
                             _base=$_G_STATE
@@ -10584,10 +10954,15 @@ _quick_deploy() {
     else
         _path=$(_crypto_random_hex 12) || return 1
         install_plan_reset_defaults || return 1
-        st_set '.[$m].enabled=true | .[$m].enc={enabled:true} |
-            if $m=="argo" then .argo.mode="temporary"|.argo.path=$p|.argo.edge_tls=true|.cfip=null
+        st_set '.[$m].enabled=true |
+            .[$m].enc=(if $m=="argo" or $m=="cforigin" then
+                {enabled:true,auth:"x25519",mode:"random",vision:false} else {enabled:true} end) |
+            if $m=="argo" then
+                .argo.mode="temporary"|.argo.path=$p|.argo.edge_tls=true|.argo.edge_dual=true|
+                .argo.http_port=80|.argo.https_port=443|.cfip=null
             else .ports[$m]=($port|tonumber) |
-                if $m=="cforigin" then .cforigin += {origin_tls:false,edge_tls:false,edge_port:80,path:$p}
+                if $m=="cforigin" then
+                    .cforigin += {origin_tls:false,edge_tls:false,edge_dual:true,http_port:80,https_port:443,edge_port:80,path:$p}
                 else . end end' --arg m "$_id" --arg p "/$_path" --arg port "$_port" || return 1
     fi
     _workpage "$_id" quick || _rc=$?
@@ -10806,6 +11181,49 @@ _doctor_site_headers() {
         }'
 }
 
+# 只观察 HTTP 响应，不跟随重定向、不修改 CDN 或源站配置。
+_doctor_edge_http() {
+    local _id="$1" _domain _address _port _result _code _redirect
+    if _edge_dual "$_id"; then
+        _port=$(st_get '.[$m].http_port // 80' --arg m "$_id") || return 2
+    elif [ "$(st_get '.[$m].edge_tls' --arg m "$_id")" = false ]; then
+        _port=$(_edge_port "$_id") || return 2
+    else
+        return 0
+    fi
+    [ "$(_edge_scheme "$_port")" = HTTP ] || return 2
+    if [ "$_id" = argo ]; then
+        _domain=$(_argo_domain) || return 2
+        _address=$(st_get '.argo.edge_address // (if .argo.mode=="temporary" then "" else .cfip end) // ""') || return 2
+    else
+        _domain=$(st_get '.cforigin.domain') || return 2
+        _address=$(st_get '.cforigin.edge_address // ""') || return 2
+    fi
+    _address=${_address:-$_domain}
+    [[ $_domain =~ ^[A-Za-z0-9.-]+$ ]] || return 2
+    if [[ $_address == *:* ]]; then
+        _address=${_address#[}; _address=${_address%]}
+        [[ $_address =~ ^[A-Fa-f0-9:.]+$ ]] || return 2
+        _address="[$_address]"
+    else
+        [[ $_address =~ ^[A-Za-z0-9.-]+$ ]] || return 2
+    fi
+    _result=$(curl -q --noproxy '*' --connect-timeout 3 --max-time 6 -sS -o /dev/null \
+        -H "Host: $_domain" -w '%{http_code} %{redirect_url}' \
+        "http://$_address:$_port/" 2>/dev/null) || return 2
+    _code=${_result%% *}; _redirect=${_result#* }
+    [[ $_code =~ ^[0-9]{3}$ ]] || return 2
+    if [[ $_code =~ ^30[12378]$ && ${_redirect,,} == https://* ]]; then
+        printf '%s HTTP 入口被 HTTPS 重定向，请检查 CDN 规则\n' "$_id"
+        return 1
+    fi
+    if [[ $_code == 2[0-9][0-9] ]]; then
+        printf '%s HTTP 入口响应正常（%s）\n' "$_id" "$_code"
+        return 0
+    fi
+    return 2
+}
+
 _doctor() {
     _doctor_resources || :
     local _rc=0 _status=0 _ports _port _proto _id _G_STATE
@@ -10840,6 +11258,16 @@ _doctor() {
                 *) echo 'Reality 本机 HTTPS 网站异常'; _rc=1 ;;
             esac
         fi
+        for _id in argo cforigin; do
+            [ "$(st_get ".$_id.enabled")" = true ] || continue
+            _status=0
+            _doctor_edge_http "$_id" || _status=$?
+            case $_status in
+                0) : ;;
+                1) _rc=1 ;;
+                *) echo "$_id HTTP 入口未确认"; [ "$_rc" != 0 ] || _rc=2 ;;
+            esac
+        done
         for _id in vlquic cforigin; do
             [ "$(st_get ".$_id.enabled")" = true ] || continue
             if [ "$_id" = cforigin ] && [ "$(st_get '.cforigin.origin_tls')" != true ]; then continue; fi

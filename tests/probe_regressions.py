@@ -4609,7 +4609,7 @@ def test_interactive_menu_copy_is_guided_and_consistent():
     assert_true('Xray-2go 控制台' in TEXT, "main menu title should be localized")
     assert_true('快速部署 Reality' in TEXT and '快速部署 Argo' in TEXT, "main menu install copy should name the guided deployment entry")
     assert_true('Xray-2go · 首次部署' in TEXT and '自定义部署' in TEXT, "first-install path should expose guided and advanced modes")
-    for token in ['进入 Reality 配置页', '运行安装前检查', '预览并确认安装', 'prompt "请选择部署方案 (0-5，回车选 1): " _c', '确认开始部署？(y/N): ', '选择工作台操作', '返回上一级']:
+    for token in ['按编号配置入站', '运行安装前检查', '预览并确认安装', 'prompt "请选择部署方案 (0-5，回车选 1): " _c', '确认开始部署？(y/N): ', '选择工作台操作', '返回上一级']:
         assert_true(token in TEXT, f"interactive menu copy token missing: {token}")
 
 
@@ -7557,7 +7557,7 @@ def test_reality_xhttp_workbench_profiles_and_legacy_transport():
     assert tcp['flow'] == ['xtls-rprx-vision'] and tcp['type'] == ['tcp']
     assert tcp['support-x25519mlkem768'] == ['true'] and tcp['fp'] == ['chrome']
     assert records['RESET'] == records['LEGACY']
-    assert records['LINK'] in out and 'Reality / XHTTP' in out
+    assert records['LINK'] in out and 'Reality · 高级设置（XHTTP）' in out
 
 
 def test_cforigin_xhttp_menu_profiles_and_links():
@@ -10811,6 +10811,165 @@ def test_service_enablement_confirms_empty_missing_unit_output():
     ''', timeout=40)
 
 
+def _workpage_ui_lines(output):
+    return re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", output).splitlines()
+
+
+def _workpage_ui_width(text):
+    import unicodedata
+
+    return sum(0 if unicodedata.combining(ch) else
+               2 if unicodedata.east_asian_width(ch) in {"W", "F"} else 1
+               for ch in text)
+
+
+def test_workpage_ui_nine_plugins_and_three_modes():
+    output = run_bash(r'''
+        set -e
+        source ./xray_2go.sh
+        st_init
+        export COLUMNS=60 NO_COLOR=1
+        for m in argo ff reality vltcp vlquic cforigin socks http ss2022; do
+            for mode in quick install runtime; do
+                printf '\nPAGE:%s:%s\n' "$m" "$mode"
+                _workpage_render "$m" "$mode" ''
+            done
+        done
+    ''')
+    pages = re.split(r"\nPAGE:([^:]+):([^\n]+)\n", output)
+    assert len(pages) == 1 + 27 * 3
+    for index in range(1, len(pages), 3):
+        module, mode, page = pages[index:index + 3]
+        lines = _workpage_ui_lines(page)
+        assert all(_workpage_ui_width(line) <= 60 for line in lines), (module, mode, lines)
+        assert "常用配置" in page and "当前值" in page and "更多配置" in page
+        assert "[d]" in page and "[+]" in page and "0 返回" in page
+        action = {"quick": "回车部署", "install": "回车加入计划", "runtime": "回车保存并应用"}[mode]
+        assert action in page, (module, mode)
+        assert ("维护工具" in page) == (mode == "runtime"), (module, mode)
+        assert "[u]" not in page, "maintenance should start collapsed"
+        if module == "http":
+            assert "明文 TCP" in page and "限制监听与访问范围" in page
+        if module == "vltcp":
+            assert "未加密" in page and "受信网络" in page
+
+
+def test_workpage_ui_cjk_long_values_and_secret_redaction():
+    output = run_bash(r'''
+        set -e
+        source ./xray_2go.sh
+        st_init
+        export COLUMNS=60 NO_COLOR=1
+        st_set '.argo.mode="fixed" | .argo.domain=(("长域名"*16)+".example.org") |
+            .argo.edge_address=(("edge-"*22)+".example.org") |
+            .argo.token="TOKEN_MUST_NOT_RENDER" | .argo.trojan_password="PASSWORD_MUST_NOT_RENDER" |
+            .argo.enc={enabled:true,auth:"x25519",encryption:"SECRET_ENCRYPTION",decryption:"SECRET_DECRYPTION"}'
+        _workpage_render argo runtime '* 待保存' 1 1
+    ''')
+    lines = _workpage_ui_lines(output)
+    assert all(_workpage_ui_width(line) <= 60 for line in lines), lines
+    assert "待保存" in output and "尚未应用" in output
+    assert "TOKEN_MUST_NOT_RENDER" not in output and "PASSWORD_MUST_NOT_RENDER" not in output
+    assert "SECRET_ENCRYPTION" not in output and "SECRET_DECRYPTION" not in output
+    for line in lines:
+        if re.match(r"^  \[[^]]+\] ", line):
+            width = 0
+            for char in line:
+                width += _workpage_ui_width(char)
+                if width >= 20:
+                    break
+            assert width == 20, line
+    assert any(line.startswith(" " * 20) and "长域名" in line for line in lines), lines
+    assert "[p]" in output and "[j]" in output and "[u]" in output
+
+
+def test_workpage_ui_dual_export_enc_and_ws_xhttp_parity():
+    output = run_bash(r'''
+        set -e
+        source ./xray_2go.sh
+        st_init
+        export COLUMNS=60 NO_COLOR=1
+        for m in argo cforigin; do
+            for protocol in ws xhttp; do
+                st_set '.[$m].protocol=$p | .[$m].auth_protocol="vless" |
+                    .[$m].edge_tls=true | .[$m].edge_dual=true |
+                    .[$m].edge_port=2053 | .[$m].https_port=8443 |
+                    .[$m].enc={enabled:true,auth:"x25519"}' --arg m "$m" --arg p "$protocol"
+                printf '\nPAGE:%s:%s\n' "$m" "$protocol"
+                _workpage_render "$m" runtime '' 1 1
+            done
+        done
+        st_set '.argo.edge_dual=false | .argo.edge_port=2053 |
+            .argo.enc={enabled:true,auth:"mlkem768",mode:"xorpub",vision:false} |
+            .argo.heartbeat=25 | .argo.protocol="ws"'
+        printf '\nSINGLE\n'
+        _workpage_render argo quick '' 1
+    ''')
+    dual, single = output.split("\nSINGLE\n")
+    pages = re.split(r"\nPAGE:([^:]+):([^\n]+)\n", dual)
+    for index in range(1, len(pages), 3):
+        module, protocol, page = pages[index:index + 3]
+        assert "[g]" in page and "HTTPS + HTTP" in page, (module, protocol)
+        assert "HTTP 80" in page and "HTTPS 8443" in page
+        assert "明文入口" in page and "Host" in page and "重定向" in page
+        assert all(f"[{key}]" in page for key in ("a", "m", "f", "r"))
+        assert "x25519" in page and "native" in page and re.search(r"\[f\].*开", page)
+        assert ("[w]" in page) == (protocol == "ws")
+        if protocol == "ws":
+            assert re.search(r"\[w\].*关闭", page)
+    assert "仅 HTTPS" in single and "2053" in single
+    assert "mlkem768" in single and "xorpub" in single and re.search(r"\[f\].*关", single)
+    assert re.search(r"\[w\].*25", single)
+
+
+def test_workpage_ui_folds_preserve_direct_keys_and_dirty_guards():
+    run_bash(r'''
+        set -e
+        source ./xray_2go.sh
+        st_init; mkdir -p "$WORK_DIR"
+        export COLUMNS=60 NO_COLOR=1
+        _manage_module_entry_check(){ :; }
+        prompt(){ IFS= read -r "$2"; }
+        _menu_nodes(){ echo nodes >> "$WORK_DIR/actions"; }
+        _workpage_edit(){
+            echo "$2" >> "$WORK_DIR/actions"
+            if [[ $2 == 2 ]]; then st_set '.argo.protocol="xhttp"'; fi
+        }
+        before=$_G_STATE
+        _workpage argo runtime <<< $'+\n!\n+\n!\ng\nm\nf\nw\np\nx\n2\nv\n0\nn\n0\ny' > "$WORK_DIR/page" 2>&1
+        [[ $_G_STATE == "$before" ]]
+        [[ $(<"$WORK_DIR/actions") == $'g\nm\nf\nw\np\nx\n2' ]]
+        grep -q '请先保存或放弃当前修改' "$WORK_DIR/page"
+        grep -q '更多配置.*收起' "$WORK_DIR/page"
+        grep -q '维护工具.*收起' "$WORK_DIR/page"
+        grep -q '待保存' "$WORK_DIR/page"
+    ''')
+
+
+def test_workpage_ui_save_feedback_for_each_mode():
+    run_bash(r'''
+        set -e
+        source ./xray_2go.sh
+        st_init; mkdir -p "$WORK_DIR"
+        export COLUMNS=60 NO_COLOR=1
+        _manage_module_entry_check(){ :; }
+        prompt(){ IFS= read -r "$2"; }
+        _workpage_edit(){ st_set '.argo.protocol="xhttp"'; }
+        _workpage_ready(){ :; }
+        _transaction_run(){ echo applied >> "$WORK_DIR/actions"; }
+        install_execute_current_plan(){ echo deployed >> "$WORK_DIR/actions"; }
+        _install_check_port_conflicts(){ :; }
+        _workpage argo runtime <<< $'2\n\n0' > "$WORK_DIR/runtime"
+        grep -q '已保存' "$WORK_DIR/runtime"
+        [[ $(st_get '.argo.protocol') == xhttp ]]
+        _workpage argo install <<< '' > "$WORK_DIR/install"
+        grep -q '已加入安装计划' "$WORK_DIR/install"
+        _workpage argo quick <<< '' > "$WORK_DIR/quick"
+        grep -q '部署完成' "$WORK_DIR/quick"
+        [[ $(<"$WORK_DIR/actions") == $'applied\ndeployed' ]]
+    ''')
+
+
 def test_workpage_encryption_pair_and_rotation():
     run_bash(r"""
         set -e
@@ -10906,7 +11065,7 @@ def test_workpage_cdn_quick_defaults():
         _install_check_port_conflicts(){ :; }
         _quick_deploy cforigin <<< $'1\n2\n\nsite.example.org\ny'
         test -f "$WORK_DIR/result"
-        jq -e '.cforigin | .enabled and .enc.enabled and (.edge_tls==false) and (.origin_tls==false) and .protocol=="xhttp" and .domain=="site.example.org"' <<<"$_G_STATE" >/dev/null
+        jq -e '.cforigin | .enabled and .enc.enabled and .enc.auth=="x25519" and .enc.mode=="random" and .enc.vision==false and .edge_dual and (.edge_tls==false) and (.origin_tls==false) and .protocol=="xhttp" and .domain=="site.example.org"' <<<"$_G_STATE" >/dev/null
         [[ $(st_get '.cforigin.path') != *"$(st_get '.uuid')"* ]]
     """)
 
@@ -11160,7 +11319,7 @@ def test_lean_workpage_capabilities():
         page=$(_workpage_render argo quick '')
         [[ $page != *分离设置* && $page != *凭证* && $page != *'t 认证'* ]]
         st_set '.argo.protocol="xhttp"|.argo.enc.enabled=false'
-        page=$(_workpage_render argo runtime '')
+        page=$(_workpage_render argo runtime '' 1)
         [[ $page == *分离设置* && $page == *高级设置* ]]
         page=$(_workpage_render cforigin install '')
         [[ $page != *'h H3'* ]]
@@ -11204,6 +11363,375 @@ def test_lean_tunnel_credentials_only_and_timeout():
         svc_verify_health "$_SVC_TUNNEL"
         [[ $ticks == 28 ]]
     """)
+
+
+def test_workpage_edit_modes_vision_heartbeat_and_dual_for_all_edges():
+    run_bash(r"""
+        set -e
+        source ./xray_2go.sh
+        st_init; plugin_refresh_runtime
+        prompt(){ IFS= read -r "$2"; }
+        st_set '.argo.domain="demo.example.org"|.cfip="demo.example.org"|.cforigin.domain="demo.example.org"'
+        for m in argo cforigin; do
+            st_set '.[$m].enabled=true|.[$m].protocol="ws"|.[$m].edge_dual=false|.[$m].edge_port=80|.[$m].enc={enabled:true,auth:"x25519",pending:true}' --arg m "$m"
+            _workpage_edit "$m" m <<< random
+            _workpage_edit "$m" f <<< n
+            _workpage_edit "$m" w <<< 45
+            _workpage_edit "$m" g
+            [[ $(st_get '.[$m].enc.mode' --arg m "$m") == random ]]
+            [[ $(st_get '.[$m].enc.vision' --arg m "$m") == false ]]
+            [[ $(st_get '.[$m].heartbeat' --arg m "$m") == 45 ]]
+            [[ $(st_get '.[$m].edge_dual' --arg m "$m") == true ]]
+            st_set '.[$m].enc.decryption=("test.random.600s."+("a"*43))|.[$m].enc.encryption=("test.random.0rtt."+("b"*43))' --arg m "$m"
+            links=$(plugin_collect_links "$m")
+            [[ $(wc -l <<<"$links") == 2 && $links == *":80?"* && $links == *":443?"* ]]
+            [[ $links != *flow=* ]]
+        done
+    """)
+
+
+def test_workpage_edit_rejects_invalid_advanced_values():
+    run_bash(r"""
+        set -e
+        source ./xray_2go.sh
+        st_init; plugin_refresh_runtime
+        st_set '.argo.enabled=true|.argo.enc={enabled:true,auth:"x25519",mode:"native",vision:true,heartbeat:0}'
+        before=$_G_STATE
+        prompt(){ IFS= read -r "$2"; }
+        _workpage_edit argo m <<< invalid || :
+        _workpage_edit argo w <<< 3601 || :
+        [[ $_G_STATE == "$before" ]]
+        st_set '.argo.edge_dual=true|.argo.enc.enabled=false'
+        if _workpage_ready argo; then exit 3; fi
+    """)
+
+
+def test_workpage_mihomo_export_for_ws_and_xhttp():
+    run_bash(r"""
+        set -e
+        source ./xray_2go.sh
+        st_init; plugin_refresh_runtime
+        st_set '.cforigin.enabled=true|.cforigin.domain="demo.example.org"|.cforigin.edge_address="demo.example.org"|.cforigin.edge_port=443|.cforigin.protocol=$p|.cforigin.enc={enabled:true,auth:"x25519",mode:"random",vision:false,decryption:("test.random.600s."+("a"*43)),encryption:("test.random.0rtt."+("b"*43))}' --arg p ws
+        out=$(_enc_outbound cforigin)
+        yml=$(_outbound_to_mihomo cforigin "$out")
+        [[ $yml == *proxies:* && $yml == *encryption:* && $yml == *ws-opts:* ]]
+        st_set '.cforigin.protocol="xhttp"'
+        out=$(_cforigin_xhttp_export_json normal)
+        out=$(jq '.streamSettings.xhttpSettings.extra={xPaddingBytes:"100-300",xmux:{maxConnections:4}}' <<< "$out")
+        yml=$(_outbound_to_mihomo cforigin "$out")
+        [[ $yml == *x-padding-bytes:*100-300* && $yml == *reuse-settings:*max-connections* ]]
+        [[ $yml == *xhttp-opts:* && $yml != *ws-opts:* && $yml == *mode:* ]]
+    """)
+
+
+def test_enc_modes_keep_native_key_shape_and_vision_heartbeat():
+    run_bash(r"""
+        set -e
+        source ./xray_2go.sh
+        st_init; plugin_refresh_runtime; mkdir -p "$WORK_DIR"
+        cat > "$XRAY_BIN" <<'SH'
+#!/bin/bash
+[ "$1" = vlessenc ] || exit 1
+echo call >> "$HOME/vlessenc-calls"
+echo 'Authentication: ML-KEM-768, Post-Quantum'
+printf '"decryption": "testprefix.native.600s.%086d"\n' 1
+printf '"encryption": "testprefix.native.0rtt.%01579d"\n' 2
+echo 'Authentication: X25519, not Post-Quantum'
+printf '"decryption": "testprefix.native.600s.%043d"\n' 3
+printf '"encryption": "testprefix.native.0rtt.%043d"\n' 4
+SH
+        chmod +x "$XRAY_BIN"; mkdir -p "$HOME"; : >"$HOME/vlessenc-calls"
+        for auth in mlkem768 x25519; do
+            for mode in native random xorpub; do
+                st_set '.argo.enabled=true|.argo.enc={enabled:true,pending:true,auth:$auth,mode:$mode,vision:false}|.argo.protocol="ws"|.argo.domain="demo.example.org"' --arg auth "$auth" --arg mode "$mode"
+                _enc_prepare
+                pair=$(st_get '.argo.enc|tojson')
+                jq -e "$_ENC_CHECK" <<< "$pair" >/dev/null
+                [[ $(jq -r '.mode' <<< "$pair") == "$mode" ]]
+                if [[ $auth == mlkem768 ]]; then
+                    [[ $(jq -r '.decryption|split(".")[3]|length' <<< "$pair") == 86 ]]
+                    [[ $(jq -r '.encryption|split(".")[3]|length' <<< "$pair") == 1579 ]]
+                else
+                    [[ $(jq -r '.decryption|split(".")[3]|length' <<< "$pair") == 43 ]]
+                    [[ $(jq -r '.encryption|split(".")[3]|length' <<< "$pair") == 43 ]]
+                fi
+            done
+        done
+        [[ $(wc -l < "$HOME/vlessenc-calls") == 6 ]]
+        for m in argo cforigin; do
+            st_set '.[$m].enabled=true|.[$m].protocol="ws"|.[$m].domain="demo.example.org"|.[$m].origin_tls=false|.[$m].heartbeat=45|.[$m].enc={enabled:true,auth:"x25519",mode:"random",vision:false,decryption:("test.random.600s."+("a"*43)),encryption:("test.random.0rtt."+("b"*43))}' --arg m "$m"
+            inbound=$(plugin_call "$m" inbound)
+            jq -e '.heartbeatPeriod == 45' <<< "$(jq -c '.streamSettings.wsSettings' <<< "$inbound")"
+            jq -e '.settings.clients[0].flow == null' <<< "$inbound"
+            outbound=$(_enc_outbound "$m")
+            jq -e '.settings.vnext[0].users[0].flow == null' <<< "$outbound"
+            st_set '.[$m].enc.vision=true' --arg m "$m"
+            inbound=$(plugin_call "$m" inbound)
+            jq -e '.settings.clients[0].flow == "xtls-rprx-vision"' <<< "$inbound"
+            st_set '.[$m].enc.enabled=false|.[$m].heartbeat=0' --arg m "$m"
+            inbound=$(plugin_call "$m" inbound)
+            jq -e '.streamSettings.wsSettings.heartbeatPeriod == null' <<< "$inbound"
+        done
+        st_set '.argo.enabled=true|.argo.edge_tls=true|.argo.edge_dual=true|.argo.enc.enabled=false'
+        if _workpage_ready argo; then exit 7; fi
+    """)
+
+
+def test_workpage_control_invalid_inputs_preserve_state_and_defaults():
+    run_bash(r"""
+        set -e
+        source ./xray_2go.sh
+        st_init; plugin_refresh_runtime
+        prompt(){ IFS= read -r "$2"; }
+        for m in argo cforigin; do
+            st_set '.[$m].enabled=true|.[$m].edge_dual=false|.[$m].enc={enabled:true,mode:"native",vision:true}' --arg m "$m"
+            _workpage_edit "$m" g
+            [[ $(st_get '.[$m].http_port' --arg m "$m") == 80 ]]
+            [[ $(st_get '.[$m].https_port' --arg m "$m") == 443 ]]
+            _workpage_edit "$m" f <<< n
+            [[ $(st_get '.[$m].enc.vision' --arg m "$m") == false ]]
+            _workpage_edit "$m" f <<< y
+            [[ $(st_get '.[$m].enc.vision' --arg m "$m") == true ]]
+            _workpage_edit "$m" m <<< xorpub
+            [[ $(st_get '.[$m].enc.mode' --arg m "$m") == xorpub ]]
+            _workpage_edit "$m" w <<< 0
+            [[ $(st_get '.[$m].heartbeat' --arg m "$m") == 0 ]]
+            for key_value in 'm invalid' 'f maybe' 'w -1' 'w 3601' 'w nope'; do
+                read -r key value <<< "$key_value"
+                before=$_G_STATE
+                _workpage_edit "$m" "$key" <<< "$value" || :
+                [[ $_G_STATE == "$before" ]]
+            done
+        done
+    """)
+
+
+def test_doctor_checks_http_redirect_without_following_or_leaking_url():
+    run_bash(r"""
+        set -e
+        source ./xray_2go.sh
+        st_init
+        st_set '.cforigin.edge_dual=true|.cforigin.http_port=8080|.cforigin.domain="demo.example.org"'
+        curl(){
+            [[ "$1" == -q && $* == *http://demo.example.org:8080/* && $* != *--location* && $* != *" -L "* ]] || return 90
+            printf '%s' "$response"
+        }
+        response='301 https://demo.example.org/private/path?secret=redact'
+        rc=0; output=$(_doctor_edge_http cforigin) || rc=$?
+        [[ $rc == 1 && $output == *HTTPS* && $output != *private* && $output != *secret* ]]
+        response='403 '
+        rc=0; _doctor_edge_http cforigin || rc=$?
+        [[ $rc == 2 ]]
+        response='200 '
+        _doctor_edge_http cforigin
+    """)
+
+
+def test_mihomo_yaml_is_available_from_node_export_menu():
+    run_bash(r"""
+        set -e
+        source ./xray_2go.sh
+        st_init; mkdir -p "$WORK_DIR"
+        _menu_node_health(){ :; }
+        prompt(){ IFS= read -r "$2"; }
+        _pause(){ :; }
+        _node_names=(CF-Origin-WS)
+        _node_links=(vless://fixture)
+        _node_kinds=(direct)
+        _node_outbounds=('{"protocol":"vless","settings":{"vnext":[{"address":"cf.example.org","port":443,"users":[{"id":"11111111-2222-4333-8444-555555555555","encryption":"x25519.random.0rtt.fixture"}]}]},"streamSettings":{"network":"ws","security":"tls","tlsSettings":{"serverName":"example.org","fingerprint":"chrome"},"wsSettings":{"path":"/ws","host":"ws.example.org"}}}')
+        _menu_node_formats 0 <<< $'3\n0' >"$WORK_DIR/yaml"
+        grep -q 'Mihomo YAML' "$WORK_DIR/yaml"
+        grep -q 'ws-opts:' "$WORK_DIR/yaml"
+        grep -q 'Host: "ws.example.org"' "$WORK_DIR/yaml"
+    """)
+
+
+def test_edge_dual_menu_and_bulk():
+    run_bash(r"""
+        set -e
+        source ./xray_2go.sh
+        st_init; plugin_refresh_runtime
+        prompt(){ IFS= read -r "$2"; }
+        _menu_node_health(){ :; }
+        _menu_node_formats(){
+            [[ ${#_node_names[@]} == 2 && ${_node_names[0]} != "${_node_names[1]}" ]] || return 2
+            local i
+            for i in 0 1; do
+                local out=${_node_outbounds[i]}
+                yaml=$(_outbound_to_mihomo "${_node_names[i]}" "$out") || return 3
+                [[ $yaml == *proxies:* && $yaml == *test.random.0rtt.* && $yaml != *600s* && $yaml != *flow:* ]] || return 4
+                [[ $(jq -r '.settings.vnext[0].port' <<<"$out") == "${ports[i]}" ]] || return 5
+                [[ ${_node_links[i]} == *":${ports[i]}?"* && ${_node_links[i]} == *"security=${sec[i]}"* ]] || return 6
+            done
+            echo ok >"$WORK_DIR/seen-$m-$net"
+        }
+        ports=(8443 8080); sec=(tls none)
+        for m in argo cforigin; do
+            _PLUGIN_REGISTRY=("$m")
+            st_set '.[$m].enabled=true|.[$m].domain="demo.example.org"|.[$m].edge_tls=false|.[$m].edge_port=8080|.[$m].enc={enabled:true,auth:"x25519",mode:"random",vision:false,decryption:("test.random.600s."+("a"*43)),encryption:("test.random.0rtt."+("b"*43))}' --arg m "$m"
+            _workpage_edit "$m" g
+            [[ $(st_get '.[$m].http_port' --arg m "$m") == 8080 ]]
+            key=6; if [[ $m == cforigin ]]; then key=4; fi
+            _workpage_edit "$m" "$key" <<< $'8080\n8443'
+            for net in ws xhttp; do
+                st_set '.[$m].protocol=$n' --arg m "$m" --arg n "$net"
+                before=$_G_STATE
+                links=$(plugin_collect_links "$m")
+                [[ $links == "$(plugin_collect_links)" && $(wc -l <<<"$links") == 2 ]]
+                [[ $links != *flow=* && $links != *600s* && $links == *type=$net* ]]
+                _menu_nodes "$m" <<< $'1\n0' >/dev/null
+                test -s "$WORK_DIR/seen-$m-$net"
+                [[ $_G_STATE == "$before" ]]
+            done
+        done
+    """, timeout=50)
+
+
+def test_edge_preserve_rotation_and_defaults():
+    run_bash(r"""
+        set -e
+        source ./xray_2go.sh
+        st_init; plugin_refresh_runtime
+        prompt(){ IFS= read -r "$2"; }
+        _workpage(){ :; }
+        _quick_deploy vltcp
+        jq -e '.vltcp.enc.enabled and (.vltcp.enc.auth!="x25519") and .vltcp.enc.vision!=false' <<<"$_G_STATE" >/dev/null
+        _quick_deploy argo
+        _workpage_edit argo r <<< y
+        jq -e '.argo.enc|.vision==false and .mode=="random" and .pending' <<<"$_G_STATE" >/dev/null
+        _enc_generate(){ jq -nc --arg m "$2" '{auth:"x25519",mode:$m,enabled:true,decryption:("test."+$m+".600s."+("a"*43)),encryption:("test."+$m+".0rtt."+("b"*43))}'; }
+        _enc_prepare
+        jq -e '.argo.enc|.vision==false and .mode=="random" and (has("pending")|not)' <<<"$_G_STATE" >/dev/null
+        before=$_G_STATE
+        _workpage_edit argo g
+        [[ $(_workpage_scope argo "$before") == client ]]
+        st_set '.ff.enabled=true|.ff.protocol="ws"'
+        _workpage_edit ff w <<< 25
+        plugin_call ff inbound | jq -e '.streamSettings.wsSettings.heartbeatPeriod==25' >/dev/null
+    """)
+
+
+def test_workpage_global_summary_and_single_http_probe():
+    run_bash(r"""
+        set -e
+        source ./xray_2go.sh
+        st_init
+        clear(){ :; }
+        page=$(install_plan_render_summary)
+        [[ $page == *"[3]"* && $page == *"Reality"* && $page != *"进入 Argo 配置页"* ]]
+        [[ $(grep -c Reality <<<"$page") == 1 ]]
+        st_set '.argo.mode="temporary"|.argo.edge_tls=false|.argo.edge_port=8080'
+        _argo_domain(){ echo demo.trycloudflare.com; }
+        curl(){ [[ "$*" == *http://demo.trycloudflare.com:8080/* ]] || return 90;echo "308 HTTPS://example.org/secret"; }
+        rc=0; reply=$(_doctor_edge_http argo) || rc=$?
+        [[ $rc == 1 && $reply != *secret* ]]
+    """)
+
+
+def test_workpage_restore_rejects_dual_without_current_enc():
+    run_bash(r"""
+        set -e
+        source ./xray_2go.sh
+        st_init; plugin_refresh_runtime
+        st_set '.argo.enabled=false | .cforigin += {enabled:true,domain:"demo.example.org",
+            origin_tls:false,edge_dual:true,enc:{enabled:true}}'
+        st_persist; _backup_local
+        st_set '.cforigin.edge_dual=false | .cforigin.enc.enabled=false'
+        st_persist; before=$_G_STATE
+        if _restore_local_read; then exit 8; fi
+        [[ $_G_STATE == "$before" ]]
+        st_set '.cforigin.edge_dual=true'
+        if config_synthesize >/dev/null; then exit 9; fi
+    """)
+
+
+def test_workpage_restore_missing_edge_fields():
+    run_bash(r"""
+        set -e
+        source ./xray_2go.sh
+        st_init; mkdir -p "$WORK_DIR"
+        st_set '.cforigin.heartbeat=20|.argo.edge_port=443'
+        st_persist; _backup_local
+        st_set '.argo += {edge_dual:true,http_port:8080,https_port:8443,heartbeat:50,
+            edge_port:8080,edge_tls:false,enc:{enabled:true}} |
+            .cforigin.heartbeat=0 | .ff.heartbeat=60'
+        st_persist; _restore_local_read
+        jq -e '.argo.edge_dual==null and .argo.heartbeat==null and .ff.heartbeat==null and
+            .argo.http_port==null and .argo.https_port==null and .argo.edge_tls==null and
+            .argo.edge_port==443 and .argo.enc.enabled and .cforigin.heartbeat==20' <<< "$_G_STATE"
+    """)
+
+
+def test_workpage_reality_key_reset_confirmation():
+    run_bash(r"""
+        set -e
+        source ./xray_2go.sh
+        st_init
+        _manage_module_entry_check(){ :; }
+        prompt(){ IFS= read -r "$2"; }
+        _workpage_render(){ :; }
+        count=0
+        module_reality_regenerate_keys(){ count=$((count+1)); }
+        _workpage reality runtime <<< $'k\n\n0'
+        [[ $count == 0 ]]
+        _workpage reality runtime <<< $'!\nk\nn\n0'
+        [[ $count == 0 ]]
+        _workpage reality runtime <<< $'k\ny\n0'
+        [[ $count == 1 ]]
+    """)
+
+
+def test_workpage_single_port_scheme_and_legacy_doctor():
+    run_bash(r"""
+        set -e
+        source ./xray_2go.sh
+        st_init
+        prompt(){ IFS= read -r "$2"; }
+        st_set '.argo.mode="fixed"|.argo.domain="demo.example.org"|.cfip="demo.example.org"|
+            .cfport="8080"|.argo.edge_tls=false|.argo.enc.enabled=true'
+        curl(){ [[ $* == *http://demo.example.org:8080/* ]] || return 90; printf '308 https://demo.example.org/'; }
+        rc=0; _doctor_edge_http argo || rc=$?
+        [[ $rc == 1 ]]
+        for m in argo cforigin; do
+            key=4; port=6
+            if [[ $m == cforigin ]]; then key=6; port=4; fi
+            st_set '.argo.mode="temporary"|.[$m] += {enabled:true,domain:"demo.example.org",
+                edge_port:8443,edge_tls:true,enc:{enabled:true}}' --arg m "$m"
+            before=$_G_STATE
+            if _workpage_edit "$m" "$port" <<< 8080; then exit 4; fi
+            [[ $_G_STATE == "$before" ]]
+            _workpage_edit "$m" "$key" <<< 8080
+            jq -e --arg m "$m" '.[$m].edge_tls==false and .[$m].edge_port==8080' <<< "$_G_STATE"
+            _workpage_ready "$m"
+            before=$_G_STATE
+            if _workpage_edit "$m" "$key" <<< 80; then exit 5; fi
+            [[ $_G_STATE == "$before" ]]
+            st_set '.[$m].edge_port=8443' --arg m "$m"
+            if _workpage_ready "$m"; then exit 6; fi
+        done
+    """)
+
+
+def test_workpage_ui_compact_all_modules_and_groups():
+    output = run_bash(r"""
+        set -e
+        source ./xray_2go.sh
+        st_init; plugin_refresh_runtime
+        export NO_COLOR=1
+        st_set '.argo.domain="longlonglonglonglonglong.example.org"|.argo.enc.enabled=true|.argo.edge_dual=true'
+        for COLUMNS in 24 30 39 40 60; do
+            echo "WIDTH=$COLUMNS"
+            for m in argo ff reality vltcp vlquic cforigin socks http ss2022; do
+                _workpage_render "$m" runtime '*' 1 1
+            done
+        done
+    """, timeout=40)
+    for page in output.split('WIDTH=')[1:]:
+        cols, body = page.split('\n', 1)
+        assert all(_workpage_ui_width(line) <= int(cols) for line in _workpage_ui_lines(body))
+        assert body.count('[d]') == 9 and body.count('[u]') == 9
+        assert '加密设置' in body and '连接设置' in body and 'WebSocket' in body
+        assert 'ENC 已开启' not in body
 
 
 def main():
