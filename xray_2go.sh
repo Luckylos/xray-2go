@@ -625,7 +625,7 @@ readonly _STATE_DEFAULT='{
   "uuid": "",
   "ports": {
     "argo":    18888,
-    "ff":      8080,
+    "ff":      80,
     "reality": 443,
     "vltcp":   1234,
     "vlquic":  443,

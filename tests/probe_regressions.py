@@ -4494,12 +4494,41 @@ def test_protocol_links_and_udp_port_input_consistency():
 
 def test_state_schema_and_plugin_permission_hardening():
     out = run_bash(r'''
+        set -e
         source ./xray_2go.sh
         _G_STATE='{"argo":{"port":"bad"}}'
-        _st_normalize_schema && jq -e '.ports == {"argo":18888,"ff":8080,"reality":443,"vltcp":1234,"vlquic":443,"cforigin":28888,"socks":1080,"http":1081,"ss2022":8388}' <<< "$_G_STATE"
+        _st_normalize_schema && jq -e '.ports == {"argo":18888,"ff":80,"reality":443,"vltcp":1234,"vlquic":443,"cforigin":28888,"socks":1080,"http":1081,"ss2022":8388}' <<< "$_G_STATE"
+        _G_STATE='{"ports":{"ff":8080}}'
+        _st_normalize_schema && [[ $(port_of ff) == 8080 ]]
     ''')
     assert_true('_plugin_path_safe()' in TEXT and 'stat -c' in TEXT and '_plugin_path_safe "${PLUGIN_DIR}"' in TEXT, "plugin loader must enforce ownership/mode before source")
     assert_true('legacy 端口字段非法' in out, "legacy port migration must validate bad values explicitly")
+
+
+def test_freeflow_default_port_covers_notls_and_camouflage_modes():
+    out = run_bash(r'''
+        set -e
+        source ./xray_2go.sh
+        st_init
+        plugin_refresh_runtime
+        [[ $(port_of ff) == 80 ]]
+        st_set '.ff.enabled=true'
+        for proto in ws httpupgrade xhttp tcphttp; do
+            st_set '.ff.protocol=$p | .ff.path="/freeflow" | .ff.host="free.example"' --arg p "$proto"
+            inbound=$(_plg_ff_inbound)
+            [[ $(jq -r '.port' <<< "$inbound") == 80 ]]
+            jq -e '.streamSettings.security == null' <<< "$inbound" >/dev/null
+            printf '%s=80\n' "$proto"
+        done
+        _G_STATE='{"ports":{"ff":8080},"ff":{"enabled":true,"protocol":"tcphttp","host":"free.example"}}'
+        _st_normalize_schema
+        [[ $(port_of ff) == 8080 ]]
+        [[ $(jq -r '.port' <<< "$(_plg_ff_inbound)") == 8080 ]]
+        printf 'existing=8080\n'
+    ''')
+    for mode in ('ws', 'httpupgrade', 'xhttp', 'tcphttp'):
+        assert_true(f'{mode}=80' in out, out)
+    assert_true('existing=8080' in out, out)
 
 
 def test_commit_helpers_fail_closed_on_firewall_reconcile():
