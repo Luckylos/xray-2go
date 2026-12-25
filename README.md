@@ -273,7 +273,7 @@ FreeFlow 在“传输方式”选择 XHTTP 后进入“高级设置”，直连 
 
 手动导入或复用证书时，脚本会按需准备 OpenSSL。只读诊断不会安装工具。使用 TLS 回源时，脚本会检查证书覆盖的域名、有效期和私钥配对，支持 Cloudflare Origin CA。更换域名时，如果现有证书不覆盖新域名，请从 CF Origin 工作台的“回源证书” 导入或签发证书，与域名一同保存。
 
-在 CF Origin 工作台将“传输方式”设为 XHTTP，再选“高级设置”。高级部署计划和已安装的工作台都提供该入口，页面会显示当前模式、Padding、XMUX 和 Edge HTTP/3 状态。按 `5` 逐项设置常用参数，输入 `-` 恢复该项默认值。分享链接和客户端出站 JSON 可从首页 `1` 选择 CF Origin 节点后导出。默认传输模式为 `auto`。
+在 CF Origin 工作台将“传输方式”设为 XHTTP，再选“高级设置”。高级部署计划和已安装的工作台都提供该入口，页面会显示当前模式、Padding、XMUX 和 Edge HTTP/3 状态。按 `5` 逐项设置常用参数，输入 `-` 恢复该项默认值。从首页 `1` 进入“查看节点”时会直接显示分享 URI；选择节点后可查看 Xray 出站 JSON 或 Mihomo YAML。默认传输模式为 `auto`。
 
 按 `2` 查看当前高级 Extra JSON，可直接粘贴下面的单行示例。其中 `server` 设置入站 Padding，`client` 设置客户端 XMUX，省略 `mode` 时沿用当前模式。
 
@@ -281,7 +281,7 @@ FreeFlow 在“传输方式”选择 XHTTP 后进入“高级设置”，直连 
 {"server":{"xPaddingBytes":"128-768"},"client":{"xmux":{"maxConnections":4}}}
 ```
 
-分享链接和出站 JSON 使用指定入口地址（默认 CF Origin 域名）及 Cloudflare 客户端入口端口。高级设置中的 `3` 可切换实验性的 Edge HTTP/3，启用后导出会把 HTTP/3 标记和自定义 Extra 合并。Argo 的 `split` 分离配置用于 Cloudflare Tunnel 模式。
+分享链接和出站 JSON 使用指定入口地址（默认 CF Origin 域名）。VLESS 客户端节点固定显示 HTTPS `443` 与 HTTP `80`；未启用 VLESS Encryption 时，交互查看会先警告 HTTP 是明文 VLESS，非交互导出只生成 HTTPS。高级设置中的 `3` 可切换实验性的 Edge HTTP/3，启用后导出会把 HTTP/3 标记和自定义 Extra 合并。Argo 的 `split` 分离配置用于 Cloudflare Tunnel 模式。
 
 ## 安装后的主要路径
 

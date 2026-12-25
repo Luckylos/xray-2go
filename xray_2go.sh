@@ -1026,7 +1026,6 @@ _edge_single_port_valid() {
 
 _edge_toggle_tls() {
     local _id=$1 _port _next=HTTP _tls=false _default=80
-    _edge_dual "$_id" && { log_warn '双入口已包含 HTTP 和 HTTPS，选择“节点导出”可改为单入口'; return 1; }
     if [ "$(st_get '.[$m].edge_tls' --arg m "$_id")" = false ]; then
         _next=HTTPS; _tls=true; _default=443
     fi
@@ -1835,6 +1834,17 @@ _edge_dual() {
         jq -e --arg m "$1" '.[$m].edge_dual==true' <<< "$_G_STATE" >/dev/null
 }
 
+_edge_nodes_supported() {
+    local _m=$1 _net
+    case "$_m" in
+        argo) [ "$(st_get '.argo.auth_protocol')" = vless ] || return 1 ;;
+        cforigin) ;;
+        *) return 1 ;;
+    esac
+    _net=$(st_get '.[$m].protocol' --arg m "$_m") || return 1
+    [ "$_net" = ws ] || [ "$_net" = xhttp ]
+}
+
 _edge_ports_valid() {
     cf_edge_port_valid "$1" HTTP && cf_edge_port_valid "$2" HTTPS
 }
@@ -1883,31 +1893,46 @@ _edge_edit_ports() {
 
 # 同一次导出只解析一次临时域名。局部状态不改变单入口偏好。
 _edge_nodes() {
-    local _m=$1 _G_STATE="$_G_STATE" _net _http _https _tls _plain _label _out _link _format
-    _enc_enabled "$_m" || return 1
-    _http=$(st_get '.[$m].http_port // 80' --arg m "$_m")
-    _https=$(st_get '.[$m].https_port // 443' --arg m "$_m")
-    _edge_ports_valid "$_http" "$_https" || return 1
+    local _m=$1 _G_STATE="$_G_STATE" _net _https_out _http_out _label _out _link _format _choice _index
+    _edge_nodes_supported "$_m" || return 1
+    # 客户端入口固定展示 HTTPS:443 和 HTTP:80，不读取旧的双入口端口。
+    local _http=80 _https=443
     st_set '.[$m].edge_tls=true|.[$m].edge_port=$p' --arg m "$_m" --argjson p "$_https" || return 1
     _net=$(st_get '.[$m].protocol' --arg m "$_m")
     case "$_net" in
-        ws) _tls=$(_enc_outbound "$_m") && _format=_enc_link_from_outbound || return 1 ;;
-        xhttp) _tls=$("_${_m}_xhttp_export_json" normal) && _format=_xhttp_link_from_outbound || return 1 ;;
+        ws) _https_out=$( _enc_outbound "$_m" ) && _format=_enc_link_from_outbound || return 1 ;;
+        xhttp) _https_out=$("_${_m}_xhttp_export_json" normal) && _format=_xhttp_link_from_outbound || return 1 ;;
         *) return 1 ;;
     esac
-    _plain=$(jq -e --argjson port "$_http" '.settings.vnext[0].port=$port |
-        .streamSettings.security="none" | del(.streamSettings.tlsSettings)' <<< "$_tls") || return 1
-    local -a _labels=("HTTPS-$_https" "HTTP-$_http") _outputs=("$_tls" "$_plain") _uris=()
+    local -a _labels=("HTTPS-$_https") _outputs=("$_https_out") _uris=()
+    if _enc_enabled "$_m"; then
+        _http_out=$(jq -e --argjson port "$_http" '.settings.vnext[0].port=$port |
+            .streamSettings.security="none" | del(.streamSettings.tlsSettings)' <<< "$_https_out") || return 1
+        _labels+=("HTTP-$_http")
+        _outputs+=("$_http_out")
+    elif [ "${2:-}" = menu ]; then
+        prompt 'HTTP 节点是未加密的明文 VLESS，仍生成 HTTP:80 节点？(y/N): ' _choice || _choice=''
+        if [[ $_choice = [yY] ]]; then
+            _http_out=$(jq -e --argjson port "$_http" '.settings.vnext[0].port=$port |
+                .streamSettings.security="none" | del(.streamSettings.tlsSettings)' <<< "$_https_out") || return 1
+            _labels+=("HTTP-$_http")
+            _outputs+=("$_http_out")
+        fi
+    else
+        log_warn 'VLESS Encryption 未启用，HTTP 节点是未加密的明文 VLESS；非交互导出仅生成 HTTPS:443'
+    fi
     for _out in "${_outputs[@]}"; do
         _link=$("$_format" "$_m" "$_out" | plugin_filter_links "$_m") && [ -n "$_link" ] || return 1
         _uris+=("$_link-${_labels[${#_uris[@]}]}")
     done
     if [ "${2:-}" = menu ]; then
         _label="$(module_label "$_m") · ${_net^^}"
-        _node_names+=("$_label · ${_labels[0]}" "$_label · ${_labels[1]}")
-        _node_outbounds+=("${_outputs[@]}")
-        _node_links+=("${_uris[@]}")
-        _node_kinds+=(direct direct)
+        for _index in "${!_labels[@]}"; do
+            _node_names+=("$_label · ${_labels[_index]}")
+            _node_outbounds+=("${_outputs[_index]}")
+            _node_links+=("${_uris[_index]}")
+            _node_kinds+=(direct)
+        done
     else
         printf '%s\n' "${_uris[@]}"
     fi
@@ -1915,7 +1940,7 @@ _edge_nodes() {
 
 _plugin_collect_module_links() {
     local _links
-    if _edge_dual "$1"; then
+    if _edge_nodes_supported "$1"; then
         plugin_call "$1" enabled || return 0
         _edge_nodes "$1"
     else
@@ -8860,7 +8885,7 @@ _menu_render() {
         printf '  %s  %s\n' "$(module_label "${_module}")" "${_summary}"
     done
     printf '\n'
-    _menu_print_action 1 '查看与导出节点'
+    _menu_print_action 1 '查看节点'
     _menu_print_action 2 '管理入站'
     _menu_print_action 3 '维护'
     _menu_print_action 0 '退出'
@@ -9022,32 +9047,28 @@ _menu_node_health() {
 }
 
 _menu_node_formats() {
-    local _node="$1" _choice _formats=2
-    local _kind="${_node_kinds[_node]}" _outbound="${_node_outbounds[_node]}"
+    local _node="$1" _choice _kind _outbound
+    _kind="${_node_kinds[_node]}"
+    _outbound="${_node_outbounds[_node]}"
     if [ "${_kind}" = link ]; then
-        _menu_node_health
-        _print_link "${_node_links[_node]}"
         _pause
         return 0
     fi
-    _formats=3
     while true; do
         log_title "${_node_names[_node]}"
         _menu_node_health
-        _menu_print_action 1 '分享链接'
-        _menu_print_action 2 'Xray 出站 JSON'
+        _menu_print_action 1 'Xray 出站 JSON'
         if [ "${_kind}" = split ]; then
-            _menu_print_action 3 'Mihomo provider'
+            _menu_print_action 2 'Mihomo provider'
         else
-            _menu_print_action 3 'Mihomo YAML'
+            _menu_print_action 2 'Mihomo YAML'
         fi
         _menu_print_back
-        prompt "选择格式 (0-${_formats}): " _choice || return 0
+        prompt '选择格式 (0-2): ' _choice || return 0
         case "${_choice}" in
             0) return 0 ;;
-            1) _print_link "${_node_links[_node]}" ;;
-            2) printf '%s\n' "${_outbound}" ;;
-            3) if [ "${_kind}" = split ]; then
+            1) printf '%s\n' "${_outbound}" ;;
+            2) if [ "${_kind}" = split ]; then
                    _argo_xhttp_mihomo_warn_differences "${_outbound}" || log_warn '无法检查 Mihomo 下行覆盖差异'
                    _argo_xhttp_export_mihomo "${_outbound}" || log_error '无法生成 Mihomo provider'
                else
@@ -9070,8 +9091,21 @@ _menu_nodes_inner() {
     for _module in "${_candidates[@]}"; do
         [ -z "${_filter}" ] || [ "${_module}" = "${_filter}" ] || continue
         plugin_call "${_module}" enabled || continue
-        if _edge_dual "$_module"; then
+        if _edge_nodes_supported "$_module"; then
             _edge_nodes "$_module" menu || _unavailable+=("$(module_label "$_module")")
+            if [ "$_module" = argo ] && [ "$(st_get '.argo.protocol')" = xhttp ] && _argo_xhttp_split_active; then
+                _name=Argo-XHTTP-Split
+                if _outbound=$(_argo_xhttp_export_json split 2>/dev/null) &&
+                   _link=$(_xhttp_link_from_outbound argo "$_outbound") &&
+                   _link=$(plugin_filter_links argo <<< "$_link") && [ -n "$_link" ]; then
+                    _node_names+=("$_name")
+                    _node_links+=("$_link")
+                    _node_outbounds+=("$_outbound")
+                    _node_kinds+=(split)
+                else
+                    log_warn 'Argo XHTTP 分离节点暂不可导出，请检查域名、Reality 公钥和公网地址'
+                fi
+            fi
             continue
         fi
         _kinds=()
@@ -9147,20 +9181,19 @@ _menu_nodes_inner() {
         _pause
         return 0
     fi
+    log_title '节点链接'
+    _menu_node_health
+    for _link in "${_node_links[@]}"; do _print_link "${_link}"; done
     if [ "${_total}" -eq 1 ]; then _menu_node_formats 0; return; fi
     while true; do
-        log_title '查看与导出节点'
+        log_title '节点高级格式'
         _menu_node_health
         for _index in "${!_node_names[@]}"; do
             _menu_print_action "$((_index + 1))" "${_node_names[_index]} · ${_node_links[_index]%%://*} · 已启用"
         done
-        _menu_print_action "$((_total + 1))" '全部分享链接'
         _menu_print_back
-        prompt '选择节点: ' _choice || return 0
-        if [ "${_choice}" = 0 ]; then return 0; fi
-        if [ "${_choice}" = "$((_total + 1))" ]; then
-            for _link in "${_node_links[@]}"; do _print_link "${_link}"; done
-            _pause
+        prompt '选择节点 (0 返回): ' _choice || return 0
+        if [ "${_choice}" = 0 ]; then return 0
         elif _menu_index_valid "${_choice}" "${_total}"; then
             _menu_node_formats "$((_choice - 1))"
         else
@@ -9806,7 +9839,7 @@ install_execute_current_plan() {
     log_ok "══ 安装完成，服务已启动 ══"
     if is_standalone; then log_info "沙盒重启后请重新运行脚本，从维护菜单启动服务。"; fi
     if [ "${_MENU_HIDE_LINKS:-0}" -eq 1 ]; then
-        log_info '在首页选择「查看与导出节点」获取客户端配置。'
+        log_info '在首页选择「查看节点」获取客户端配置。'
         cforigin_print_cloudflare_hint
         return 0
     fi
@@ -10563,12 +10596,13 @@ _workpage_ui_table() {
 
 # 配置行：[类型, 显示编号, 字段, 当前值, 编辑动作]。维护键不参与编号。
 _workpage_rows() {
-    local _id=$1 _mode=$2 _dirty=$3 _notice=${4:-}
+    local _id=${1:-} _mode=${2:-} _dirty=${3:-} _notice=${4:-}
     jq --arg m "$_id" --arg mode "$_mode" --arg dirty "$_dirty" \
         --arg heading "$(module_label "$_id")" --arg notice "$_notice" "$_EDGE_PORT"'
         def yn: if . then "开" else "关" end;
         def shown($fallback): if .==null or .=="" then $fallback else tostring end;
         . as $root | .[$m] as $v | .ports[$m] as $p |
+        ($m=="cforigin" or ($m=="argo" and $v.auth_protocol=="vless")) as $fixed_edge |
         ($v.enc.enabled | yn) as $e |
         (if $v.protocol=="ws" then "WebSocket" elif $v.protocol=="xhttp" then "XHTTP"
          else $v.protocol end) as $transport |
@@ -10579,7 +10613,11 @@ _workpage_rows() {
         (if $notice!="" then ["notice",$notice] else empty end),
         (if $m=="http" then ["warn","HTTP 代理为明文 TCP 协议，请限制监听与访问范围"]
          elif $m=="vltcp" and ($v.enc.enabled|not) then ["warn","当前未加密，请仅在受信网络中使用"]
-         elif ($m=="argo" or $m=="cforigin") and ($v.edge_tls==false or $v.edge_dual==true) then
+         elif $fixed_edge then
+            ["warn","HTTP 明文入口暴露 Host 和路径，请检查 HTTPS 重定向"],
+            (if $v.enc.enabled then empty else
+                ["warn","未启用 VLESS 加密，HTTP 节点是明文 VLESS，需确认后生成"] end)
+         elif $m=="argo" and $v.edge_tls==false then
             ["warn","明文入口暴露 Host 和路径，请检查 HTTPS 重定向"]
          else empty end),
         (if $m=="argo" and $v.mode=="temporary" then
@@ -10606,12 +10644,9 @@ _workpage_rows() {
              else ["row","4","用户名",$v.user], ["row","5","密码","隐藏 · 选择此项修改"] end)
          end),
         (if $m=="argo" or $m=="cforigin" then
-            (if $v.enc.enabled or $v.edge_dual then ["row","g","节点导出",if $v.edge_dual==true then "HTTPS + HTTP" elif $v.edge_tls==false then "仅 HTTP" else "仅 HTTPS" end] else empty end),
-            (if $v.edge_dual!=true then
-                ["row",if $m=="argo" then "4" else "6" end,"客户端 TLS",($v.edge_tls!=false|yn)] else empty end),
-            ["row",if $m=="argo" then "6" else "4" end,"入口端口",
-                if $v.edge_dual==true then "HTTP \($v.http_port // 80) · HTTPS \($v.https_port // 443)"
-                else edge_port($m) end],
+            (if $fixed_edge then ["row","-","节点入口","HTTP 80 · HTTPS 443"]
+             else ["row","4","客户端 TLS",($v.edge_tls!=false|yn)],
+                  ["row","6","入口端口",edge_port($m)] end),
             (if $m=="cforigin" then ["row","3","回源端口",$p], ["row","5","VLESS 加密",$e]
              elif $v.auth_protocol=="vless" then ["row","3","VLESS 加密",$e] else empty end)
          else empty end),
@@ -10703,15 +10738,12 @@ _workpage_edit() {
             st_set '.[$m].protocol=$n' --arg m "$_id" --arg n "$_value" ;;
         cforigin:2) install_plan_cforigin_update_domain ;;
         cforigin:3) install_plan_cforigin_update_origin_port ;;
-        cforigin:4|argo:6)
-            if _edge_dual "$_id"; then
-                _edge_edit_ports "$_id"
-            elif [ "$_id" = cforigin ]; then
-                install_plan_cforigin_update_edge_port
-            else
-                prompt '入口端口: ' _value && _edge_single_port_valid argo "$_value" &&
-                    st_set '.argo.edge_port=($p|tonumber)' --arg p "$_value"
-            fi ;;
+        cforigin:4|cforigin:6) return 1 ;;
+        argo:4|argo:6)
+            [ "$(st_get '.argo.auth_protocol')" = trojan ] || return 1
+            if [ "$_key" = 4 ]; then _edge_toggle_tls argo; return; fi
+            prompt '入口端口: ' _value && _edge_single_port_valid argo "$_value" &&
+                st_set '.argo.edge_port=($p|tonumber)' --arg p "$_value" ;;
         cforigin:8) install_plan_cforigin_update_path ;;
         cforigin:l) install_plan_cforigin_update_listen ;;
         cforigin:h) install_plan_cforigin_toggle_edge_h3 ;;
@@ -10723,7 +10755,6 @@ _workpage_edit() {
                 val_domain "$_value" >/dev/null 2>&1 || val_listen_addr "$_value" >/dev/null || return 1
                 st_set '.[$m].edge_address=$v' --arg m "$_id" --arg v "$_value"
             fi ;;
-        cforigin:6|argo:4) _edge_toggle_tls "$_id" ;;
         cforigin:5|argo:3|ff:4|reality:4|vltcp:4)
             if _enc_enabled "$_id"; then
                 prompt '关闭 VLESS 加密会使原节点失效，确认？(y/N): ' _value || return 1
@@ -10734,20 +10765,6 @@ _workpage_edit() {
                 st_set 'if .[$m].enc==null then .[$m].enc={pending:true} else . end |
                     .[$m].enc.enabled=true |
                     if $m=="argo" then .argo.path //= ("/"+$p) else . end' --arg m "$_id" --arg p "$_path"
-            fi ;;
-        argo:g|cforigin:g)
-            if [ "$(st_get '.[$m].edge_dual' --arg m "$_id")" = true ]; then
-                st_set '.[$m].edge_dual=false' --arg m "$_id"
-            else
-                _enc_enabled "$_id" || { log_warn '双入口需要先开启 VLESS 加密'; return 1; }
-                local _port _http=80 _https=443
-                _port=$(_edge_port "$_id") || return 1
-                case "$(_edge_scheme "$_port")" in
-                    HTTP) _http=$_port ;;
-                    HTTPS) _https=$_port ;;
-                esac
-                st_set '.[$m] |= (.edge_dual=true | .http_port //= $http | .https_port //= $https)' \
-                    --arg m "$_id" --argjson http "$_http" --argjson https "$_https"
             fi ;;
         *:m)
             _enc_enabled "$_id" || return 1

@@ -6698,7 +6698,7 @@ def test_argo_xhttp_profiles_and_shared_reality_inbound():
             .xhttpSettings.extra.downloadSettings.tlsSettings.serverName == "argo.example.com" and
             .xhttpSettings.extra.downloadSettings.xhttpSettings.extra.xPaddingBytes == "200-500" and
             .xhttpSettings.extra.downloadSettings.xhttpSettings.extra.xmux.maxConnections == 2' >/dev/null
-        links=$(plugin_collect_links argo)
+        links="$(_argo_xhttp_link normal)"$'\n'"$(_argo_xhttp_link split)"
         [[ "$links" == *Argo-XHTTP-Split* && "$links" != *fixture_private_key* ]]
         printf '%s\n' "$links" | python3 -c '
 import json, sys
@@ -6715,6 +6715,8 @@ assert separated["sni"] == ["target.example.com"] and separated["pbk"] == ["fixt
 assert ordinary["security"] == ["tls"] and normal.hostname == "edge.example.com"
 assert json.loads(separated["extra"][0])["downloadSettings"]["port"] == 8443
 '
+        links=$(plugin_collect_links argo)
+        [[ "$links" == *':443?'* && "$links" != *':80?'* && "$links" != *Argo-XHTTP-Split* ]]
         st_set '.reality.sid="abcdef"'
         _argo_xhttp_client_stream split | jq -e '.realitySettings.shortId == "abcdef"' >/dev/null
         _argo_xhttp_set_profile 0 '{"split":{"port":28443}}'
@@ -6941,7 +6943,7 @@ def test_argo_xhttp_editor_and_selected_exports():
         plugin_refresh_runtime
         _PLUGIN_REGISTRY=(argo)
         _print_link() { printf '%s\n' "$1"; }
-        _menu_nodes argo <<< $'1\n1\n0\n2\n1\n2\n3\n0\n0'
+        _menu_nodes argo <<< $'n\n2\n1\n0\n2\n2\n0\n0'
         st_set '.argo.xhttp.split.download.security = "tls" |
             .argo.xhttp.split.download.tlsSettings = {serverName:"down.example.com",alpn:["h2"]}'
         printf 'TLS_DOWN=%s\n' "$(_argo_xhttp_export_mihomo | jq -c .)"
@@ -6952,23 +6954,20 @@ def test_argo_xhttp_editor_and_selected_exports():
                    'Padding 旧版设置', 'REALITY 上行 TCP 28443', 'Argo editor state verified'):
         assert_true(marker in out, f'Missing {marker}: {out}')
     links = [urlsplit(line) for line in out.splitlines() if line.startswith('vless://')]
-    assert [link.fragment for link in links] == ['Argo-XHTTP', 'Argo-XHTTP-Split']
-    normal_extra, split_extra = [json.loads(parse_qs(link.query)['extra'][0]) for link in links]
-    assert 'downloadSettings' not in normal_extra
+    split = next(link for link in links if link.fragment == 'Argo-XHTTP-Split')
+    split_extra = json.loads(parse_qs(split.query)['extra'][0])
     decoder = json.JSONDecoder()
     outbound, _ = decoder.raw_decode(out[out.index('{\n  "protocol": "vless"'):])
     assert outbound['streamSettings']['xhttpSettings']['extra'] == split_extra
     expected_public_key = 'fixture-public'
     assert outbound['streamSettings']['realitySettings']['password'] == expected_public_key
-    assert parse_qs(links[1].query)['pbk'] == [expected_public_key]
-    assert links[1].hostname == '192.0.2.10' and links[1].port == 28443
+    assert parse_qs(split.query)['pbk'] == [expected_public_key]
+    assert split.hostname == '192.0.2.10' and split.port == 28443
     assert split_extra['downloadSettings']['security'] == 'tls'
-    assert parse_qs(links[0].query)['mode'] == ['auto']
-    assert parse_qs(links[1].query)['mode'] == ['stream-up']
+    assert parse_qs(split.query)['mode'] == ['stream-up']
     assert outbound['streamSettings']['xhttpSettings']['mode'] == 'stream-up'
     assert out.count('{\n  "protocol": "vless"') == 1
-    assert 'support-x25519mlkem768' not in parse_qs(links[0].query)
-    assert parse_qs(links[1].query)['support-x25519mlkem768'] == ['true']
+    assert parse_qs(split.query)['support-x25519mlkem768'] == ['true']
     assert 'support-x25519mlkem768' not in json.dumps(outbound)
     provider, _ = decoder.raw_decode(out[out.index('{\n  "proxies": ['):])
     proxy, = provider['proxies']
@@ -7523,7 +7522,7 @@ def test_freeflow_and_direct_h3_xhttp_workbench_profiles():
             printf '%s-in=%s\n' "$m" "$(plugin_call "$m" inbound | jq -ce .)"
             printf '%s-link=%s\n' "$m" "$(plugin_collect_links "$m")"
             _print_link() { printf '%s\n' "$1"; }
-            _menu_nodes "$m" <<< $'1\n2\n0'
+            _menu_nodes "$m" <<< $'1\n1\n0'
             printf '%s-out=%s\n' "$m" "$("_${m}_xhttp_export_json" | jq -ce .)"
             "_${m}_xhttp_set_profile" 0 null
             printf '%s-reset=%s\n' "$m" "$(plugin_collect_links "$m")"
@@ -7650,7 +7649,7 @@ def test_cforigin_xhttp_menu_profiles_and_links():
         _cforigin_xhttp_menu 0 <<< $'2\n'"$rejected"$'\n'"$corrected"$'\n5\n3\n4\n0\n0'
         printf 'H3=%s\n' "$(_plg_cforigin_link)"
         _print_link() { printf '%s\n' "$1"; }
-        _menu_nodes cforigin <<< $'1\n2\n0'
+        _menu_nodes cforigin <<< $'y\n1\n1\n0\n0'
         printf 'OUTBOUND=%s\n' "$(_cforigin_xhttp_export_json | jq -c .)"
         st_set '.cforigin.protocol="ws"'
         printf 'WS=%s\n' "$(_plg_cforigin_link)"
@@ -7661,14 +7660,15 @@ def test_cforigin_xhttp_menu_profiles_and_links():
     ''', timeout=35)
     assert_true('CF Origin generated outputs verified' in out, out)
     assert_true('当前 XHTTP JSON:' in out and 'client.xhttpModeH3' in out, out)
-    exported_link = next(line for line in out.splitlines() if line.startswith('vless://'))
-    assert_true(f'H3={exported_link}' in out, out)
+    assert_true(any(line.startswith('vless://') and ':443?' in line and 'alpn=h3' in line
+                    for line in out.splitlines()), out)
     json_start = '{\n  "protocol": "vless"'
     assert_true(out.count(json_start) == 1, out)
     exported_json, _ = json.JSONDecoder().raw_decode(out[out.index(json_start):])
     assert_true('高级设置（XHTTP）' in out, out)
     values = dict(re.findall(r'^(LEGACY|INBOUND|NORMAL|H3|OUTBOUND|WS|DEFAULT)=(.*)$', out, re.MULTILINE))
-    assert exported_json == json.loads(values['OUTBOUND'])
+    assert exported_json['settings']['vnext'][0]['port'] == 443
+    assert json.loads(values['OUTBOUND'])['settings']['vnext'][0]['port'] == 8443
     legacy = parse_qs(urlsplit(values['LEGACY']).query)
     inbound = json.loads(values['INBOUND'])
     normal_url = urlsplit(values['NORMAL'])
@@ -9997,7 +9997,7 @@ menu <<< $'1\n2\n1\n0\n3\n1\n\n2\n3\n4\n5\n12\n0'
     assert_true('Xray-2go 控制台' in installed and '运行中' in installed, installed)
     for detail in ['argo.example.com', '2001:db8::42', '61107']:
         assert_true(detail in installed, installed)
-    for label in ['1. 查看与导出节点', '2. 管理入站', '3. 维护']:
+    for label in ['1. 查看节点', '2. 管理入站', '3. 维护']:
         assert_true(label in installed and label in unknown, installed + unknown)
     assert_true('状态未知' in unknown and '快速部署' not in unknown, unknown)
     assert_true('nodes' in routes and '无效选项' in routes and '已取消' in routes, routes)
@@ -10030,7 +10030,7 @@ def test_console_argo_exports_keep_split_diagnostics_and_connection_parameters()
             printf '192.0.2.%s' "$count"
         }
         printf 'FORMATS\n'
-        _menu_nodes <<< $'2\n1\n2\n3\n0\n0'
+        _menu_nodes <<< $'n\n2\n1\n2\n0\n0'
         printf '\nLOOKUPS=%s\n' "$(<"$WORK_DIR/lookups")"
     ''')
     missing, formats = result.stdout.split('FORMATS\n', 1)
@@ -10060,14 +10060,14 @@ _plg_vltcp_link() { printf '%s\n' 'vless://demo@direct.example.com:443#Direct'; 
 _pause() { echo feedback; }
 prompt() { printf 'page=%s\n' "$1"; IFS= read -r "$2"; }
 printf '%s\n' MULTIPLE
-_menu_nodes <<< $'2\n2\n3\n0\n0'
+_menu_nodes <<< $'y\n3\n1\n2\n0\n0'
 printf '%s\n' SINGLE
 _PLUGIN_REGISTRY=(vltcp)
 _menu_nodes </dev/null
     ''')
     multiple, single = out.split('SINGLE\n', 1)
     assert_true('当前服务未运行' in multiple and '当前服务未运行' in single, out)
-    assert_true(multiple.index('Argo-XHTTP') < multiple.index('Argo-XHTTP-Split'), multiple)
+    assert_true('Argo · XHTTP' in multiple, multiple)
     assert_true('"address": "203.0.113.9"' in multiple and '"proxies"' in multiple and multiple.count('feedback') == 2, multiple)
     assert_true('page=' not in single and single.count('feedback') == 1 and '#Direct' in single, single)
 
@@ -10081,12 +10081,12 @@ plugin_call() { "_$1_$2"; }
 _print_link() { printf 'export=%s\n' "$1"; }
 _pause() { echo feedback; }
 prompt() { IFS= read -r "$2"; }
-_menu_nodes <<< $'3\n0'
+_menu_nodes <<< $'0'
     ''')
     browse, _, exports = out.partition('export=')
     assert '状态未知' in browse and 'testproto://' not in browse
     assert 'testproto://fixture-first' in exports and 'testproto://fixture-second' in exports
-    assert exports.count('feedback') == 1
+    assert exports.count('feedback') == 0
 
 
 def test_console_cert_retry_keeps_draft_and_confirms_before_apply():
@@ -10244,18 +10244,19 @@ menu
 _PLUGIN_REGISTRY=(vltcp)
 menu
         ''', [
-            ('输入编号 (0-3): ', '1'), ('选择节点: ', '2'), ('选择格式 (0-3): ', '3'),
-            ('按回车键继续', ''), ('选择格式 (0-3): ', '0'), ('选择节点: ', '0'),
+            ('输入编号 (0-3): ', '1'), ('仍生成 HTTP:80 节点？', 'n'),
+            ('选择节点 (0 返回): ', '2'), ('选择格式 (0-2): ', '2'),
+            ('按回车键继续', ''), ('选择格式 (0-2): ', '0'), ('选择节点 (0 返回): ', '0'),
             ('输入编号 (0-3): ', '2'), ('选择入站: ', '3'), ('选择工作台操作: ', '2'),
             ('端口（回车保持', 'bad'), ('端口（回车保持', '32443'), ('选择工作台操作: ', ''), ('选择工作台操作: ', '0'),
             ('选择入站: ', '0'), ('输入编号 (0-3): ', '0'), ('输入编号 (0-3): ', '1'),
             ('按回车键继续', ''), ('输入编号 (0-3): ', '0'),
         ])
-    assert '当前服务未运行' in pages[1]
-    assert pages[1].index('Argo-XHTTP') < pages[1].index('Argo-XHTTP-Split')
-    assert '://' not in pages[1] and '"proxies"' in pages[3]
-    assert '32443' in pages[12] and '://' not in pages[12]
-    assert '选择节点' not in pages[16] and '选择格式' not in pages[16] and 'vless://' in pages[16]
+    assert '当前服务未运行' in pages[2]
+    assert pages[2].index('Argo-XHTTP') < pages[2].index('Argo-XHTTP-Split')
+    assert 'vless://' in pages[2] and '"proxies"' in pages[4]
+    assert '32443' in pages[13] and '://' not in pages[13]
+    assert '选择节点' not in pages[17] and '选择格式' not in pages[17] and 'vless://' in pages[17]
     assert ''.join(pages).count('按回车键继续') == 2
 
 
@@ -10281,7 +10282,7 @@ _cforigin_check_ready() { :; }
 config_apply() { :; }
 menu
         ''', [
-            ('输入编号 (0-3): ', '2'), ('选择入站: ', '1'), ('选择工作台操作: ', '11'),
+            ('输入编号 (0-3): ', '2'), ('选择入站: ', '1'), ('选择工作台操作: ', '9'),
             ('选择证书操作: ', '1'), ('回源域名', ''), ('选择证书来源', ''),
             ('ACME 邮箱', 'bad'), ('ACME 邮箱', 'user@fixture.invalid'),
             ('需重新输入，0 返回）: ', 'fixture-token'), ('确认提交证书配置？', 'y'),
@@ -10968,15 +10969,17 @@ def test_workpage_ui_dual_export_enc_and_ws_xhttp_parity():
     pages = re.split(r"\nPAGE:([^:]+):([^\n]+)\n", dual)
     for index in range(1, len(pages), 3):
         module, protocol, page = pages[index:index + 3]
-        assert "HTTPS + HTTP" in page, (module, protocol)
-        assert "HTTP 80" in page and "HTTPS 8443" in page
+        assert re.search(r"\[-\]\s+节点入口\s+HTTP 80 · HTTPS 443", page), (module, protocol)
+        assert all(text not in page for text in ("节点导出", "客户端 TLS", "8443", "2053"))
+        assert "回源端口" in page
         assert "明文入口" in page and "Host" in page and "重定向" in page
         assert all(label in page for label in ("认证方式", "加密外观", "Vision", "轮换参数"))
         assert "x25519" in page and "native" in page and re.search(r"Vision.*开", page)
         assert ("WS 心跳" in page) == (protocol == "ws")
         if protocol == "ws":
             assert re.search(r"WS 心跳.*关闭", page)
-    assert "仅 HTTPS" in single and "2053" in single
+    assert re.search(r"\[-\]\s+节点入口\s+HTTP 80 · HTTPS 443", single)
+    assert all(text not in single for text in ("节点导出", "客户端 TLS", "8443", "2053"))
     assert "mlkem768" in single and "xorpub" in single and re.search(r"Vision.*关", single)
     assert re.search(r"WS 心跳.*25", single)
 
@@ -11079,7 +11082,14 @@ def test_workpage_enc_links_and_inbounds():
                 jq -e '.settings.decryption|startswith("testprefix.native.600s.")' <<<"$ib" >/dev/null
                 link=$(plugin_collect_links "$m")
                 [[ $link == *encryption=testprefix.native.0rtt.* && $link == *flow=xtls-rprx-vision* && $link != *600s* ]]
-                if [[ $m != reality ]]; then [[ $link == *security=none* && $link != *sni=* ]]; fi
+                if [[ $m == argo || $m == cforigin ]]; then
+                    mapfile -t nodes <<< "$link"
+                    [[ ${#nodes[@]} == 2 ]]
+                    [[ ${nodes[0]} == *:443\?*security=tls* && ${nodes[0]} == *sni="$(st_get '.[$m].domain' --arg m "$m")"* ]]
+                    [[ ${nodes[1]} == *:80\?*security=none* && ${nodes[1]} != *sni=* ]]
+                elif [[ $m != reality ]]; then
+                    [[ $link == *security=none* && $link != *sni=* ]]
+                fi
                 if [[ $m == reality || $m == vltcp ]]; then break; fi
                 [[ $link == *type=$proto* ]]
                 if [[ $proto == xhttp ]]; then [[ $link == *mode=auto* ]]; fi
@@ -11246,7 +11256,9 @@ def test_lean_argo_change_scope():
         st_persist(){ echo state >>"$WORK_DIR/ops"; }
         _commit_inner(){ echo server >>"$WORK_DIR/ops"; }
         argo_apply_fixed_tunnel_from_state(){ echo tunnel >>"$WORK_DIR/ops"; }
-        _workpage argo runtime <<< $'8\nedge.example.org\n\n3\n2\n\n0'
+        address_key=$(_workpage_rows argo runtime "" | jq -r '.[]|select(.[4]=="5")|.[1]')
+        protocol_key=$(_workpage_rows argo runtime "" | jq -r '.[]|select(.[4]=="2")|.[1]')
+        _workpage argo runtime <<< "$address_key"$'\nedge.example.org\n\n'"$protocol_key"$'\n2\n\n0'
         [[ $(cat "$WORK_DIR/ops") == $'state\nserver' ]]
         [[ $(st_get '.argo.protocol') == xhttp ]]
         _workpage argo runtime <<< "$(_workpage_rows argo runtime "" | jq -r '.[]|select(.[4]=="p")|.[1]')"$'\n24562\n\n0'
@@ -11431,11 +11443,9 @@ def test_workpage_edit_modes_vision_heartbeat_and_dual_for_all_edges():
             _workpage_edit "$m" m <<< random
             _workpage_edit "$m" f <<< n
             _workpage_edit "$m" w <<< 45
-            _workpage_edit "$m" g
             [[ $(st_get '.[$m].enc.mode' --arg m "$m") == random ]]
             [[ $(st_get '.[$m].enc.vision' --arg m "$m") == false ]]
             [[ $(st_get '.[$m].heartbeat' --arg m "$m") == 45 ]]
-            [[ $(st_get '.[$m].edge_dual' --arg m "$m") == true ]]
             st_set '.[$m].enc.decryption=("test.random.600s."+("a"*43))|.[$m].enc.encryption=("test.random.0rtt."+("b"*43))' --arg m "$m"
             links=$(plugin_collect_links "$m")
             [[ $(wc -l <<<"$links") == 2 && $links == *":80?"* && $links == *":443?"* ]]
@@ -11539,9 +11549,6 @@ def test_workpage_control_invalid_inputs_preserve_state_and_defaults():
         prompt(){ IFS= read -r "$2"; }
         for m in argo cforigin; do
             st_set '.[$m].enabled=true|.[$m].edge_dual=false|.[$m].enc={enabled:true,mode:"native",vision:true}' --arg m "$m"
-            _workpage_edit "$m" g
-            [[ $(st_get '.[$m].http_port' --arg m "$m") == 80 ]]
-            [[ $(st_get '.[$m].https_port' --arg m "$m") == 443 ]]
             _workpage_edit "$m" f <<< n
             [[ $(st_get '.[$m].enc.vision' --arg m "$m") == false ]]
             _workpage_edit "$m" f <<< y
@@ -11618,14 +11625,64 @@ def test_mihomo_yaml_is_available_from_node_export_menu():
         _node_links=(vless://fixture)
         _node_kinds=(direct)
         _node_outbounds=('{"protocol":"vless","settings":{"vnext":[{"address":"cf.example.org","port":443,"users":[{"id":"11111111-2222-4333-8444-555555555555","encryption":"x25519.random.0rtt.fixture"}]}]},"streamSettings":{"network":"ws","security":"tls","tlsSettings":{"serverName":"example.org","fingerprint":"chrome"},"wsSettings":{"path":"/ws","host":"ws.example.org"}}}')
-        _menu_node_formats 0 <<< $'3\n0' >"$WORK_DIR/yaml"
+        _menu_node_formats 0 <<< $'2\n0' >"$WORK_DIR/yaml"
         grep -q 'Mihomo YAML' "$WORK_DIR/yaml"
         grep -q 'ws-opts:' "$WORK_DIR/yaml"
         grep -q 'Host: "ws.example.org"' "$WORK_DIR/yaml"
     """)
 
 
-def test_edge_dual_menu_and_bulk():
+def test_edge_links_default_to_http_and_https_without_export_toggle():
+    run_bash(r"""
+        set -e
+        source ./xray_2go.sh
+        st_init; plugin_refresh_runtime
+        st_set '.cforigin.enabled=true | .cforigin.domain="demo.example.org" |
+            .cforigin.protocol="ws" | .cforigin.edge_address="198.51.100.8" |
+            .cforigin.edge_dual=false | .cforigin.edge_tls=true |
+            .cforigin.edge_port=2053 | .cforigin.http_port=8080 | .cforigin.https_port=8443 |
+            .cforigin.enc={enabled:true,auth:"x25519",mode:"random",vision:false,
+                decryption:("test.random.600s."+("a"*43)),
+                encryption:("test.random.0rtt."+("b"*43))}'
+        before=$_G_STATE
+        links=$(plugin_collect_links cforigin)
+        [[ $(wc -l <<<"$links") == 2 ]]
+        [[ $links == *":443?"* && $links == *":80?"* ]]
+        [[ $links != *":8443?"* && $links != *":8080?"* ]]
+        [[ $_G_STATE == "$before" ]]
+
+        st_set '.cforigin.enc.enabled=false'
+        before=$_G_STATE
+        links=$(plugin_collect_links cforigin)
+        [[ $(wc -l <<<"$links") == 1 ]]
+        [[ $links == *":443?"* && $links == *"security=tls"* ]]
+        [[ $links != *":80?"* ]]
+        [[ $_G_STATE == "$before" ]]
+
+        _node_names=(); _node_links=(); _node_outbounds=(); _node_kinds=()
+        prompt(){ printf -v "$2" y; }
+        _edge_nodes cforigin menu
+        [[ ${#_node_links[@]} == 2 ]]
+        [[ ${_node_links[0]} == *":443?"* && ${_node_links[1]} == *":80?"* ]]
+
+        _node_names=(); _node_links=(); _node_outbounds=(); _node_kinds=()
+        prompt(){ printf -v "$2" n; }
+        _edge_nodes cforigin menu
+        [[ ${#_node_links[@]} == 1 && ${_node_links[0]} == *":443?"* ]]
+
+        rows=$(_workpage_rows cforigin)
+        [[ $rows != *节点导出* ]]
+
+        st_set '.cforigin.enc.enabled=true'
+        prompt(){ IFS= read -r "$2"; }
+        _pause(){ :; }
+        shown=$(_menu_nodes cforigin <<< $'0')
+        [[ $(grep -o 'vless://' <<<"$shown" | wc -l) == 2 ]]
+        [[ $shown == *":443?"* && $shown == *":80?"* ]]
+    """)
+
+
+def test_edge_default_ports_menu_and_bulk():
     run_bash(r"""
         set -e
         source ./xray_2go.sh
@@ -11644,21 +11701,18 @@ def test_edge_dual_menu_and_bulk():
             done
             echo ok >"$WORK_DIR/seen-$m-$net"
         }
-        ports=(8443 8080); sec=(tls none)
+        ports=(443 80); sec=(tls none)
         for m in argo cforigin; do
             _PLUGIN_REGISTRY=("$m")
             st_set '.[$m].enabled=true|.[$m].domain="demo.example.org"|.[$m].edge_tls=false|.[$m].edge_port=8080|.[$m].enc={enabled:true,auth:"x25519",mode:"random",vision:false,decryption:("test.random.600s."+("a"*43)),encryption:("test.random.0rtt."+("b"*43))}' --arg m "$m"
-            _workpage_edit "$m" g
-            [[ $(st_get '.[$m].http_port' --arg m "$m") == 8080 ]]
-            key=6; if [[ $m == cforigin ]]; then key=4; fi
-            _workpage_edit "$m" "$key" <<< $'8080\n8443'
             for net in ws xhttp; do
                 st_set '.[$m].protocol=$n' --arg m "$m" --arg n "$net"
                 before=$_G_STATE
                 links=$(plugin_collect_links "$m")
                 [[ $links == "$(plugin_collect_links)" && $(wc -l <<<"$links") == 2 ]]
+                [[ $links == *":443?"* && $links == *":80?"* ]]
                 [[ $links != *flow=* && $links != *600s* && $links == *type=$net* ]]
-                _menu_nodes "$m" <<< $'1\n0' >/dev/null
+                _menu_nodes "$m" <<< $'1\n1\n0' >/dev/null
                 test -s "$WORK_DIR/seen-$m-$net"
                 [[ $_G_STATE == "$before" ]]
             done
@@ -11682,7 +11736,8 @@ def test_edge_preserve_rotation_and_defaults():
         _enc_prepare
         jq -e '.argo.enc|.vision==false and .mode=="random" and (has("pending")|not)' <<<"$_G_STATE" >/dev/null
         before=$_G_STATE
-        _workpage_edit argo g
+        _workpage_edit argo 5 <<< 198.51.100.8
+        [[ $(st_get '.argo.edge_address') == 198.51.100.8 ]]
         [[ $(_workpage_scope argo "$before") == client ]]
         st_set '.ff.enabled=true|.ff.protocol="ws"'
         _workpage_edit ff w <<< 25
@@ -11772,22 +11827,38 @@ def test_workpage_single_port_scheme_and_legacy_doctor():
         rc=0; _doctor_edge_http argo || rc=$?
         [[ $rc == 1 ]]
         for m in argo cforigin; do
-            key=4; port=6
-            if [[ $m == cforigin ]]; then key=6; port=4; fi
             st_set '.argo.mode="temporary"|.[$m] += {enabled:true,domain:"demo.example.org",
-                edge_port:8443,edge_tls:true,enc:{enabled:true}}' --arg m "$m"
+                edge_port:8443,edge_tls:true,enc:{enabled:false}}' --arg m "$m"
+            rows=$(_workpage_rows "$m" runtime '')
+            [[ $rows == *"明文 VLESS"* && $rows != *"客户端 TLS"* ]]
+            jq -e 'any(.[]; .[1]=="-" and .[2]=="节点入口" and .[3]=="HTTP 80 · HTTPS 443") and
+                all(.[]; .[4]!="4" and .[4]!="6")' <<< "$rows" >/dev/null
+            if _workpage_action - <<< "$rows" >/dev/null; then exit 3; fi
             before=$_G_STATE
-            if _workpage_edit "$m" "$port" <<< 8080; then exit 4; fi
-            [[ $_G_STATE == "$before" ]]
-            _workpage_edit "$m" "$key" <<< 8080
-            jq -e --arg m "$m" '.[$m].edge_tls==false and .[$m].edge_port==8080' <<< "$_G_STATE"
+            for key in 4 6; do
+                if _workpage_edit "$m" "$key" <<< 443; then exit 4; fi
+                [[ $_G_STATE == "$before" ]]
+            done
+            # 旧配置仍需校验端口与协议是否匹配。
+            st_set '.[$m] += {edge_port:8080,edge_tls:false,enc:{enabled:true}}' --arg m "$m"
             _workpage_ready "$m"
-            before=$_G_STATE
-            if _workpage_edit "$m" "$key" <<< 80; then exit 5; fi
-            [[ $_G_STATE == "$before" ]]
             st_set '.[$m].edge_port=8443' --arg m "$m"
             if _workpage_ready "$m"; then exit 6; fi
         done
+        st_set '.argo += {auth_protocol:"trojan",protocol:"ws",edge_tls:true,enc:{enabled:false}}'
+        rows=$(_workpage_rows argo runtime '')
+        jq -e 'any(.[]; .[2]=="客户端 TLS" and .[4]=="4") and
+            any(.[]; .[2]=="入口端口" and .[3]==8443 and .[4]=="6")' <<< "$rows" >/dev/null
+        before=$_G_STATE
+        if _workpage_edit argo 6 <<< 8080; then exit 7; fi
+        [[ $_G_STATE == "$before" ]]
+        _workpage_edit argo 6 <<< 2053
+        [[ $(_edge_port argo) == 2053 ]]
+        _workpage_edit argo 4 <<< 8080
+        jq -e '.argo.edge_tls==false and .argo.edge_port==8080' <<< "$_G_STATE" >/dev/null
+        before=$_G_STATE
+        if _workpage_edit argo 4 <<< 80; then exit 5; fi
+        [[ $_G_STATE == "$before" ]]
     """)
 
 
