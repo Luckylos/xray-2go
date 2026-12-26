@@ -103,6 +103,7 @@ def test_lifecycle_lock_service_and_pending_guards():
         platform_preflight() { touch "$WORK_DIR/bad-preflight"; }
         plugin_refresh_runtime() { touch "$WORK_DIR/bad-plugin-refresh"; }
         cli_dispatch() { :; }
+        _require_menu_tty() { :; }
         prompt() { IFS= read -r "$2"; }
         printf '0\n' | main
         [[ ! -e $STATE_FILE && ! -e $WORK_DIR/bad-platform-init &&
@@ -123,6 +124,7 @@ def test_uninstall_restarts_after_state_removed_and_blocks_update():
         fw_force_cleanup() { :; }
         lifecycle_rollback_sysctl() { :; }
         lifecycle_rollback_hosts() { :; }
+        _require_menu_tty() { :; }
         prompt() {
             if [[ "$1" == '选择操作'* ]]; then IFS= read -r "$2"; else printf -v "$2" y; fi
         }
@@ -225,36 +227,37 @@ def _probe_uninstall_finalization_retry(sandbox, fail_at, caught_signal="", expe
     env = sandbox.environment()
     env.pop("BASH_ENV", None)
 
-    def launch(failure, sig):
-        return subprocess.run(
-            [str(entry)], cwd=sandbox.root, env={**env, "FAIL_AT": failure, "CAUGHT_SIGNAL": sig},
-            input="1\ny\n", stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            text=True, timeout=15, check=False,
+    def launch(failure, sig, expected):
+        exchanges = [("检测到未完成卸载", b"1\ny\n")]
+        pages, result = _console_pty(
+            sandbox, "", exchanges, exit_code=expected, command=str(entry),
+            env_overrides={"FAIL_AT": failure, "CAUGHT_SIGNAL": sig}, return_status=True,
         )
+        return result, "".join(pages)
 
-    failed = launch(fail_at, caught_signal)
-    assert failed.returncode == expected_rc, failed.stdout
-    assert f"EXECUTED_ENTRY={entry}" in failed.stdout and "检测到未完成卸载" in failed.stdout, failed.stdout
+    failed_rc, failed_output = launch(fail_at, caught_signal, expected_rc)
+    assert failed_rc == expected_rc, failed_output
+    assert f"EXECUTED_ENTRY={entry}" in failed_output and "检测到未完成卸载" in failed_output, failed_output
     if fail_at == "entry" and caught_signal:
-        assert trace.read_text().splitlines() == ["pending", "entry"], failed.stdout
-        assert not pending.exists() and not entry.exists(), failed.stdout
+        assert trace.read_text().splitlines() == ["pending", "entry"], failed_output
+        assert not pending.exists() and not entry.exists(), failed_output
         assert not startup.exists() and independent.read_text() == "# independent plugin\n"
         return
-    assert entry.is_file() and os.access(entry, os.X_OK), f"Lost executable retry entry:\n{failed.stdout}"
-    assert pending.is_file(), f"Lost pending marker:\n{failed.stdout}"
+    assert entry.is_file() and os.access(entry, os.X_OK), f"Lost executable retry entry:\n{failed_output}"
+    assert pending.is_file(), f"Lost pending marker:\n{failed_output}"
     assert entry.read_text(encoding="utf-8") == installed
     assert not config.exists() and not backup.exists() and not shortcut.is_symlink()
     attempts = ["pending"] if fail_at == "pending" else ["pending", "entry"]
-    assert trace.read_text().splitlines() == attempts, failed.stdout
+    assert trace.read_text().splitlines() == attempts, failed_output
     if not caught_signal:
-        assert any("重试" in line and str(entry) in line for line in failed.stdout.splitlines()), failed.stdout
+        assert any("重试" in line and str(entry) in line for line in failed_output.splitlines()), failed_output
     assert not startup.exists()
 
-    retry = launch("", "")
-    assert retry.returncode == 0, retry.stdout
-    assert f"EXECUTED_ENTRY={entry}" in retry.stdout and "检测到未完成卸载" in retry.stdout, retry.stdout
-    assert "xray2go 卸载完成" in retry.stdout and not startup.exists(), retry.stdout
-    assert trace.read_text().splitlines() == attempts + ["pending", "entry"], retry.stdout
+    retry_rc, retry_output = launch("", "", 0)
+    assert retry_rc == 0, retry_output
+    assert f"EXECUTED_ENTRY={entry}" in retry_output and "检测到未完成卸载" in retry_output, retry_output
+    assert "xray2go 卸载完成" in retry_output and not startup.exists(), retry_output
+    assert trace.read_text().splitlines() == attempts + ["pending", "entry"], retry_output
     assert not pending.exists() and not entry.exists()
     assert independent.read_text() == "# independent plugin\n"
 
@@ -1905,7 +1908,9 @@ def test_plugin_ports_and_links_preserve_module_boundaries():
         set -e
         _G_STATE='{"uuid":"00000000-0000-4000-8000-000000000001"}'
         _PLUGIN_REGISTRY=(audit_a audit_b)
+        _plg_audit_a_enabled() { return 0; }
         _plg_audit_a_ports() { printf '%s\n' 24101/tcp; }
+        _plg_audit_b_enabled() { return 0; }
         _plg_audit_b_ports() { printf '%s\n' 24102/tcp 24102/udp; }
         _plg_audit_a_link() { printf '%s\n' example://alpha 'example://bad whitespace' 'plugin status'; }
         _plg_audit_b_link() { printf '%s\n' example://beta; }
@@ -1915,6 +1920,7 @@ def test_plugin_ports_and_links_preserve_module_boundaries():
         [ "$(plugin_collect_links audit_a)" = example://alpha ]
         [ "$(plugin_collect_links)" = $'example://alpha\nexample://beta' ]
         _PLUGIN_REGISTRY+=(socks)
+        _plg_socks_enabled() { return 0; }
         _plg_socks_ports() { :; }
         _plg_socks_link() { printf '%s\n' 'socks://example.invalid:1080'; }
         _plg_socks_inbound() { :; }
@@ -3828,7 +3834,7 @@ def test_links_lookup_public_address_once_per_export():
         set -e
         _PLUGIN_REGISTRY=(one two)
         plugin_filter_links() { cat; }
-        plugin_call() { [[ $1 == fixed ]] && { echo fixed; return; }; platform_get_realip; }
+        plugin_call() { [[ $2 == enabled ]] && return 0; [[ $1 == fixed ]] && { echo fixed; return; }; platform_get_realip; }
         curl() {
             echo request >> "$HOME.calls"
             [[ $address ]] || return 1
@@ -3866,6 +3872,7 @@ def test_commit_reuses_inbounds_and_ports_and_builds_links_on_demand():
         mkdir -p "$WORK_DIR"
         st_init
         _PLUGIN_REGISTRY=(fixture)
+        _plg_fixture_enabled() { return 0; }
         _plg_fixture_ports() { printf 'ports\n' >> "$WORK_DIR/calls"; st_get '.fixture.port'; }
         _plg_fixture_inbound() {
             printf 'inbound\n' >> "$WORK_DIR/calls"
@@ -4259,11 +4266,21 @@ printf 'rc=%s active=%s enabled=%s\\n' "${_rc}" "${_SERVICE_ACTIVE}" "$(svc_enab
     )
 
 
-def test_menu_status_and_commit_helpers_are_shared():
-    menu_helpers = TEXT[TEXT.index('_menu_input_port_proto()'):TEXT.index('check_xray_install()')]
-    for helper in ['_xray_runtime_status()', '_menu_print_module_status()', '_module_apply_persist_print()', '_workpage()', '_workpage_render()', '_workpage_edit()', '_workpage_apply()']:
-        assert_true(helper in TEXT or helper in menu_helpers, f"shared menu helper missing: {helper}")
-
+def test_edge_cforigin_fixed_ports_reject_obsolete_edit_without_mutation():
+    run_bash(r"""
+        set -e
+        source ./xray_2go.sh
+        st_init
+        st_set '.cforigin.edge_port=8443 | .cforigin.enabled=true | .cforigin.protocol="ws"'
+        before=$_G_STATE
+        prompt() { touch "$X2G_TEST_ROOT/prompted"; return 1; }
+        _transaction_run() { touch "$X2G_TEST_ROOT/transaction"; return 1; }
+        if module_dispatch cforigin update_edge_port; then exit 1; fi
+        [[ ! -e $X2G_TEST_ROOT/prompted && ! -e $X2G_TEST_ROOT/transaction ]]
+        [[ $_G_STATE == "$before" ]]
+        _edge_resolve_service_plan cforigin <<< "$_G_STATE" |
+            jq -e '[.edge.profiles[].port] == [443,80]' >/dev/null
+    """)
 
 
 def test_single_file_module_registry_drives_main_status():
@@ -4275,10 +4292,10 @@ def test_single_file_module_registry_drives_main_status():
 
 
 def test_single_file_module_dispatch_actions():
-    dispatch_body = TEXT[TEXT.index('module_dispatch()'):TEXT.index('# 交互输入端口', TEXT.index('module_dispatch()'))]
+    dispatch_body = _function_body("module_dispatch")
     for token in ['_action=', 'xray:install)', 'xray:uninstall)', 'nodes:show)', 'config:update_uuid)', 'config:update_shortcut)', 'module_registry_dispatch_common', 'module_registry_has']:
         assert_true(token in dispatch_body, f"module_dispatch action route missing: {token}")
-    for fn in ['module_xray_install()', 'module_xray_uninstall()', 'module_nodes_show()', 'module_config_update_uuid()', 'module_config_update_shortcut()', 'module_xray_restart()', 'module_argo_restart()', 'module_show_nodes()', 'module_cforigin_show()']:
+    for fn in ['module_xray_install()', 'module_xray_uninstall()', 'module_nodes_show()', 'module_config_update_uuid()', 'module_config_update_shortcut()', 'module_xray_restart()', 'module_argo_restart()', 'module_show_nodes()']:
         assert_true(fn in TEXT, f"module action helper missing: {fn}")
     for marker in ['# core/global actions', '# Common module actions are dispatched from the registry above.', '# field/config update actions', '# key/toggle actions', '# complex/specialized actions']:
         assert_true(marker in dispatch_body, f"module_dispatch should be grouped for readability: {marker}")
@@ -4304,7 +4321,7 @@ def test_single_file_module_uninstall_update_actions():
 
 def test_single_file_module_config_update_actions():
     assert_true('_MODULE_UPDATE_LISTEN_FN' in TEXT and 'update_listen)' in TEXT, "listen updates must be registry-owned")
-    dispatch_body = TEXT[TEXT.index('module_dispatch()'):TEXT.index('# 交互输入端口', TEXT.index('module_dispatch()'))]
+    dispatch_body = _function_body("module_dispatch")
     for token in ['reality:update_transport)', 'cforigin:update_protocol)', 'cforigin:update_path)', 'http:update_auth)', 'http:update_user)', 'http:update_pass)']:
         assert_true(token in dispatch_body, f"module_dispatch config update route missing: {token}")
     for fn in ['module_reality_update_transport()', 'module_vltcp_update_listen()', 'module_vlquic_update_listen()', 'module_cforigin_update_protocol()', 'module_cforigin_update_path()', 'module_cforigin_update_listen()', 'module_http_update_auth()', 'module_http_update_user()', 'module_http_update_pass()']:
@@ -4314,19 +4331,19 @@ def test_single_file_module_config_update_actions():
 
 def test_single_file_module_argo_freeflow_actions():
     assert_true('_MODULE_ENABLE_FN' in TEXT and '_MODULE_UPDATE_PORT_FN' in TEXT, "Argo/FreeFlow common actions must be registry-owned")
-    dispatch_body = TEXT[TEXT.index('module_dispatch()'):TEXT.index('# 交互输入端口', TEXT.index('module_dispatch()'))]
+    dispatch_body = _function_body("module_dispatch")
     for token in ['argo:update_protocol)', 'argo:update_domain)', 'argo:update_auth)', 'ff:update_mode)', 'ff:update_host_or_path)']:
         assert_true(token in dispatch_body, f"module_dispatch Argo/FreeFlow route missing: {token}")
-    for fn in ['module_argo_enable()', 'module_argo_disable()', 'module_argo_uninstall()', 'module_argo_update_protocol()', 'module_argo_update_port()', 'module_argo_update_domain()', 'module_argo_update_auth()', 'module_ff_update_mode()', 'module_ff_update_host_or_path()', 'module_ff_update_port()']:
+    for fn in ['module_argo_enable()', 'module_argo_disable()', 'module_argo_uninstall()', 'module_argo_update_protocol()', 'module_argo_update_port()', 'module_argo_update_domain()', 'module_argo_update_auth()', 'module_ff_update_mode()', 'module_ff_update_path()', 'module_ff_update_port()']:
         assert_true(fn in TEXT, f"Argo/FreeFlow action helper missing: {fn}")
     assert_true('_workpage_edit' in TEXT and 'install_plan_ff_update_port' in TEXT, "unified workbench should route Argo/FreeFlow actions through shared dispatch helper")
 
 
 def test_single_file_module_final_complex_actions():
-    dispatch_body = TEXT[TEXT.index('module_dispatch()'):TEXT.index('# 交互输入端口', TEXT.index('module_dispatch()'))]
-    for token in ['reality:update_sni)', 'reality:regenerate_keys)', 'vlquic:update_cert)', 'cforigin:update_cert)', 'cforigin:update_edge_port)', 'cforigin:toggle_edge_h3)', 'cforigin:update_domain)', 'socks:update_user)', 'socks:update_pass)', 'http:update_user)', 'http:update_pass)']:
+    dispatch_body = _function_body("module_dispatch")
+    for token in ['reality:update_sni)', 'reality:regenerate_keys)', 'vlquic:update_cert)', 'cforigin:update_cert)', 'cforigin:toggle_edge_h3)', 'cforigin:update_domain)', 'socks:update_user)', 'socks:update_pass)', 'http:update_user)', 'http:update_pass)']:
         assert_true(token in dispatch_body, f"module_dispatch final complex route missing: {token}")
-    for fn in ['module_reality_update_sni()', 'module_reality_regenerate_keys()', 'module_vlquic_enable()', 'module_vlquic_disable()', 'module_vlquic_update_cert()', 'module_cforigin_update_cert()', 'module_cforigin_update_edge_port()', 'module_cforigin_toggle_edge_h3()', 'module_cforigin_update_domain()', 'module_socks_update_user()', 'module_socks_update_pass()', 'module_http_update_user()', 'module_http_update_pass()']:
+    for fn in ['module_reality_update_sni()', 'module_reality_regenerate_keys()', 'module_vlquic_enable()', 'module_vlquic_disable()', 'module_vlquic_update_cert()', 'module_cforigin_update_cert()', 'module_cforigin_toggle_edge_h3()', 'module_cforigin_update_domain()', 'module_socks_update_user()', 'module_socks_update_pass()', 'module_http_update_user()', 'module_http_update_pass()']:
         assert_true(fn in TEXT, f"final complex action helper missing: {fn}")
     assert_true('_workpage_edit' in TEXT and 'install_plan_vlquic_update_cert' in TEXT, "unified workbench should route final complex actions through shared helpers")
 
@@ -4500,33 +4517,45 @@ def test_state_schema_and_plugin_permission_hardening():
         _st_normalize_schema && jq -e '.ports == {"argo":18888,"ff":80,"reality":443,"vltcp":1234,"vlquic":443,"cforigin":28888,"socks":1080,"http":1081,"ss2022":8388}' <<< "$_G_STATE"
         _G_STATE='{"ports":{"ff":8080}}'
         _st_normalize_schema && [[ $(port_of ff) == 8080 ]]
+        mkdir -p "$PLUGIN_DIR"
+        printf 'touch "$X2G_TEST_ROOT/sourced"\n' > "$PLUGIN_DIR/probe.sh"
+        chmod 777 "$PLUGIN_DIR"
+        if plugin_load_all; then exit 1; fi
+        chmod 700 "$PLUGIN_DIR"
+        chmod 777 "$WORK_DIR"
+        if plugin_refresh_runtime; then exit 2; fi
+        [[ ! -e $X2G_TEST_ROOT/sourced ]]
     ''')
-    assert_true('_plugin_path_safe()' in TEXT and 'stat -c' in TEXT and '_plugin_path_safe "${PLUGIN_DIR}"' in TEXT, "plugin loader must enforce ownership/mode before source")
     assert_true('legacy 端口字段非法' in out, "legacy port migration must validate bad values explicitly")
 
 
-def test_freeflow_default_port_covers_notls_and_camouflage_modes():
+def test_freeflow_default_port_covers_ws_and_xhttp():
     out = run_bash(r'''
         set -e
         source ./xray_2go.sh
         st_init
         plugin_refresh_runtime
         [[ $(port_of ff) == 80 ]]
+        platform_get_realip() { echo 192.0.2.1; }
+        jq -e '.ff | has("host") | not' <<< "$_G_STATE" >/dev/null
         st_set '.ff.enabled=true'
-        for proto in ws httpupgrade xhttp tcphttp; do
-            st_set '.ff.protocol=$p | .ff.path="/freeflow" | .ff.host="free.example"' --arg p "$proto"
+        for proto in ws xhttp; do
+            st_set '.ff.protocol=$p | .ff.path="/freeflow"' --arg p "$proto"
             inbound=$(_plg_ff_inbound)
             [[ $(jq -r '.port' <<< "$inbound") == 80 ]]
-            jq -e '.streamSettings.security == null' <<< "$inbound" >/dev/null
+            _workpage_rows ff runtime | jq -e 'any(.[]; .[4]=="3" and .[2]=="路径" and .[3]=="/freeflow")' >/dev/null
+            link=$(_plg_ff_link)
+            [[ $link == *"type=$proto"* && $link == *":80?"* ]]
+            jq -e --arg p "$proto" '.streamSettings.network == $p and .streamSettings.security == null' <<< "$inbound" >/dev/null
             printf '%s=80\n' "$proto"
         done
-        _G_STATE='{"ports":{"ff":8080},"ff":{"enabled":true,"protocol":"tcphttp","host":"free.example"}}'
+        _G_STATE='{"ports":{"ff":8080},"ff":{"enabled":true,"protocol":"ws","path":"/freeflow"}}'
         _st_normalize_schema
         [[ $(port_of ff) == 8080 ]]
         [[ $(jq -r '.port' <<< "$(_plg_ff_inbound)") == 8080 ]]
         printf 'existing=8080\n'
     ''')
-    for mode in ('ws', 'httpupgrade', 'xhttp', 'tcphttp'):
+    for mode in ('ws', 'xhttp'):
         assert_true(f'{mode}=80' in out, out)
     assert_true('existing=8080' in out, out)
 
@@ -4558,7 +4587,7 @@ def test_socks5_module_option_and_plugin_contract():
         assert_true(fn in TEXT, f"SOCKS5 helper missing: {fn}")
     assert_true('"socks":   1080' in TEXT and '"socks": {' in TEXT, "state schema must include socks port/config")
     socks_plugin = TEXT[TEXT.index('_plugin_write_socks()'):TEXT.index('_plugin_write_cforigin()', TEXT.index('_plugin_write_socks()'))]
-    for token in ['_plg_socks_inbound()', 'protocol:"socks"', 'auth:"password"', 'accounts:[{user:$user, pass:$pass}]', '_plg_socks_ports()', '_plg_socks_link()']:
+    for token in ['_plg_socks_inbound()', 'protocol:"socks"', 'auth:"password"', '_plg_socks_ports()', '_plg_socks_link()']:
         assert_true(token in socks_plugin, f"SOCKS5 plugin token missing: {token}")
     assert_true('module_update_port_action socks tcp' in TEXT, "SOCKS5 port update must use TCP conflict checks")
 
@@ -4578,7 +4607,7 @@ def test_http_proxy_module_option_and_plugin_contract():
         assert_true(token in TEXT, f"HTTP proxy specialized dispatch route missing: {token}")
     assert_true('"http":    1081' in TEXT and '"http": {' in TEXT, "state schema must include HTTP proxy port/config")
     http_plugin = TEXT[TEXT.index('_plugin_write_http()'):TEXT.index('_plugin_write_cforigin()', TEXT.index('_plugin_write_http()'))]
-    for token in ['_plg_http_inbound()', 'protocol:"http"', 'users:[{user:$user, pass:$pass}]', 'allowTransparent:false', 'userLevel:0', '_plg_http_ports()', '_plg_http_link()']:
+    for token in ['_plg_http_inbound()', 'protocol:"http"', 'allowTransparent:false', 'userLevel:0', '_plg_http_ports()', '_plg_http_link()']:
         assert_true(token in http_plugin, f"HTTP proxy token missing: {token}")
     assert_true('HTTP 代理为明文 TCP 协议' in TEXT, "HTTP proxy should warn that the inbound is unencrypted")
 
@@ -4627,7 +4656,7 @@ def test_recommended_wizard_paths_reset_to_single_plan():
 
 
 def test_install_plan_field_level_submenus_exist_for_common_modules():
-    for fn in ['install_plan_argo_toggle()', 'install_plan_argo_update_protocol()', 'install_plan_argo_update_port()', 'install_plan_argo_update_domain()', 'install_plan_argo_update_auth()', 'install_plan_argo_toggle_xpad()', 'install_plan_ff_toggle()', 'install_plan_ff_update_mode()', 'install_plan_ff_update_port()', 'install_plan_ff_update_host_or_path()', 'install_plan_ff_toggle_xpad()', 'install_plan_reality_toggle()', 'install_plan_reality_update_port()', 'install_plan_reality_update_sni()', 'install_plan_reality_update_transport()', 'install_plan_reality_toggle_xpad()', 'install_plan_vltcp_toggle()', 'install_plan_vltcp_update_port()', 'install_plan_vltcp_update_listen()', 'install_plan_socks_toggle()', 'install_plan_socks_update_port()', 'install_plan_socks_update_listen()', 'install_plan_socks_update_user()', 'install_plan_socks_update_pass()', 'install_plan_http_toggle()', 'install_plan_http_update_port()', 'install_plan_http_update_listen()', 'install_plan_http_update_user()', 'install_plan_http_update_pass()', 'install_plan_vlquic_toggle()', 'install_plan_vlquic_update_port()', 'install_plan_vlquic_update_listen()', 'install_plan_vlquic_update_cert()', 'install_plan_cforigin_toggle()', 'install_plan_cforigin_update_protocol()', 'install_plan_cforigin_update_domain()', 'install_plan_cforigin_update_path()', 'install_plan_cforigin_update_edge_port()', 'install_plan_cforigin_update_origin_port()', 'install_plan_cforigin_update_listen()', 'install_plan_cforigin_toggle_edge_h3()', 'install_plan_cforigin_update_cert()']:
+    for fn in ['install_plan_argo_update_protocol()', 'install_plan_argo_update_port()', 'install_plan_argo_update_domain()', 'install_plan_argo_update_auth()', 'install_plan_argo_toggle_xpad()', 'install_plan_ff_update_mode()', 'install_plan_ff_update_port()', 'install_plan_ff_update_path()', 'install_plan_ff_toggle_xpad()', 'install_plan_reality_update_port()', 'install_plan_reality_update_sni()', 'install_plan_reality_update_transport()', 'install_plan_reality_toggle_xpad()', 'install_plan_vltcp_update_port()', 'install_plan_vltcp_update_listen()', 'install_plan_socks_update_port()', 'install_plan_socks_update_listen()', 'install_plan_socks_update_user()', 'install_plan_socks_update_pass()', 'install_plan_http_update_port()', 'install_plan_http_update_listen()', 'install_plan_http_update_user()', 'install_plan_http_update_pass()', 'install_plan_vlquic_update_port()', 'install_plan_vlquic_update_listen()', 'install_plan_vlquic_update_cert()', 'install_plan_cforigin_update_protocol()', 'install_plan_cforigin_update_domain()', 'install_plan_cforigin_update_path()', 'install_plan_cforigin_update_origin_port()', 'install_plan_cforigin_update_listen()', 'install_plan_cforigin_toggle_edge_h3()', 'install_plan_cforigin_update_cert()']:
         assert_true(fn in TEXT, f"field-level install helper missing: {fn}")
     for name in ('argo', 'freeflow', 'reality', 'vltcp', 'socks', 'http', 'ss2022', 'vlquic', 'cforigin'):
         assert '_workpage ' in _function_body('unified_menu_' + name)
@@ -4652,7 +4681,7 @@ def test_cli_reality_tcp_preset_entry_exists_and_uses_shared_executor():
     for token in ['preset_apply_reality_tcp_default', '_CLI_REALITY_PORT', 'install_execute_current_plan']:
         assert_true(token in cli_install_body, f"cli_install token missing: {token}")
     preset_body = TEXT[TEXT.index('preset_apply_reality_tcp_default()'):TEXT.index('\n}\n', TEXT.index('preset_apply_reality_tcp_default()'))]
-    for token in ['local _port _explicit_port', 'val_port "${_explicit_port}"', '.reality.enabled = true', '.reality.network = "tcp"', '.argo.enabled = false', '.ff.enabled = false', '.vltcp.enabled = false', '.socks.enabled = false', '.vlquic.enabled = false', '.cforigin.enabled = false']:
+    for token in ['local _port _explicit_port', 'if val_port "$_explicit_port" >/dev/null', '.reality.enabled = true', '.reality.network = "tcp"', '.argo.enabled = false', '.ff.enabled = false', '.vltcp.enabled = false', '.socks.enabled = false', '.vlquic.enabled = false', '.cforigin.enabled = false']:
         assert_true(token in preset_body, f"reality tcp preset missing: {token}")
     assert_true('reality_pick_default_tcp_port' in preset_body and '.ports.reality = ($p|tonumber)' in preset_body, "reality preset should set port through helper or explicit override")
     pick_body = TEXT[TEXT.index('reality_pick_default_tcp_port()'):TEXT.index('\n}\n', TEXT.index('reality_pick_default_tcp_port()'))]
@@ -4705,7 +4734,6 @@ def test_standalone_pipe_entry_and_system_isolation():
         svc_reload_daemon
         fw_reconcile
         fw_force_cleanup
-        lifecycle_apply_sysctl
         lifecycle_apply_hosts_patch
         test ! -e "$HOME/system-change"
         test ! -e "$HOME/.xray2go"
@@ -5677,7 +5705,7 @@ def test_uninstall_rejects_invalid_certificate_ownership_state():
                 *) [[ -f $WORK_DIR/read-attempt ]]; cmp -s "$STATE_FILE" "$WORK_DIR/expected-state" ;;
             esac
             cmp -s "$backup" "$WORK_DIR/expected-backup"
-            [[ -f $_UNINSTALL_PENDING && -L $SHORTCUT ]]
+            [[ ! -e $_UNINSTALL_PENDING && -L $SHORTCUT ]]
             cmp -s ./xray_2go.sh "$SELF_DEST"
             cmp -s ./xray_2go.sh "$SELF_DEST.bak"
             [[ $(<"$cert/fullchain.pem") == cert && $(<"$cert/privkey.pem") == key &&
@@ -5873,6 +5901,19 @@ def test_install_plan_rejects_unconfigured_argo():
     """)
     assert_true(cp.returncode != 0, "an enabled but unconfigured Argo plan must fail validation")
     assert_true("Argo" in cp.stdout and ("域名" in cp.stdout or "token" in cp.stdout), "Argo validation should explain the missing configuration")
+
+
+def test_install_menu_defers_links_and_client_confirmation():
+    run_bash(r"""
+        source ./xray_2go.sh
+        install_plan_validate() { :; }
+        _transaction_run() { :; }
+        cforigin_print_cloudflare_hint() { :; }
+        prompt() { touch "$X2G_TEST_ROOT/prompted"; return 1; }
+        config_print_nodes() { touch "$X2G_TEST_ROOT/printed"; }
+        install_execute_current_plan menu || exit 1
+        [[ ! -e $X2G_TEST_ROOT/prompted && ! -e $X2G_TEST_ROOT/printed ]]
+    """)
 
 
 def test_install_completion_only_reports_success_after_core_commit():
@@ -6575,7 +6616,7 @@ def test_reality_site_doctor_scope_and_headers():
         source ./xray_2go.sh
         set -e
         st_init
-        st_set '.reality.enabled=true | .reality.site_port=8443 | .reality.sni="web.example.com"'
+        st_set '.argo.enabled=false | .reality.enabled=true | .reality.site_port=8443 | .reality.sni="web.example.com"'
         st_persist
         platform_detect_init() { :; }
         svc_status() { :; }
@@ -6610,7 +6651,7 @@ def test_reality_site_doctor_reads_only_the_configured_endpoint():
         source ./xray_2go.sh
         set -e
         st_init
-        st_set '.reality.enabled=true | .reality.site_port=8443 | .reality.sni="web.example.com"'
+        st_set '.argo.enabled=false | .reality.enabled=true | .reality.site_port=8443 | .reality.sni="web.example.com"'
         st_persist
         cp "$STATE_FILE" "$TMPDIR/before"
         platform_detect_init() { :; }
@@ -6716,7 +6757,8 @@ assert ordinary["security"] == ["tls"] and normal.hostname == "edge.example.com"
 assert json.loads(separated["extra"][0])["downloadSettings"]["port"] == 8443
 '
         links=$(plugin_collect_links argo)
-        [[ "$links" == *':443?'* && "$links" != *':80?'* && "$links" != *Argo-XHTTP-Split* ]]
+        [[ $(wc -l <<< "$links") == 2 && "$links" == *':443?'* && "$links" != *':80?'* ]]
+        [[ "$links" == *'@203.0.113.5:28443?'*'#Argo-XHTTP-Split' ]]
         st_set '.reality.sid="abcdef"'
         _argo_xhttp_client_stream split | jq -e '.realitySettings.shortId == "abcdef"' >/dev/null
         _argo_xhttp_set_profile 0 '{"split":{"port":28443}}'
@@ -7162,6 +7204,21 @@ def test_transaction_retains_snapshot_when_restore_fails():
                 assert snapshot.stat().st_mode & 0o077 == 0
                 assert (snapshot / 'files/0').read_text() == 'original\n'
             assert any(str(path).removeprefix(str(sandbox.root)) in cp.stderr for path in snapshots), cp.stderr
+
+        work = sandbox.root / 'etc/xray2go'
+        (work / '.txn_unmarked').mkdir()
+        (work / '.txn_fake').symlink_to(snapshots[0], target_is_directory=True)
+        diagnostic = subprocess.run(
+            ['bash', '--noprofile', '--norc', '-c', "source ./xray_2go.sh; _doctor"],
+            cwd=ROOT, env=sandbox.environment(), text=True, capture_output=True,
+            timeout=20, check=False,
+        )
+        reports = [line for line in diagnostic.stdout.splitlines() if '事务回滚未完全成功' in line]
+        assert len(reports) == 2, reports
+        assert all(any(snap.name in line for line in reports) for snap in snapshots)
+        assert all((snap / '.rollback_failed').stat().st_mode & 0o077 == 0 for snap in snapshots)
+        assert all('original' not in line and 'invalid' not in line for line in reports)
+        assert diagnostic.returncode == 1
 
 
 def test_xray_manual_restart_holds_deployment_lock():
@@ -7854,9 +7911,8 @@ def test_runtime_argo_updates_roll_back_in_memory_state_on_apply_failure():
     assert_true("pw_empty=yes" in out, f"auth rollback must also revert the seeded Trojan password: {out}")
 
 
-def test_argo_disable_and_uninstall_reset_authentication_state():
-    for fn in ["module_argo_uninstall", "install_plan_argo_toggle"]:
-        owner = "module_argo_uninstall_inner" if fn == "module_argo_uninstall" else fn
+def test_argo_uninstall_resets_authentication_state():
+    for owner in ["module_argo_uninstall_inner"]:
         m = re.search(rf"{owner}\(\) \{{(?P<body>.*?)\n\}}", TEXT, re.S)
         assert_true(m, f"{owner} function missing")
         body = m.group("body")
@@ -8356,20 +8412,23 @@ def test_runtime_ff_enable_failure_restores_complete_previous_state():
 source ./xray_2go.sh
 mkdir -p "${WORK_DIR}"
 st_init >/dev/null 2>&1
-st_set '.ff.enabled = true | .ff.protocol = "tcphttp" | .ff.host = "old.example"' >/dev/null
+st_set '.ff.enabled = true | .ff.protocol = "xhttp" | .ff.path = "/old"' >/dev/null
 st_persist >/dev/null 2>&1
 
-_module_enable_commit() { return 1; }
+_module_enable_commit() {
+    st_set '.ff.protocol = "ws" | .ff.path = "/changed"'
+    return 1
+}
 module_ff_enable >/dev/null 2>&1
 _rc=$?
 printf 'rc=%s memory=%s/%s/%s disk=%s/%s/%s\\n' \\
     "${_rc}" \\
     "$(st_get '.ff.enabled')" \\
     "$(st_get '.ff.protocol')" \\
-    "$(st_get '.ff.host')" \\
+    "$(st_get '.ff.path')" \\
     "$(jq -r '.ff.enabled' "${STATE_FILE}")" \\
     "$(jq -r '.ff.protocol' "${STATE_FILE}")" \\
-    "$(jq -r '.ff.host' "${STATE_FILE}")"
+    "$(jq -r '.ff.path' "${STATE_FILE}")"
 """,
             ],
             cwd=ROOT,
@@ -8383,7 +8442,7 @@ printf 'rc=%s memory=%s/%s/%s disk=%s/%s/%s\\n' \\
 
     assert_true(cp.returncode == 0, f"FreeFlow enable rollback probe process failed: {cp.stdout}")
     assert_true(
-        "rc=1 memory=true/tcphttp/old.example disk=true/tcphttp/old.example" in cp.stdout,
+        "rc=1 memory=true/xhttp//old disk=true/xhttp//old" in cp.stdout,
         f"failed FreeFlow enable must restore complete prior state: {cp.stdout}",
     )
 
@@ -9745,12 +9804,20 @@ def test_draft_and_runtime_reuse_transport_and_port_input_rules():
                 .cforigin.protocol = "xhttp" | .cforigin.edge_h3 = true | .ports.argo = 12345'
         prompt() { IFS= read -r "$2"; }
         before=$_G_STATE
-        if install_plan_ff_update_mode <<< '4'; then exit 1; fi
+        if install_plan_ff_update_mode <<< '3'; then exit 1; fi
         [[ "$_G_STATE" == "$before" ]] || exit 2
-        if install_plan_cforigin_update_protocol <<< '9'; then exit 3; fi
+        if install_plan_cforigin_update_protocol <<< '3'; then exit 3; fi
         [[ "$_G_STATE" == "$before" ]] || exit 4
         install_plan_cforigin_update_protocol <<< '2' || exit 5
-        [[ $(st_get '.cforigin.protocol') == httpupgrade && $(st_get '.cforigin.edge_h3') == false ]] || exit 6
+        [[ $(st_get '.cforigin.protocol') == xhttp && $(st_get '.cforigin.edge_h3') == true ]] || exit 6
+        install_plan_cforigin_update_protocol <<< '1' || exit 10
+        [[ $(st_get '.cforigin.protocol') == ws && $(st_get '.cforigin.edge_h3') == false ]] || exit 11
+        install_plan_ff_update_mode <<< '2' || exit 12
+        [[ $(st_get '.ff.protocol') == xhttp ]] || exit 13
+        install_plan_ff_update_mode <<< '1' || exit 14
+        [[ $(st_get '.ff.protocol') == ws ]] || exit 15
+        _workpage_edit ff 3 <<< 'new-path' || exit 16
+        [[ $(st_get '.ff.path') == /new-path ]] || exit 17
         port_mgr_in_use() { return 1; }
         port_mgr_random_proto() { printf '%s' 23456; }
         install_plan_argo_update_port <<< '' || exit 7
@@ -9808,7 +9875,7 @@ def test_argo_cleanup_and_host_restoration_report_failure():
         cp() { return 1; }
         if lifecycle_rollback_hosts; then exit 4; fi
         grep -Fqx '::1 localhost # xray2go-managed' "$_HOSTS_FILE" || exit 6
-        printf '# xray2go managed - do not edit manually\n' > "$_SYSCTL_FILE"
+        printf '# xray2go managed - do not edit manually\nnet.ipv4.ping_group_range = 0 0' > "$_SYSCTL_FILE"
         rm() { return 1; }
         if lifecycle_rollback_sysctl; then exit 5; fi
     """)
@@ -9877,7 +9944,7 @@ def test_workbench_feedback_stays_visible_without_extra_pause():
         unified_menu_cforigin runtime <<< $'2\n2\n\n99\nu\n\n0'
         jq -e '.cforigin.enabled == false and .cforigin.protocol == "xhttp"' "${STATE_FILE}" >/dev/null || exit 1
         printf 'CHECK_STATUS\n'
-        module_dispatch cforigin update_protocol <<< '3' || exit 1
+        module_dispatch cforigin update_protocol <<< '2' || exit 1
         printf 'UPDATE_RETURNED_SUCCESS\n'
     ''', timeout=30)
     menu_out, _, action_out = out.partition('CHECK_STATUS')
@@ -10113,7 +10180,7 @@ _menu_certificates cforigin 1 <<< $'1\nbad domain\n\n\ninvalid-email\nadmin@demo
     assert_true('fixture-token' not in out and '签发证书）：已恢复变更前的配置与服务状态' in out, out)
 
 
-def _console_pty(sandbox, script, exchanges, exit_code=0):
+def _console_pty(sandbox, script, exchanges, exit_code=0, command=None, env_overrides=None, return_status=False):
     import errno
     import os
     import pty
@@ -10124,11 +10191,15 @@ def _console_pty(sandbox, script, exchanges, exit_code=0):
 
     env = sandbox.environment()
     env.pop('BASH_ENV', None)
+    if env_overrides:
+        env.update(env_overrides)
     assert env['X2G_TEST_ROOT'] == str(sandbox.root)
     pid, fd = pty.fork()
     if pid == 0:
         os.chdir(ROOT)
-        # The child needs a controlling terminal and the fixture script is test-owned.
+        # The child needs a controlling terminal; tests may launch a generated executable.
+        if command:
+            os.execvpe(command, [command], env)
         os.execvpe('bash', ['bash', '--noprofile', '--norc', '-c', script], env)  # noqa: S606
     pending = b''
     pages = []
@@ -10155,8 +10226,9 @@ def _console_pty(sandbox, script, exchanges, exit_code=0):
                 os.write(fd, (answer + '\n').encode())
         _, status = os.waitpid(pid, 0)
         reaped = True
-        assert os.waitstatus_to_exitcode(status) == exit_code, pages
-        return pages
+        result = os.waitstatus_to_exitcode(status)
+        assert result == exit_code, pages
+        return (pages, result) if return_status else pages
     finally:
         if not reaped:
             with suppress(ProcessLookupError):
@@ -10371,7 +10443,7 @@ rm -rf "$tmp"
 
 def test_common_module_actions_are_owned_by_registry_metadata():
     registry_body = TEXT[TEXT.index("_MODULE_IDS="):TEXT.index("module_summary()")]
-    dispatch_body = TEXT[TEXT.index("module_dispatch()"):TEXT.index("# 交互输入端口")]
+    dispatch_body = _function_body("module_dispatch")
     assert_true('_MODULE_IDS="argo ff reality vltcp vlquic cforigin socks http ss2022"' in registry_body, "module IDs must have one canonical registry assignment")
     for name in ["_MODULE_LABELS", "_MODULE_MENU_FN", "_MODULE_ENABLE_FN", "_MODULE_DISABLE_FN", "_MODULE_UNINSTALL_FN", "_MODULE_UPDATE_PORT_FN", "_MODULE_UPDATE_LISTEN_FN"]:
         assert_true(name in registry_body, f"module registry metadata is missing: {name}")
@@ -11465,7 +11537,7 @@ def test_workpage_edit_rejects_invalid_advanced_values():
         _workpage_edit argo m <<< invalid || :
         _workpage_edit argo w <<< 3601 || :
         [[ $_G_STATE == "$before" ]]
-        st_set '.argo.edge_dual=true|.argo.enc.enabled=false'
+        st_set '.argo.protocol="unsupported"'
         if _workpage_ready argo; then exit 3; fi
     """)
 
@@ -11536,9 +11608,45 @@ SH
             inbound=$(plugin_call "$m" inbound)
             jq -e '.streamSettings.wsSettings.heartbeatPeriod == null' <<< "$inbound"
         done
-        st_set '.argo.enabled=true|.argo.edge_tls=true|.argo.edge_dual=true|.argo.enc.enabled=false'
+        st_set '.argo.enabled=true|.argo.auth_protocol="trojan"|.argo.enc.enabled=true'
         if _workpage_ready argo; then exit 7; fi
     """)
+
+
+def test_workpage_legacy_vless_fields_do_not_control_exports_or_readiness():
+    run_bash(r"""
+        set -e
+        source ./xray_2go.sh
+        st_init; plugin_refresh_runtime
+        prompt(){ IFS= read -r "$2"; }
+        st_set '.argo.mode="temporary" | .cforigin.domain="origin.example.test" |
+            .cforigin.origin_tls=false | .ports.cforigin=28080'
+        _argo_domain(){ echo edge.example.test; }
+        for m in argo cforigin; do
+            st_set '.[$m] += {enabled:true,protocol:"xhttp",edge_tls:false,edge_dual:true,
+                edge_port:1234,http_port:8080,https_port:8443,enc:{enabled:true}}' --arg m "$m"
+            key=3; [[ $m == argo ]] || key=5
+            before=$_G_STATE
+            _workpage_edit "$m" "$key" <<< y
+            _workpage_ready "$m"
+            jq -e --argjson before "$before" --arg m "$m" '
+                (.[$m].enc.enabled==false) and (del(.[$m].enc.enabled)==($before|del(.[$m].enc.enabled)))
+            ' <<< "$_G_STATE" >/dev/null
+            uri=$(plugin_collect_links "$m")
+            [[ $uri == *":443?"* && $uri != *":80?"* && $uri != *":8443?"* ]]
+        done
+        _cforigin_check_ready
+        page=$(_install_plan_rows summary)
+        [[ $page == *"HTTP 80 · HTTPS 443"* && $page != *8443* ]]
+        hint=$(cforigin_print_cloudflare_hint)
+        [[ $hint == *"HTTP 80 · HTTPS 443"* && $hint == *"Port Override: 28080"* && $hint != *8443* ]]
+        st_set '.cforigin.edge_dual=false'
+        _workpage_rows cforigin runtime '' | jq -e 'any(.[]; .[4]=="h")' >/dev/null
+        st_set '.argo += {protocol:"ws",auth_protocol:"trojan",edge_tls:true,edge_port:8443}'
+        _workpage_ready argo
+        st_set '.argo.edge_port=8080'
+        if _workpage_ready argo; then exit 7; fi
+    """, timeout=45)
 
 
 def test_workpage_control_invalid_inputs_preserve_state_and_defaults():
@@ -11572,9 +11680,9 @@ def test_doctor_checks_http_redirect_without_following_or_leaking_url():
         set -e
         source ./xray_2go.sh
         st_init
-        st_set '.cforigin.edge_dual=true|.cforigin.http_port=8080|.cforigin.domain="demo.example.org"'
+        st_set '.cforigin.enabled=true|.cforigin.edge_dual=true|.cforigin.http_port=8080|.cforigin.domain="demo.example.org"'
         curl(){
-            [[ "$1" == -q && $* == *http://demo.example.org:8080/* && $* != *--location* && $* != *" -L "* ]] || return 90
+            [[ "$1" == -q && $* == *http://demo.example.org:80/* && $* != *--location* && $* != *" -L "* ]] || return 90
             printf '%s' "$response"
         }
         response='301 https://demo.example.org/private/path?secret=redact'
@@ -11624,7 +11732,7 @@ def test_mihomo_yaml_is_available_from_node_export_menu():
         _node_names=(CF-Origin-WS)
         _node_links=(vless://fixture)
         _node_kinds=(direct)
-        _node_outbounds=('{"protocol":"vless","settings":{"vnext":[{"address":"cf.example.org","port":443,"users":[{"id":"11111111-2222-4333-8444-555555555555","encryption":"x25519.random.0rtt.fixture"}]}]},"streamSettings":{"network":"ws","security":"tls","tlsSettings":{"serverName":"example.org","fingerprint":"chrome"},"wsSettings":{"path":"/ws","host":"ws.example.org"}}}')
+        _node_inputs=('{"protocol":"vless","settings":{"vnext":[{"address":"cf.example.org","port":443,"users":[{"id":"11111111-2222-4333-8444-555555555555","encryption":"x25519.random.0rtt.fixture"}]}]},"streamSettings":{"network":"ws","security":"tls","tlsSettings":{"serverName":"example.org","fingerprint":"chrome"},"wsSettings":{"path":"/ws","host":"ws.example.org"}}}')
         _menu_node_formats 0 <<< $'2\n0' >"$WORK_DIR/yaml"
         grep -q 'Mihomo YAML' "$WORK_DIR/yaml"
         grep -q 'ws-opts:' "$WORK_DIR/yaml"
@@ -11659,15 +11767,15 @@ def test_edge_links_default_to_http_and_https_without_export_toggle():
         [[ $links != *":80?"* ]]
         [[ $_G_STATE == "$before" ]]
 
-        _node_names=(); _node_links=(); _node_outbounds=(); _node_kinds=()
+        _node_names=(); _node_links=(); _node_inputs=(); _node_kinds=()
         prompt(){ printf -v "$2" y; }
-        _edge_nodes cforigin menu
+        _edge_nodes cforigin menu _menu_nodes_append
         [[ ${#_node_links[@]} == 2 ]]
         [[ ${_node_links[0]} == *":443?"* && ${_node_links[1]} == *":80?"* ]]
 
-        _node_names=(); _node_links=(); _node_outbounds=(); _node_kinds=()
+        _node_names=(); _node_links=(); _node_inputs=(); _node_kinds=()
         prompt(){ printf -v "$2" n; }
-        _edge_nodes cforigin menu
+        _edge_nodes cforigin menu _menu_nodes_append
         [[ ${#_node_links[@]} == 1 && ${_node_links[0]} == *":443?"* ]]
 
         rows=$(_workpage_rows cforigin)
@@ -11693,7 +11801,8 @@ def test_edge_default_ports_menu_and_bulk():
             [[ ${#_node_names[@]} == 2 && ${_node_names[0]} != "${_node_names[1]}" ]] || return 2
             local i
             for i in 0 1; do
-                local out=${_node_outbounds[i]}
+                local out
+                out=$(_render_xray "${_node_inputs[i]}") || return 3
                 yaml=$(_outbound_to_mihomo "${_node_names[i]}" "$out") || return 3
                 [[ $yaml == *proxies:* && $yaml == *test.random.0rtt.* && $yaml != *600s* && $yaml != *flow:* ]] || return 4
                 [[ $(jq -r '.settings.vnext[0].port' <<<"$out") == "${ports[i]}" ]] || return 5
@@ -11754,7 +11863,7 @@ def test_workpage_global_summary_and_single_http_probe():
         page=$(install_plan_render_summary)
         [[ $page == *"[3]"* && $page == *"Reality"* && $page != *"进入 Argo 配置页"* ]]
         [[ $(grep -c Reality <<<"$page") == 1 ]]
-        st_set '.argo.mode="temporary"|.argo.edge_tls=false|.argo.edge_port=8080'
+        st_set '.argo.enabled=true|.argo.mode="temporary"|.argo.auth_protocol="trojan"|.argo.edge_tls=false|.argo.edge_port=8080'
         _argo_domain(){ echo demo.trycloudflare.com; }
         curl(){ [[ "$*" == *http://demo.trycloudflare.com:8080/* ]] || return 90;echo "308 HTTPS://example.org/secret"; }
         rc=0; reply=$(_doctor_edge_http argo) || rc=$?
@@ -11762,7 +11871,7 @@ def test_workpage_global_summary_and_single_http_probe():
     """)
 
 
-def test_workpage_restore_rejects_dual_without_current_enc():
+def test_workpage_restore_ignores_legacy_dual_without_current_enc():
     run_bash(r"""
         set -e
         source ./xray_2go.sh
@@ -11772,10 +11881,10 @@ def test_workpage_restore_rejects_dual_without_current_enc():
         st_persist; _backup_local
         st_set '.cforigin.edge_dual=false | .cforigin.enc.enabled=false'
         st_persist; before=$_G_STATE
-        if _restore_local_read; then exit 8; fi
-        [[ $_G_STATE == "$before" ]]
-        st_set '.cforigin.edge_dual=true'
-        if config_synthesize >/dev/null; then exit 9; fi
+        _restore_local_read
+        jq -e --argjson before "$before" '.cforigin.edge_dual and
+            (.cforigin.enc.enabled==false) and (.uuid==$before.uuid)' <<< "$_G_STATE" >/dev/null
+        config_synthesize >/dev/null
     """)
 
 
@@ -11821,13 +11930,14 @@ def test_workpage_single_port_scheme_and_legacy_doctor():
         source ./xray_2go.sh
         st_init
         prompt(){ IFS= read -r "$2"; }
-        st_set '.argo.mode="fixed"|.argo.domain="demo.example.org"|.cfip="demo.example.org"|
-            .cfport="8080"|.argo.edge_tls=false|.argo.enc.enabled=true'
+        st_set '.argo.enabled=true|.argo.mode="fixed"|.argo.auth_protocol="trojan"|
+            .argo.domain="demo.example.org"|.cfip="demo.example.org"|
+            .cfport="8080"|.argo.edge_tls=false'
         curl(){ [[ $* == *http://demo.example.org:8080/* ]] || return 90; printf '308 https://demo.example.org/'; }
         rc=0; _doctor_edge_http argo || rc=$?
         [[ $rc == 1 ]]
         for m in argo cforigin; do
-            st_set '.argo.mode="temporary"|.[$m] += {enabled:true,domain:"demo.example.org",
+            st_set '.argo.mode="temporary"|.argo.auth_protocol="vless"|.[$m] += {enabled:true,domain:"demo.example.org",
                 edge_port:8443,edge_tls:true,enc:{enabled:false}}' --arg m "$m"
             rows=$(_workpage_rows "$m" runtime '')
             [[ $rows == *"明文 VLESS"* && $rows != *"客户端 TLS"* ]]
@@ -11839,11 +11949,12 @@ def test_workpage_single_port_scheme_and_legacy_doctor():
                 if _workpage_edit "$m" "$key" <<< 443; then exit 4; fi
                 [[ $_G_STATE == "$before" ]]
             done
-            # 旧配置仍需校验端口与协议是否匹配。
+            # 固定入口不读取旧字段，已保存的值不变。
             st_set '.[$m] += {edge_port:8080,edge_tls:false,enc:{enabled:true}}' --arg m "$m"
             _workpage_ready "$m"
             st_set '.[$m].edge_port=8443' --arg m "$m"
-            if _workpage_ready "$m"; then exit 6; fi
+            _workpage_ready "$m"
+            [[ $(st_get '.[$m].edge_port' --arg m "$m") == 8443 ]]
         done
         st_set '.argo += {auth_protocol:"trojan",protocol:"ws",edge_tls:true,enc:{enabled:false}}'
         rows=$(_workpage_rows argo runtime '')
@@ -11909,6 +12020,718 @@ def test_workpage_numbering_matches_actions_for_all_modes():
     """, timeout=120)
 
 
+def test_edge_resolved_plan_is_pure_and_ignores_inactive_argo_path():
+    run_bash(r"""
+        set -e
+        source ./xray_2go.sh
+        state=$(jq -c '.argo += {
+            enabled:true, protocol:"ws", auth_protocol:"vless",
+            path:"/stale-client-path", enc:{enabled:false},
+            edge_dual:true, http_port:8080, https_port:8443
+        }' <<< "$_STATE_DEFAULT")
+        _G_STATE='{"sentinel":true}'
+        before=$_G_STATE
+        st_get() { return 97; }
+        st_set() { return 97; }
+        prompt() { return 97; }
+        log_info() { return 97; }
+        log_warn() { return 97; }
+        log_error() { return 97; }
+        platform_get_realip() { return 97; }
+        _argo_domain() { return 97; }
+        _edge_resolve_service_plan argo <<< "$state" \
+            > "$X2G_TEST_ROOT/plan.json" 2> "$X2G_TEST_ROOT/plan.err"
+        [[ $_G_STATE == "$before" ]]
+        [[ ! -s "$X2G_TEST_ROOT/plan.err" ]]
+        jq -e '
+            .schema == 1 and
+            .module == "argo" and (.service | not) and .enabled == true and
+            .auth == {protocol:"vless", vless_encryption:false} and
+            .transport.kind == "ws" and
+            .transport.server_path == "/argo" and
+            .transport.client_path == "/argo" and
+            .transport.path_consistent == true
+        ' "$X2G_TEST_ROOT/plan.json" >/dev/null
+    """)
+
+
+def test_edge_render_names_reflect_actual_encryption_and_tls():
+    run_bash(r"""
+        set -e
+        source ./xray_2go.sh
+        st_init
+        st_set '.argo.enabled=true | .argo.domain="argo.example.test" | .cfip="edge.example.test" |
+            .cforigin.enabled=true | .cforigin.domain="origin.example.test"'
+        plugin_refresh_runtime
+        for m in argo cforigin; do
+            plain=$(plugin_collect_links "$m")
+            [[ $plain == *"encryption=none"* && $plain == *"-HTTPS-443" && $plain != *"-ENC"* ]]
+            st_set '.[$m].enc={enabled:true,auth:"x25519",mode:"random",vision:true,
+                decryption:("test.random.600s."+("a"*43)),encryption:("test.random.0rtt."+("b"*43))}' --arg m "$m"
+            encrypted=$(plugin_collect_links "$m")
+            [[ $encrypted == *"-ENC-HTTPS-443"* && $encrypted == *"-ENC-HTTP-80"* ]]
+            [[ $encrypted != *600s* ]]
+        done
+    """, timeout=35)
+
+
+def test_edge_render_inputs_are_self_contained_across_formats():
+    run_bash(r"""
+        set -e
+        source ./xray_2go.sh
+        st_init
+        st_set '.argo.enabled=true | .argo.domain="argo.example.test" | .argo.protocol="xhttp" |
+            .cfip="edge.example.test" | .cfport=443 | .argo.xhttp.split={port:28443} |
+            .reality.enabled=true | .reality.pbk="fixture-public" | .reality.sid="abcd" |
+            .reality.sni="sni.example.test" | .cforigin.enabled=true |
+            .cforigin.domain="origin.example.test" | .cforigin.protocol="xhttp" |
+            .cforigin.path="/snapshot" | .cforigin.edge_h3=true |
+            .cforigin.enc={enabled:true,auth:"x25519",mode:"random",vision:true,
+                decryption:("test.random.600s."+("a"*43)),encryption:("test.random.0rtt."+("b"*43))}'
+        platform_get_realip() { echo 192.0.2.8; }
+        prompt() { printf -v "$2" n; }
+        _node_names=(); _node_inputs=(); _node_links=(); _node_kinds=()
+        _edge_nodes cforigin menu _menu_nodes_append
+        _edge_nodes argo menu _menu_nodes_append
+        [[ ${_node_kinds[*]} == "direct direct direct split" && ${#_node_inputs[@]} == 4 ]]
+        _G_STATE='{}'
+        unexpected() { echo called >>"$X2G_TEST_ROOT/unexpected"; return 1; }
+        st_get() { unexpected; }
+        platform_get_realip() { unexpected; }
+        _argo_domain() { unexpected; }
+        _argo_xhttp_export_json() { unexpected; }
+        for i in 0 1 2 3; do
+            input=${_node_inputs[i]}
+            jq -e 'has("settings") == false and has("streamSettings")==false' <<< "$input" >/dev/null
+            [[ $input != *600s* ]]
+            out=$(_render_xray "$input")
+            jq -e --argjson input "$input" '
+                .settings.vnext[0]=={address:$input.address,port:$input.port,users:[$input.user]}
+                and .streamSettings==$input.stream' <<< "$out" >/dev/null
+            uri=$(_xhttp_link_from_outbound "$(jq -r .module <<< "$input")" "$input")
+            [[ ${_node_links[i]} == "$uri"* ]]
+            if [[ $i == 3 ]]; then
+                provider=$(_render_split_mihomo "$input")
+                jq -e '.proxies[0] | .server=="192.0.2.8" and .port==28443 and
+                    .["xhttp-opts"]["download-settings"].server=="edge.example.test"' <<< "$provider" >/dev/null
+                continue
+            fi
+            yaml=$(_outbound_to_mihomo test "$input")
+            if [[ $i -lt 2 ]]; then
+                [[ $yaml == *"test.random.0rtt"* && $yaml == *"/snapshot"* && $yaml == *xtls-rprx-vision* ]]
+                [[ $uri == *"test.random.0rtt"* && $uri == *"%2Fsnapshot"* ]]
+            fi
+            if [[ $i == 0 ]]; then
+                [[ $yaml == *'alpn: ["h3"]'* && $uri == *'alpn=h3'* ]]
+            elif [[ $i == 1 ]]; then
+                [[ $yaml != *'alpn:'* && $uri != *'alpn='* && $uri == *'security=none'* ]]
+            fi
+        done
+        [[ $(_argo_trojan_uri edge.example.test 443 tls origin.example.test fixture) == trojan://fixture@* ]]
+        [[ ! -e "$X2G_TEST_ROOT/unexpected" ]]
+    """, timeout=40)
+
+
+def test_edge_export_policy_is_pure_and_preserves_node_decisions():
+    run_bash(r"""
+        set -e
+        source ./xray_2go.sh
+        st_init
+        st_set '.argo.enabled=true | .argo.protocol="xhttp" | .argo.domain="argo.example.test" |
+            .cfip="edge.example.test" | .argo.xhttp.split={port:28443} |
+            .reality.enabled=true | .reality.pbk=""'
+        catalog=$(_edge_node_catalog "$(_argo_service_plan)")
+        _G_STATE='{}'
+        unexpected() { echo called >>"$X2G_TEST_ROOT/unexpected"; return 1; }
+        prompt() { unexpected; }
+        log_warn() { unexpected; }
+        st_get() { unexpected; }
+        platform_get_realip() { unexpected; }
+        _edge_resolve_service_plan() { unexpected; }
+        batch=$(_edge_export_policy batch <<< "$catalog")
+        menu=$(_edge_export_policy menu <<< "$catalog")
+        jq -e --argjson catalog "$catalog" '
+            (del(.nodes[].decision)==$catalog) and
+            [.nodes[].decision]==[
+                {action:"export",reason:null},
+                {action:"skip",reason:"plaintext_vless"},
+                {action:"skip",reason:"missing_reality_public_key"}]
+        ' <<< "$batch" >/dev/null
+        jq -e '[.nodes[].decision.action]==["export","confirm","skip"] and
+            .nodes[1].decision.reason=="plaintext_vless"' <<< "$menu" >/dev/null
+        encrypted=$(jq '.auth.vless_encryption=true | .nodes |= .[:2]' <<< "$catalog")
+        for mode in menu batch; do
+            decisions=$(_edge_export_policy "$mode" <<< "$encrypted")
+            jq -e 'all(.nodes[]; .decision.action=="export")' <<< "$decisions" >/dev/null
+            missing=$(jq '.nodes[1].availability={available:false,reason:"missing_address"}' <<< "$catalog")
+            decisions=$(_edge_export_policy "$mode" <<< "$missing")
+            jq -e '.nodes[1].decision=={action:"skip",reason:"missing_address"}' <<< "$decisions" >/dev/null
+        done
+        if _edge_export_policy unknown <<< "$catalog" >/dev/null; then exit 1; fi
+        for expr in '.auth.vless_encryption="true"' '.nodes[1].security=null' '.nodes[1].availability={}' ; do
+            invalid=$(jq "$expr" <<< "$catalog")
+            if _edge_export_policy batch <<< "$invalid" >/dev/null; then exit 2; fi
+        done
+        [[ ! -e "$X2G_TEST_ROOT/unexpected" ]]
+    """)
+
+
+def test_edge_export_policy_applies_before_render_and_consent_is_local():
+    run_bash(r"""
+        set -e
+        source ./xray_2go.sh
+        st_init
+        st_set '.cforigin.enabled=true | .cforigin.domain="origin.example.test"'
+        plugin_refresh_runtime
+        before=$_G_STATE
+        prompt() {
+            echo asked >>"$X2G_TEST_ROOT/prompts"
+            printf -v "$2" '%s' "$reply"
+            [[ $eof == false ]]
+        }
+        eval "$(declare -f _edge_normal_input | sed '1s/_edge_normal_input/_original_outbound/')"
+        _edge_normal_input() {
+            echo "$4" >>"$X2G_TEST_ROOT/ports"
+            _original_outbound "$@"
+        }
+        reply=Y; eof=false
+        for expected in 2 1 1; do
+            _node_names=(); _node_links=(); _node_inputs=(); _node_kinds=()
+            _edge_nodes cforigin menu _menu_nodes_append
+            [[ ${#_node_links[@]} == "$expected" ]]
+            if [[ $eof == true ]]; then reply=''; eof=false; else eof=true; fi
+        done
+        links=$(plugin_collect_links cforigin 2>"$X2G_TEST_ROOT/warn")
+        [[ $links == *":443?"* && $links != *":80?"* ]]
+        grep -q '明文 VLESS' "$X2G_TEST_ROOT/warn"
+        [[ $(wc -l <"$X2G_TEST_ROOT/prompts") == 3 && $_G_STATE == "$before" ]]
+        [[ $(grep -cx 80 "$X2G_TEST_ROOT/ports") == 1 ]]
+        eval "$(declare -f _edge_export_policy | sed '1s/_edge_export_policy/_original_policy/')"
+        _edge_export_policy() {
+            _original_policy "$@" | jq '.nodes[0].decision={action:"skip",reason:"missing_address"}'
+        }
+        if links=$(plugin_collect_links cforigin 2>"$X2G_TEST_ROOT/warn"); then exit 1; fi
+        [[ -z $links && $(grep -cx 443 "$X2G_TEST_ROOT/ports") == 4 ]]
+    """, timeout=40)
+
+
+def test_edge_node_catalog_describes_variants_without_credentials_or_rendering():
+    run_bash(r"""
+        set -e
+        source ./xray_2go.sh
+        st_init
+        st_set '.uuid="PRIVATE-MARKER" | .argo.enabled=true | .argo.protocol="xhttp" |
+            .argo.domain="origin.example.test" | .cfip="[2001:db8::1]" |
+            .argo.xhttp.split={port:28443} | .argo.enc={enabled:false,encryption:"PRIVATE-MARKER"} |
+            .reality.enabled=true | .reality.pvk="PRIVATE-MARKER" | .reality.pbk=""'
+        prompt() { echo called >>"$X2G_TEST_ROOT/unexpected"; return 1; }
+        log_warn() { prompt; }
+        _argo_xhttp_export_json() { prompt; }
+        _xhttp_export_vless_outbound() { prompt; }
+        platform_get_realip() { prompt; }
+        before=$_G_STATE
+        plan=$(_edge_resolve_service_plan argo <<< "$_G_STATE")
+        catalog=$(_edge_node_catalog "$plan")
+        [[ $catalog != *PRIVATE-MARKER* && $catalog != *"://"* && $_G_STATE == "$before" ]]
+        jq -e '.module=="argo" and .auth.protocol=="vless" and .transport=="xhttp" and
+            .host=="origin.example.test" and .path=="/argo" and
+            [.nodes[].id]==["argo:normal:https","argo:normal:http","argo:split"] and
+            [.nodes[].security]==["tls","none","reality"] and
+            [.nodes[].port]==[443,80,28443] and .nodes[0].address=="2001:db8::1" and
+            .nodes[1].availability.available and
+            .nodes[2].availability=={available:false,reason:"missing_reality_public_key"}' \
+            <<< "$catalog" >/dev/null
+        st_set '.reality.pbk="PRIVATE-MARKER"'
+        platform_get_realip() { return 1; }
+        catalog=$(_edge_node_catalog "$plan")
+        jq -e '.nodes[2].availability.reason=="missing_public_address"' <<< "$catalog" >/dev/null
+        platform_get_realip() { printf 192.0.2.9; }
+        catalog=$(_edge_node_catalog "$plan")
+        [[ $catalog != *PRIVATE-MARKER* ]]
+        jq -e '.nodes[2].address=="192.0.2.9" and all(.nodes[]; .availability.available)' \
+            <<< "$catalog" >/dev/null
+        st_set '.argo.auth_protocol="trojan" | .argo.protocol="ws" | .argo.edge_port=8443'
+        catalog=$(_edge_node_catalog "$(_argo_service_plan)")
+        jq -e '.auth.protocol=="trojan" and (.nodes|length)==1 and
+            .nodes[0].id=="argo:normal:legacy" and .nodes[0].port==8443' <<< "$catalog" >/dev/null
+        st_set '.cforigin.enabled=true | .cforigin.domain="cf.example.test" |
+            .cforigin.enc={enabled:true,encryption:"PRIVATE-MARKER"}'
+        catalog=$(_edge_node_catalog "$(_edge_resolve_service_plan cforigin <<< "$_G_STATE")")
+        [[ $catalog != *PRIVATE-MARKER* ]]
+        jq -e 'all(.nodes[]; .availability=={available:false,reason:"invalid_encryption_material"})' \
+            <<< "$catalog" >/dev/null
+        _argo_domain() { return 1; }
+        catalog=$(_edge_node_catalog "$(_argo_service_plan)")
+        jq -e '.nodes[0].availability.reason=="missing_domain"' <<< "$catalog" >/dev/null
+        st_set '.argo.enabled=false'
+        _argo_domain() { prompt; }
+        catalog=$(_edge_node_catalog "$(_argo_service_plan)")
+        jq -e '.status=="disabled" and .nodes==[]' <<< "$catalog" >/dev/null
+        [[ ! -e "$X2G_TEST_ROOT/unexpected" ]]
+    """)
+
+
+def test_edge_node_catalog_drives_menu_and_bulk_endpoints():
+    run_bash(r"""
+        set -e
+        source ./xray_2go.sh
+        st_init
+        st_set '.argo.enabled=true | .argo.domain="argo.example.test" | .cfip="edge.example.test" |
+            .cforigin.enabled=true | .cforigin.domain="cf.example.test"'
+        plugin_refresh_runtime
+        st_set '.argo.auth_protocol="trojan" | .argo.edge_address="[2001:db8::9]"'
+        [[ $(plugin_collect_links argo) == *"@[2001:db8::9]:443?"* ]]
+        st_set '.argo.auth_protocol="vless" | .argo.edge_address=null'
+        eval "$(declare -f _edge_node_catalog | sed '1s/_edge_node_catalog/_original_catalog/')"
+        _edge_node_catalog() {
+            _original_catalog "$1" | jq -ce '.nodes[0].address="192.0.2.11" | .nodes[0].port=8443'
+        }
+        prompt() { printf -v "$2" n; }
+        for mode in cforigin argo trojan; do
+            module=$mode
+            if [[ $mode == trojan ]]; then
+                module=argo
+                st_set '.argo.auth_protocol="trojan"'
+            fi
+            before=$_G_STATE
+            _node_names=(); _node_links=(); _node_inputs=(); _node_kinds=()
+            _edge_nodes "$module" menu _menu_nodes_append
+            [[ ${#_node_links[@]} == 1 && ${_node_links[0]} == *"@192.0.2.11:8443?"* ]]
+            [[ $(plugin_collect_links "$module") == "${_node_links[0]}" && $_G_STATE == "$before" ]]
+            if [[ $mode == trojan ]]; then
+                [[ ${_node_kinds[0]} == link && ${_node_links[0]} == trojan://* ]]
+            else
+                jq -e '.settings.vnext[0] | .address=="192.0.2.11" and .port==8443' \
+                    <<< "$(_render_xray "${_node_inputs[0]}")" >/dev/null
+            fi
+        done
+    """, timeout=35)
+
+
+def test_edge_split_exports_and_conflicts_follow_plan():
+    run_bash(r"""
+        set -e
+        source ./xray_2go.sh
+        st_init
+        _PLUGIN_REGISTRY=(argo)
+        source <(_plugin_write_argo)
+        st_set '.argo.enabled=true | .argo.protocol="xhttp" | .argo.auth_protocol="vless" |
+            .argo.domain="edge.example.test" | .argo.xhttp.split={port:28443} |
+            .cfip="203.0.113.8" | .cfport=443 | .reality.enabled=true |
+            .reality.sni="edge.example.test" | .reality.sid="0123456789abcdef" |
+            .reality.pbk="fixture-public" | .reality.pvk="fixture-private"'
+        platform_get_realip() { printf 192.0.2.1; }
+        prompt() { printf -v "$2" n; }
+        before=$_G_STATE
+        _node_names=(); _node_links=(); _node_inputs=(); _node_kinds=()
+        _edge_nodes argo menu _menu_nodes_append
+        [[ ${_node_kinds[*]} == "direct split" ]]
+        links=$(plugin_collect_links argo)
+        [[ $links == "$(printf '%s\n' "${_node_links[@]}")" && $links == *"@192.0.2.1:28443?"* ]]
+        [[ $links == "$(plugin_collect_links)" && $_G_STATE == "$before" ]]
+        st_set '.reality.pbk=""'
+        links=$(plugin_collect_links 2>"$X2G_TEST_ROOT/warn")
+        [[ $links == *":443?"* && $links != *":28443?"* ]]
+        grep -q 'Reality 公钥' "$X2G_TEST_ROOT/warn"
+        st_set '.reality.pbk="fixture-public"'
+        platform_get_realip() { return 1; }
+        [[ $(plugin_collect_links argo 2>"$X2G_TEST_ROOT/warn") == "$links" ]]
+        grep -q '公网地址' "$X2G_TEST_ROOT/warn"
+        st_set '.argo.enc.enabled=true'
+        if _argo_xhttp_split_active; then exit 1; fi
+        for fn in _edge_validate _plg_argo_inbound _plg_argo_ports; do
+            if "$fn" >"$X2G_TEST_ROOT/out" 2>"$X2G_TEST_ROOT/warn"; then exit 2; fi
+            [[ ! -s "$X2G_TEST_ROOT/out" ]]
+            grep -q '分离' "$X2G_TEST_ROOT/warn"
+        done
+        st_set '.reality.enabled=false'
+        _edge_validate argo
+        _plg_argo_inbound | jq -e '.streamSettings.network=="xhttp"' >/dev/null
+    """, timeout=40)
+
+
+def test_edge_argo_split_and_trojan_consume_planned_endpoints():
+    run_bash(r"""
+        set -e
+        source ./xray_2go.sh
+        st_init
+        source <(_plugin_write_argo)
+        st_set '.argo.enabled=true | .argo.protocol="xhttp" | .argo.auth_protocol="vless" |
+            .argo.domain="edge.example.test" | .argo.xhttp.split={port:28443} |
+            .cfip="203.0.113.8" | .cfport=443 | .reality.enabled=true |
+            .reality.sni="edge.example.test" | .reality.sid="0123456789abcdef" |
+            .reality.pbk="fixture-public" | .reality.pvk="fixture-private"'
+        platform_get_realip() { printf 192.0.2.1; }
+        eval "$(declare -f _edge_resolve_service_plan | sed '1s/_edge_resolve_service_plan/_original_edge_plan/')"
+        _edge_resolve_service_plan() {
+            _original_edge_plan "$@" | jq -ce '
+                .origin.port=28889 | .origin.listen="127.0.0.3" |
+                .topologies.split.port=28444 |
+                if .auth.protocol=="trojan" then .edge.profiles[0].port=8443 else . end'
+        }
+        [[ $(_plg_argo_ports) == $'28889\n28444/tcp' ]]
+        _plg_argo_inbound | jq -e '.[1].port==28444 and
+            .[1].settings.fallbacks[0].dest=="127.0.0.3:28889"' >/dev/null
+        _argo_xhttp_export_json split | jq -e '.settings.vnext[0].port==28444' >/dev/null
+        st_set '.argo.auth_protocol="trojan" | .argo.protocol="ws"'
+        [[ $(_plg_argo_ports) == 28889 ]]
+        _plg_argo_inbound | jq -e '.protocol=="trojan" and .listen=="127.0.0.3"' >/dev/null
+        link=$(_plg_argo_link)
+        [[ $link == trojan://*":8443?security=tls"* && $link != *$'\n'* ]]
+    """)
+
+
+def test_edge_resolved_plan_fixed_profiles_and_split_contract():
+    run_bash(r"""
+        set -e
+        source ./xray_2go.sh
+        state=$(jq -c '
+            .argo += {
+                enabled:true, protocol:"xhttp", auth_protocol:"vless",
+                path:"/encrypted-path", enc:{enabled:true},
+                xhttp:{split:{port:24443}},
+                edge_port:2053, edge_tls:true, edge_dual:false
+            } |
+            .reality.enabled=true
+        ' <<< "$_STATE_DEFAULT")
+        plan=$(_edge_resolve_service_plan argo <<< "$state")
+        jq -e '
+            .transport == {
+                kind:"xhttp", server_path:"/encrypted-path",
+                client_path:"/encrypted-path", path_consistent:true
+            } and
+            .edge.mode == "fixed-dual" and
+            .edge.profiles == [
+                {id:"https", port:443, tls:true},
+                {id:"http", port:80, tls:false}
+            ] and
+            .topologies.normal.static_eligible == true and
+            .topologies.split == {
+                supported:true, configured:true,
+                port:24443, static_eligible:false, reasons:["split_encryption_unsupported"]
+            }
+        ' <<< "$plan" >/dev/null
+
+        state=$(jq -c '
+            .argo += {
+                enabled:true, protocol:"ws", auth_protocol:"vless",
+                enc:{enabled:true}, xhttp:{split:{port:24443}}
+            } |
+            .reality.enabled=false
+        ' <<< "$_STATE_DEFAULT")
+        plan=$(_edge_resolve_service_plan argo <<< "$state")
+        jq -e '
+            .topologies.split.supported == true and
+            .topologies.split.configured == true and
+            .topologies.split.static_eligible == false and
+            .topologies.split.reasons == ["transport-not-xhttp", "reality-disabled"]
+        ' <<< "$plan" >/dev/null
+
+        state=$(jq -c '
+            .argo += {
+                enabled:false, protocol:"xhttp", auth_protocol:"vless",
+                enc:{enabled:false}, xhttp:{split:{port:24443}}
+            } |
+            .reality.enabled=true
+        ' <<< "$_STATE_DEFAULT")
+        plan=$(_edge_resolve_service_plan argo <<< "$state")
+        jq -e '
+            .topologies.split.static_eligible == false and
+            .topologies.split.reasons == ["service-disabled"]
+        ' <<< "$plan" >/dev/null
+    """)
+
+
+def test_edge_resolved_plan_cforigin_and_trojan_compatibility():
+    run_bash(r"""
+        set -e
+        source ./xray_2go.sh
+        state=$(jq -c '
+            .ports.cforigin=29999 |
+            .cforigin += {
+                enabled:true, protocol:"ws", path:"/origin-custom",
+                listen:"127.0.0.2", origin_tls:false,
+                enc:{enabled:false}, edge_port:8443, edge_tls:true,
+                edge_dual:true, http_port:8080, https_port:8443
+            }
+        ' <<< "$_STATE_DEFAULT")
+        plan=$(_edge_resolve_service_plan cforigin <<< "$state")
+        jq -e '
+            .transport.server_path == "/origin-custom" and
+            .transport.client_path == "/origin-custom" and
+            .transport.path_consistent == true and
+            .origin == {listen:"127.0.0.2", port:29999, tls:false} and
+            .edge.mode == "fixed-dual" and
+            (.edge.profiles | map(.port)) == [443,80] and
+            .legacy_edge == {
+                present:true, edge_port:8443, edge_tls:true,
+                edge_dual:true, http_port:8080, https_port:8443,
+                edge_h3:false, cfport:null
+            }
+        ' <<< "$plan" >/dev/null
+
+        state=$(jq -c '
+            .argo += {
+                enabled:true, protocol:"ws", auth_protocol:"trojan",
+                edge_port:8443, edge_tls:true, enc:{enabled:false}
+            }
+        ' <<< "$_STATE_DEFAULT")
+        plan=$(_edge_resolve_service_plan argo <<< "$state")
+        jq -e '
+            .auth == {protocol:"trojan", vless_encryption:false} and
+            .transport.server_path == "/argo" and
+            .transport.client_path == "/argo" and
+            .edge.mode == "legacy-single" and
+            .edge.profiles == [{id:"legacy", port:8443, tls:true}] and
+            .topologies.split.supported == false
+        ' <<< "$plan" >/dev/null
+
+        if _edge_resolve_service_plan reality <<< "$state" >/dev/null 2>&1; then
+            exit 1
+        fi
+    """)
+
+
+def test_edge_resolved_plan_rejects_invalid_explicit_input():
+    run_bash(r"""
+        set -e
+        source ./xray_2go.sh
+        for input in 'null' '[]' '{}' '{"argo":null}'; do
+            if output=$(_edge_resolve_service_plan argo <<< "$input" 2>/dev/null); then
+                exit 1
+            fi
+            [[ -z $output ]]
+        done
+        if output=$(_edge_resolve_service_plan argo </dev/null 2>/dev/null); then
+            exit 1
+        fi
+        [[ -z $output ]]
+        if output=$(printf '%s\n%s\n' \
+            '{"argo":{"enabled":true}}' '{"argo":{"enabled":false}}' | \
+            _edge_resolve_service_plan argo 2>/dev/null); then
+            exit 1
+        fi
+        [[ -z $output ]]
+        for input in \
+            '{"argo":{"edge_port":+443}}' \
+            '{"argo":{"edge_port":00443}}' \
+            '{"argo":{"edge_port":-00443}}' \
+            '{"argo":{"edge_port":00.5}}' \
+            '{"argo":{"edge_port":.5}}' \
+            '{"argo":{"edge_port":1.}}' \
+            '{"argo":{"x":"a\"b","edge_port":+443}}'; do
+            if output=$(_edge_resolve_service_plan argo <<< "$input" 2>/dev/null); then
+                exit 1
+            fi
+            [[ -z $output ]]
+        done
+        if output=$(printf '{"argo":{"enabled":true}}\0' | \
+            _edge_resolve_service_plan argo 2>/dev/null); then
+            exit 1
+        fi
+        [[ -z $output ]]
+        for prefix in '\357\273\277' ' \n\357\273\277'; do
+            if output=$({
+                printf '%b' "$prefix"
+                printf '%s' '{"argo":{"enabled":true}}'
+            } | _edge_resolve_service_plan argo 2>/dev/null); then
+                exit 1
+            fi
+            [[ -z $output ]]
+        done
+        for bytes in '\377' '\200' '\300\257' '\355\240\200' \
+            '\364\220\200\200' '\302'; do
+            if output=$({
+                printf '%s' '{"argo":{"x":"'
+                printf '%b' "$bytes"
+                printf '%s' '"}}'
+            } | _edge_resolve_service_plan argo 2>/dev/null); then
+                exit 1
+            fi
+            [[ -z $output ]]
+        done
+        valid='{"argo":{"enabled":true,"edge_port":0},"extra":'
+        valid+='[-1,1.5,1e2,"中文","\u4e2d","\n"]}'
+        _edge_resolve_service_plan argo <<< "$valid" | \
+            jq -e '.module == "argo" and .legacy_edge.edge_port == 0' >/dev/null
+        for width in $(seq 4088 4104); do
+            plan=$({
+                printf "%${width}s" ''
+                printf '%s' '{"argo":{"enabled":true,"protocol":"ws",'
+                printf '%s' '"auth_protocol":"vless","path":"/中文",'
+                printf '%s' '"enc":{"enabled":true}}}'
+            } | _edge_resolve_service_plan argo 2>"$X2G_TEST_ROOT/strict.err")
+            [[ ! -s "$X2G_TEST_ROOT/strict.err" ]]
+            jq -e '.transport.client_path == "/中文"' <<< "$plan" >/dev/null
+        done
+        for invalid in \
+            '{"argo":{"token":"TEST_MARKER"}}{}' \
+            '{"argo":{"token":"TEST_MARKER",}}' \
+            '{"argo":{"enabled":true},"ports":"TEST_MARKER"}' \
+            '{"argo":{"enabled":true,"xhttp":1}}' \
+            '{"argo":{"enabled":true},"reality":1}'; do
+            if output=$(_edge_resolve_service_plan argo <<< "$invalid" \
+                2>"$X2G_TEST_ROOT/strict.err"); then
+                exit 1
+            fi
+            [[ -z $output && ! -s "$X2G_TEST_ROOT/strict.err" ]]
+        done
+        if output=$(_edge_resolve_service_plan reality <<< "$_STATE_DEFAULT" 2>/dev/null); then
+            exit 1
+        fi
+        [[ -z $output ]]
+    """)
+
+
+def test_edge_normal_inbound_and_export_consume_service_plan():
+    run_bash(r"""
+        set -e
+        source ./xray_2go.sh
+        st_init
+        st_set '.uuid="00000000-0000-4000-8000-000000000001" |
+            .argo.enabled=true | .argo.domain="argo.example.test" | .cfip="edge.example.test" |
+            .argo.path="/stored" | .argo.edge_tls=false | .argo.edge_port=8443 |
+            .ports.cforigin=28888 | .cforigin.enabled=true |
+            .cforigin.domain="origin.example.test" | .cforigin.origin_tls=false |
+            .cforigin.path="/stored" | .cforigin.edge_tls=false | .cforigin.edge_port=8443'
+        plugin_refresh_runtime
+        eval "$(declare -f _edge_resolve_service_plan | sed '1s/_edge_resolve_service_plan/_original_edge_plan/')"
+        _edge_resolve_service_plan() {
+            _original_edge_plan "$@" | jq -ce '
+                .transport.server_path="/planned" | .transport.client_path="/planned" |
+                .origin.port=28889 | .origin.listen="127.0.0.3"'
+        }
+        prompt() { [[ $1 == *HTTP* ]] || return 1; printf -v "$2" y; }
+        for transport in ws xhttp; do
+            local_test() {
+                local module=$1
+                local before inbound links
+                local -a _node_names=() _node_inputs=() _node_links=() _node_kinds=()
+                st_set '.[$m].protocol=$t' --arg m "$module" --arg t "$transport"
+                before=$_G_STATE
+                inbound=$(plugin_call "$module" inbound)
+                jq -e --arg t "$transport" '
+                    .port == 28889 and .listen=="127.0.0.3" and .streamSettings.network == $t and
+                    (.streamSettings.wsSettings // .streamSettings.xhttpSettings).path == "/planned"
+                ' <<< "$inbound" >/dev/null
+                [[ $(plugin_call "$module" ports) == 28889 ]]
+                _edge_nodes "$module" menu _menu_nodes_append
+                for input in "${_node_inputs[@]}"; do _render_xray "$input" || return 1; done | jq -es '
+                    map(.settings.vnext[0].port) == [443, 80] and
+                    map(.streamSettings.security) == ["tls", "none"] and
+                    all(.[]; (.streamSettings.wsSettings // .streamSettings.xhttpSettings).path == "/planned")
+                ' >/dev/null
+                links=$(_plugin_collect_module_links "$module" 2>/dev/null)
+                [[ $links == *":443?"* && $links == *"%2Fplanned"* && $links != *":80?"* ]]
+                [[ $_G_STATE == "$before" ]]
+            }
+            local_test cforigin
+            local_test argo
+        done
+    """, timeout=40)
+
+
+def test_edge_argo_temporary_normal_exports_follow_active_path_and_host():
+    run_bash(r"""
+        set -e
+        source ./xray_2go.sh
+        st_init
+        st_set '.argo += {enabled:true,mode:"temporary",path:"/saved",edge_tls:false,
+            enc:{enabled:false}} | .cfip="unused.example.test"'
+        plugin_refresh_runtime
+        _argo_domain() { printf "temporary.example.test"; }
+        for net in ws xhttp; do
+            for preferred in "" "[2001:db8::7]"; do
+                st_set '.argo.protocol=$n | .argo.edge_address=(if $a=="" then null else $a end)' \
+                    --arg n "$net" --arg a "$preferred"
+                before=$_G_STATE
+                inbound=$(plugin_call argo inbound)
+                jq -e '(.streamSettings.wsSettings // .streamSettings.xhttpSettings).path=="/argo"' \
+                    <<< "$inbound" >/dev/null
+                _node_names=() _node_inputs=() _node_links=() _node_kinds=()
+                prompt() { printf -v "$2" n; }
+                _edge_nodes argo menu _menu_nodes_append
+                [[ ${#_node_links[@]} == 1 && ${_node_links[0]} == *"%2Fargo"* ]]
+                jq -e --arg address "${preferred:-temporary.example.test}" '
+                    .settings.vnext[0].address==($address|ltrimstr("[")|rtrimstr("]")) and
+                    .settings.vnext[0].port==443 and
+                    (.streamSettings | .security=="tls" and .tlsSettings.serverName=="temporary.example.test"
+                        and ((.wsSettings // .xhttpSettings) | .host=="temporary.example.test" and .path=="/argo"))
+                ' <<< "$(_render_xray "${_node_inputs[0]}")" >/dev/null
+                [[ $_G_STATE == "$before" ]]
+            done
+        done
+    """)
+
+
+def test_edge_resolved_plan_matches_current_server_and_client_paths():
+    run_bash(r"""
+        set -e
+        source ./xray_2go.sh
+        st_init
+        st_set '.uuid="00000000-0000-4000-8000-000000000001" |
+            .argo.enabled=true | .argo.domain="argo.example.test" | .cfip="edge.example.test" |
+            .cforigin.enabled=true | .cforigin.domain="origin.example.test" |
+            .cforigin.listen="127.0.0.2" | .cforigin.origin_tls=false |
+            .reality.enabled=false | .argo.xhttp.split={port:24443}'
+        plugin_refresh_runtime
+
+        for module in argo cforigin; do
+            for transport in ws xhttp; do
+                for enc in false true; do
+                    st_set '.[$m].protocol=$t | .[$m].path=$p | .[$m].enc.enabled=$e |
+                        .[$m].enc.auth="x25519" | .[$m].enc.mode="random" |
+                        .[$m].enc.vision=false |
+                        .[$m].enc.decryption=(if $e then
+                            ("test.random.600s."+("a"*43)) else null end) |
+                        .[$m].enc.encryption=(if $e then
+                            ("test.random.0rtt."+("b"*43)) else null end)' \
+                        --arg m "$module" --arg t "$transport" \
+                        --arg p "/$module-$transport-$enc" --argjson e "$enc"
+
+                    plan=$(_edge_resolve_service_plan "$module" <<< "$_G_STATE")
+                    repeat=$(_edge_resolve_service_plan "$module" <<< "$_G_STATE")
+                    [[ $plan == "$repeat" ]]
+                    inbound=$(plugin_call "$module" inbound)
+
+                    if [[ $module == argo && $transport == xhttp ]]; then
+                        client=$(_argo_xhttp_client_stream normal)
+                    elif [[ $module == cforigin && $transport == xhttp ]]; then
+                        client=$(_cforigin_xhttp_client_stream)
+                    else
+                        client=$(_enc_outbound "$module" | jq -c '.streamSettings')
+                    fi
+
+                    jq -en --arg id "$module" --arg transport "$transport" \
+                        --argjson enc "$enc" --argjson plan "$plan" \
+                        --argjson inbound "$inbound" --argjson client "$client" '
+                        def inbound_stream:
+                            $inbound.streamSettings // $inbound[0].streamSettings;
+                        def stream_path($stream):
+                            $stream.wsSettings.path // $stream.xhttpSettings.path;
+                        ($plan | keys) == [
+                            "auth", "edge", "enabled", "legacy_edge", "module",
+                            "origin", "schema", "topologies", "transport"
+                        ] and
+                        $plan.module == $id and
+                        $plan.auth.protocol == "vless" and
+                        $plan.auth.vless_encryption == $enc and
+                        $plan.transport.kind == $transport and
+                        $plan.transport.server_path == stream_path(inbound_stream) and
+                        $plan.transport.client_path == stream_path($client) and
+                        $plan.transport.path_consistent ==
+                            (stream_path(inbound_stream) == stream_path($client)) and
+                        $plan.origin.listen == $inbound.listen and
+                        $plan.origin.port == $inbound.port and
+                        $plan.origin.tls ==
+                            ((inbound_stream.security // "none") == "tls")
+                    ' >/dev/null
+                done
+            done
+        done
+    """, timeout=60)
+
+
 def main():
     from probe_matrix import run_probe_matrix
 
@@ -11923,3 +12746,1694 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+
+def test_lifecycle_required_backup_failure_preserves_destination():
+    run_bash(r'''
+        set -e
+        source ./xray_2go.sh
+        mkdir -p "$WORK_DIR"
+        dest="$WORK_DIR/backup-target"
+        for writer in atomic_write_with_backup atomic_write_secret_with_backup; do
+            printf old > "$dest"
+            chmod 644 "$dest"
+            cp(){ return 42; }
+            if "$writer" "$dest" new; then exit 7; fi
+            [[ $(cat "$dest") == old ]]
+            unset -f cp
+        done
+        chmod(){ return 42; }
+        if atomic_write_secret_with_backup "$dest" new; then exit 8; fi
+        [[ $(cat "$dest") == old ]]
+        unset -f chmod
+        atomic_write_secret_with_backup "$dest" new
+        [[ $(cat "$dest") == new ]]
+        shopt -s nullglob
+        backups=("$dest".*.bak)
+        [[ ${#backups[@]} == 1 && $(cat "${backups[0]}") == old ]]
+        [[ $(stat -c '%a' "${backups[0]}") == 600 ]]
+        # 新发布的必需备份不能被未来时间戳的历史文件挤掉。
+        touch -t 209901010000 "${backups[0]}"
+        atomic_write_secret_with_backup "$dest" newer 1
+        backups=("$dest".*.bak)
+        [[ ${#backups[@]} == 1 && $(cat "${backups[0]}") == new ]]
+        [[ $(cat "$dest") == newer ]]
+    ''')
+
+
+def test_lifecycle_service_mutation_requires_lock():
+    run_bash(r'''
+        set -e
+        source ./xray_2go.sh
+        mutate(){ printf ran >> "$WORK_DIR/mutated"; }
+        command(){ if [[ $* == '-v flock' ]]; then return 1; fi; builtin command "$@"; }
+        if _svc_with_lock mutate; then exit 7; fi
+        [[ ! -e $WORK_DIR/mutated ]]
+        unset -f command
+        flock(){ return 42; }
+        if _svc_with_lock mutate; then exit 8; fi
+        [[ ! -e $WORK_DIR/mutated ]]
+        unset -f flock
+        _svc_with_lock mutate
+        [[ $(cat "$WORK_DIR/mutated") == ran ]]
+    ''')
+
+
+def test_lifecycle_openrc_sysctl_only_removes_exact_legacy_dropin():
+    run_bash(r"""
+        set -e
+        source ./xray_2go.sh
+        mkdir -p "$(dirname "$_SYSCTL_FILE")"
+        original=$'# xray2go managed - do not edit manually\nnet.ipv4.ping_group_range = 0 0'
+        printf '%s\n# local' "$original" >"$_SYSCTL_FILE"
+        lifecycle_rollback_sysctl
+        grep -qx '# local' "$_SYSCTL_FILE"
+        printf '%s' "$original" >"$_SYSCTL_FILE"
+        ln "$_SYSCTL_FILE" "$_SYSCTL_FILE.user"
+        lifecycle_rollback_sysctl
+        [[ -f $_SYSCTL_FILE ]]
+        rm "$_SYSCTL_FILE"
+        ln -s "$_SYSCTL_FILE.user" "$_SYSCTL_FILE"
+        lifecycle_rollback_sysctl
+        [[ -L $_SYSCTL_FILE ]]
+        rm "$_SYSCTL_FILE"
+        mv "$_SYSCTL_FILE.user" "$_SYSCTL_FILE"
+        lifecycle_rollback_sysctl
+        [[ ! -e $_SYSCTL_FILE ]]
+    """)
+
+
+def test_lifecycle_openrc_install_propagates_host_configuration_failures():
+    run_bash(r'''
+        set -e
+        source ./xray_2go.sh
+        st_init
+        st_set '.argo.enabled=false | .reality.enabled=false'
+        for f in clear plugin_refresh_runtime _install_check_port_conflicts download_xray
+        do
+            eval "$f"'(){ :; }'
+        done
+        for f in _enc_prepare config_apply svc_apply_xray svc_reload_daemon
+        do
+            eval "$f"'(){ :; }'
+        done
+        for f in platform_fix_time_sync fw_reconcile svc_enable_start_verify st_persist
+        do
+            eval "$f"'(){ :; }'
+        done
+        _install_detect_existing_xray(){ return 1; }
+        is_openrc(){ return 0; }
+        mkdir -p "$(dirname "$_SYSCTL_FILE")" "$WORK_DIR"
+        chmod 700 "$WORK_DIR"
+        printf local > "$_SYSCTL_FILE"
+        sysctl(){ touch "$WORK_DIR/sysctl-called"; return 42; }
+        lifecycle_apply_hosts_patch(){ return 42; }
+        if module_xray_install_core; then exit 7; fi
+        [[ ! -e $WORK_DIR/sysctl-called ]]
+        lifecycle_apply_hosts_patch(){ :; }
+        module_xray_install_core
+        [[ ! -e $WORK_DIR/sysctl-called && $(<"$_SYSCTL_FILE") == local ]]
+        [[ $(stat -c %a "$WORK_DIR") == 700 ]]
+    ''')
+
+
+def test_single_file_builder_check_works_outside_repository_cwd():
+    import shutil
+    import tempfile
+
+    with tempfile.TemporaryDirectory(prefix="x2g-readonly-build-", dir="/tmp") as temporary:
+        checkout = Path(temporary)
+        shutil.copytree(ROOT / "src", checkout / "src")
+        (checkout / "tools").mkdir()
+        shutil.copy2(ROOT / "tools" / "build-single-file.sh", checkout / "tools" / "build-single-file.sh")
+        shutil.copy2(SCRIPT, checkout / "xray_2go.sh")
+        for path in checkout.rglob("*"):
+            path.chmod(0o555 if path.is_dir() else 0o444)
+        checkout.chmod(0o555)
+
+        def drop_privileges():
+            os.setgroups([])
+            os.setgid(65534)
+            os.setuid(65534)
+
+        try:
+            cp = subprocess.run(
+                ["bash", str(checkout / "tools" / "build-single-file.sh"), "--check"],
+                cwd="/",
+                env={**os.environ, "BASH_ENV": "", "TMPDIR": "/tmp"},
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                timeout=20,
+                check=False,
+                preexec_fn=drop_privileges if os.geteuid() == 0 else None,
+            )
+            assert_true(cp.returncode == 0, f"single-file check failed on read-only checkout: {cp.stdout}")
+            assert_true(
+                (checkout / "xray_2go.sh").read_bytes() == SCRIPT.read_bytes(),
+                "read-only check changed the release artifact",
+            )
+        finally:
+            for path in checkout.rglob("*"):
+                path.chmod(0o755 if path.is_dir() else 0o644)
+            checkout.chmod(0o700)
+
+
+def test_single_file_builder_detects_stale_output_and_rebuilds():
+    import shutil
+    import tempfile
+
+    builder = ROOT / "tools" / "build-single-file.sh"
+    with tempfile.TemporaryDirectory(prefix="x2g-build-") as temporary:
+        checkout = Path(temporary)
+        shutil.copytree(ROOT / "src", checkout / "src")
+        (checkout / "tools").mkdir()
+        shutil.copy2(builder, checkout / "tools" / builder.name)
+        shutil.copy2(SCRIPT, checkout / SCRIPT.name)
+        module = checkout / "src" / "00_bootstrap.sh"
+        module.write_text(module.read_text(encoding="utf-8") + "# build fixture\n", encoding="utf-8")
+        artifact_before = (checkout / SCRIPT.name).read_bytes()
+        stale = subprocess.run(
+            ["bash", str(checkout / "tools" / builder.name), "--check"],
+            cwd="/",
+            env={**os.environ, "BASH_ENV": ""},
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            timeout=20,
+            check=False,
+        )
+        assert_true(stale.returncode == 1, f"stale artifact was accepted: {stale.stdout}")
+        assert_true((checkout / SCRIPT.name).read_bytes() == artifact_before, "check mode modified the artifact")
+        build = subprocess.run(
+            ["bash", str(checkout / "tools" / builder.name)],
+            cwd="/",
+            env={**os.environ, "BASH_ENV": ""},
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            timeout=20,
+            check=False,
+        )
+        assert_true(build.returncode == 0, f"build failed: {build.stdout}")
+        check = subprocess.run(
+            ["bash", str(checkout / "tools" / builder.name), "--check"],
+            cwd="/",
+            env={**os.environ, "BASH_ENV": ""},
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            timeout=20,
+            check=False,
+        )
+        assert_true(check.returncode == 0, f"rebuilt artifact failed check: {check.stdout}")
+        assert_true(
+            not list(checkout.glob(".xray_2go.sh.*")),
+            "builder left temporary files",
+        )
+        (checkout / "src" / "unlisted.sh").write_text("# unlisted\n", encoding="utf-8")
+        unlisted = subprocess.run(
+            ["bash", str(checkout / "tools" / builder.name), "--check"],
+            cwd="/",
+            env={**os.environ, "BASH_ENV": ""},
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            timeout=20,
+            check=False,
+        )
+        assert_true(unlisted.returncode == 1, f"unlisted source module was accepted: {unlisted.stdout}")
+        (checkout / "src" / "unlisted.sh").unlink()
+        (checkout / "src" / ".hidden.sh").write_text("# hidden unlisted\\n", encoding="utf-8")
+        hidden = subprocess.run(
+            ["bash", str(checkout / "tools" / builder.name), "--check"],
+            cwd="/",
+            env={**os.environ, "BASH_ENV": ""},
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            timeout=20,
+            check=False,
+        )
+        assert_true(hidden.returncode == 1, f"hidden source module was accepted: {hidden.stdout}")
+
+
+def test_generated_script_help_runs_without_development_sources():
+    import shutil
+    import tempfile
+
+    with tempfile.TemporaryDirectory(prefix="x2g-artifact-") as temporary:
+        artifact = Path(temporary) / "xray_2go.sh"
+        shutil.copy2(SCRIPT, artifact)
+        cp = subprocess.run(
+            ["bash", str(artifact), "--help"],
+            cwd="/",
+            env={**os.environ, "BASH_ENV": ""},
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            timeout=20,
+            check=False,
+        )
+        assert_true(cp.returncode == 0, f"standalone artifact failed: {cp.stdout}")
+        assert_true("xray2go" in cp.stdout.lower(), "standalone artifact did not show its CLI")
+
+
+# Column-zero definitions include the callbacks in the generated plugin templates.
+_SHELL_FUNCTION = re.compile(r"^([A-Za-z_]\w*)\(\)[ \t]*[{(]", re.MULTILINE)
+_SHELL_VARIABLE = re.compile(r"^(?:readonly[ \t]+)?(_[A-Z][A-Z0-9_]*)=", re.MULTILINE)
+
+
+def _assert_source_owners(functions, variables=None):
+    from collections import Counter
+
+    modules = {p.name: p.read_text(encoding="utf-8") for p in (ROOT / "src").glob("*.sh")}
+    for pattern, expected in ((_SHELL_FUNCTION, functions), (_SHELL_VARIABLE, variables or {})):
+        if not expected:
+            continue
+        owners = {}
+        for module, source in modules.items():
+            for name in pattern.findall(source):
+                owners.setdefault(name, []).append(module)
+        counts = Counter(pattern.findall(TEXT))
+        for module, names in expected.items():
+            for name in names:
+                actual = owners.get(name, [])
+                assert_true(actual == [module], f"{name} owner is {actual}, expected {module}")
+                assert_true(counts[name] == 1, f"{name} occurs {counts[name]} times in release")
+
+
+def test_validation_helpers_have_one_development_source_owner():
+    helpers = {
+        "_edge_json_numbers_valid", "_edge_read_strict_json_object", "_edge_scheme",
+        "_edge_utf8_valid", "cf_edge_port_valid", "ss2022_key_bytes", "ss2022_method_is_valid",
+        "trojan_password_is_valid", "val_argo_auth_state", "val_argo_token", "val_domain",
+        "val_listen_addr", "val_path", "val_plugin_name", "val_port", "val_ss2022_key",
+        "val_ss2022_method", "val_trojan_password", "val_uuid",
+    }
+    helpers.update(name for name in _SHELL_FUNCTION.findall(TEXT)
+                   if name.startswith("val_") or name.endswith("_is_valid"))
+    _assert_source_owners({"03_validation.sh": helpers})
+
+
+def test_state_store_has_one_development_source_owner():
+    state_functions = {
+        "st_get",
+        "st_set",
+        "xpad_of",
+        "port_of",
+        "_st_persist_inner",
+        "_managed_certificate_domains",
+        "_st_track_managed_certificates",
+        "st_persist",
+        "_st_normalize_schema",
+        "_st_read_object",
+        "_st_restore_backup",
+        "_st_offer_recovery",
+        "_st_read_optional_disk_state",
+        "_st_check_disk_state",
+        "_st_refresh_transaction_state",
+        "st_init",
+    }
+    variables = {
+        "_G_STATE", "_G_STATE_DISK", "_G_STATE_BASE", "_CFORIGIN_ISSUE", "_VLQUIC_ISSUE", "_STATE_DEFAULT",
+    }
+    _assert_source_owners({"04_state_store.sh": state_functions}, {"04_state_store.sh": variables})
+
+
+def test_service_plan_file_lock_commit_and_hint_owners_are_separated():
+    owners = {
+        "03_atomic_files_and_locks.sh": {
+            "atomic_write", "_secret_unchanged", "_atomic_backup",
+            "atomic_write_with_backup", "atomic_write_secret",
+            "atomic_write_secret_with_backup", "_transaction_lock_acquire",
+            "_transaction_lock_release", "_deployment_lock_in_scope", "with_lock",
+        },
+        "05_service_plan.sh": {
+            "_edge_port", "_edge_resolve_service_plan", "_argo_service_plan",
+            "_argo_xhttp_split_active",
+        },
+        "10_transactions.sh": {"_commit_port_change_inner", "_commit_port_change"},
+        "16_module_workbench.sh": {
+            "_edge_single_port_valid", "_edge_toggle_tls",
+            "cforigin_print_cloudflare_hint",
+        },
+    }
+    _assert_source_owners(owners, {"05_service_plan.sh": {"_EDGE_PORT", "_EDGE_PROFILES"}})
+
+
+def test_plugin_runtime_functions_have_layered_owners():
+    owners = {
+        "04a_plugin_loader.sh": {
+            "_plugin_path_safe", "_plugin_drop_functions", "_plugin_stage_file",
+            "plugin_load_all", "plugin_refresh_runtime", "plugin_install_builtins",
+            "_plugin_is_managed_builtin", "_plugin_stage_functions",
+        },
+        "04b_client_renderers.sh": {
+            "_enc_generate", "_enc_prepare", "_enc_inbound", "_enc_outbound",
+            "_enc_link", "_render_xray", "_outbound_to_mihomo",
+            "_enc_enabled", "_enc_link_from_outbound",
+            "_render_split_mihomo", "_vless_client_input", "_vless_client_user",
+        },
+        "04c_plugin_registry.sh": {
+            "_plugin_has_capability", "plugin_call", "plugin_filter_links",
+            "_plugin_candidates", "plugin_collect_ports_raw", "plugin_collect_links",
+            "plugin_collect_inbounds",
+            "_plugin_collect_links", "_plugin_collect_module_links", "_plugin_port_rules",
+            "_plugin_snapshot_ensure", "_plugin_snapshot_rebuild", "_plugin_snapshot_stamp",
+            "_plugin_unchanged_builtin", "plugin_is_loaded",
+        },
+        "04d_edge_catalog_policy.sh": {
+            "_edge_validate", "_edge_node_catalog", "_edge_export_policy",
+            "_edge_export_accept", "_edge_nodes",
+            "_argo_trojan_secret", "_argo_trojan_uri", "_edge_client_address",
+            "_edge_nodes_supported",
+        },
+    }
+    _assert_source_owners(owners, {
+        "04b_client_renderers.sh": {"_ENC_CHECK", "_CLIENT_INPUT", "_MIHOMO_XHTTP"},
+    })
+
+
+def test_builtin_protocols_have_one_module_owner_each():
+    owners = {
+        "05_shared_client_transport.sh": {
+            "_argo_xhttp_client_stream", "_argo_xhttp_download_settings",
+            "_cforigin_xhttp_client_stream", "_edge_normal_input", "_ff_xhttp_client_stream",
+            "_reality_xhttp_client_stream", "_vlquic_xhttp_client_stream", "_ws_heartbeat",
+            "_xhttp_client_settings", "_xhttp_client_visible_server_extra",
+            "_xhttp_export_vless_outbound", "_xhttp_link", "_xhttp_link_from_outbound",
+            "_xhttp_server_extra", "_xhttp_saved_profile",
+        },
+        "05_reality_site_probe.sh": {
+            "_reality_site_port", "_reality_target", "_reality_site_domain",
+            "_reality_site_probe",
+        },
+        "05_builtin_argo.sh": {
+            "_argo_xhttp_export_json", "_argo_xhttp_link", "_argo_xhttp_split_inbound",
+            "_plg_argo_capabilities", "_plg_argo_enabled", "_plg_argo_inbound", "_plg_argo_link",
+            "_plg_argo_ports", "_plg_argo_workpage_edit", "_plugin_write_argo",
+        },
+        "05_builtin_ff.sh": {
+            "_plugin_write_ff", "_plg_ff_enabled", "_plg_ff_ports",
+            "_plg_ff_inbound", "_plg_ff_link", "_ff_xhttp_link",
+            "_ff_xhttp_export_json", "_plg_ff_capabilities",
+        },
+        "05_builtin_reality.sh": {
+            "_plugin_write_reality", "_plg_reality_enabled", "_plg_reality_ports",
+            "_plg_reality_inbound", "_plg_reality_link", "_reality_xhttp_link",
+            "_plg_reality_capabilities", "_reality_xhttp_export_json",
+        },
+        "05_builtin_vltcp.sh": {
+            "_plugin_write_vltcp", "_plg_vltcp_enabled", "_plg_vltcp_ports",
+            "_plg_vltcp_inbound", "_plg_vltcp_link",
+            "_plg_vltcp_capabilities",
+        },
+        "05_builtin_ss2022.sh": {
+            "_plugin_write_ss2022", "_plg_ss2022_enabled", "_plg_ss2022_ports",
+            "_plg_ss2022_inbound", "_plg_ss2022_link",
+        },
+        "05_builtin_socks.sh": {
+            "_plugin_write_socks", "_plg_socks_enabled", "_plg_socks_ports",
+            "_plg_socks_inbound", "_plg_socks_link",
+        },
+        "05_builtin_http.sh": {
+            "_plugin_write_http", "_plg_http_enabled", "_plg_http_ports",
+            "_plg_http_inbound", "_plg_http_link",
+        },
+        "05_builtin_cforigin.sh": {
+            "_plugin_write_cforigin", "_cf_origin_tls_json",
+            "_plg_cforigin_workpage_edit", "_plg_cforigin_enabled",
+            "_plg_cforigin_ports", "_plg_cforigin_inbound",
+            "_plg_cforigin_link", "_cforigin_xhttp_link",
+            "_cforigin_xhttp_export_json", "_plg_cforigin_capabilities",
+        },
+        "05_builtin_vlquic.sh": {
+            "_plugin_write_vlquic", "_plg_vlquic_enabled",
+            "_plg_vlquic_ports", "_plg_vlquic_inbound",
+            "_plg_vlquic_link", "_vlquic_xhttp_link",
+            "_plg_vlquic_capabilities", "_vlquic_xhttp_export_json",
+        },
+    }
+    _assert_source_owners(owners)
+
+    # Check the callbacks in each writer's output, independently of the text scan.
+    assert_true(len(owners) == 11, "nine protocol plugins and two shared helper groups expected")
+    callbacks = set()
+    for module, names in owners.items():
+        if not module.startswith("05_builtin_"):
+            continue
+        plugin = module[len("05_builtin_"):-3]
+        callbacks.update((plugin, name) for name in names
+                         if name.startswith("_plg_") or name == "_cf_origin_tls_json")
+    output = run_bash(r"""
+        set -e
+        source ./xray_2go.sh
+        if compgen -A function _plg_ >/dev/null || declare -F _cf_origin_tls_json >/dev/null; then
+            exit 1
+        fi
+        for plugin in argo ff reality vltcp ss2022 socks http cforigin vlquic; do
+            (
+                source <("_plugin_write_$plugin")
+                while read -r _ _ name; do
+                    case "$name" in
+                        _plg_*|_cf_origin_tls_json) printf '%s %s\n' "$plugin" "$name" ;;
+                    esac
+                done < <(declare -F)
+            )
+        done
+    """)
+    actual = {tuple(line.split()) for line in output.splitlines()}
+    assert_true(actual == callbacks, f"unexpected template callbacks: {actual ^ callbacks}")
+
+
+def test_config_crypto_application_and_snapshot_owners_are_separated():
+    owners = {
+        "09_crypto_material.sh": {
+            "crypto_gen_uuid", "crypto_gen_reality_keypair",
+            "_crypto_random_hex", "crypto_gen_ss2022_key",
+            "crypto_gen_reality_sid", "crypto_gen_trojan_password",
+        },
+        "09_config_synthesis.sh": {
+            "_is_wild_listen", "config_build_inbounds",
+            "config_synthesize", "config_print_nodes",
+        },
+        "09_config_application.sh": {"_config_apply_inner", "config_apply"},
+        "10_transactions.sh": {
+            "_transaction_collect_artifacts", "_transaction_snapshot_file",
+            "_transaction_snapshot_argo_binary", "_transaction_snapshot_files",
+        },
+    }
+    _assert_source_owners(owners)
+
+
+def test_reality_keypair_state_write_failure_aborts_rotation():
+    out = run_bash(r'''
+        set -e
+        source ./xray_2go.sh
+        [[ "$WORK_DIR" == "$X2G_TEST_ROOT"/* ]]
+        mkdir -p "$WORK_DIR"
+        cat > "$XRAY_BIN" <<'CORE'
+#!/bin/bash
+[[ $1 == x25519 ]] || exit 1
+printf 'Private: %032d\nPublic: %032d\n' 1 2
+CORE
+        chmod 755 "$XRAY_BIN"
+        _G_STATE='{}'
+        log_ok() { echo reported-success; }
+        crypto_gen_reality_keypair
+        jq -e '.reality | (.pvk | length) == 32 and (.pbk | length) == 32' <<< "$_G_STATE" >/dev/null
+        st_set() { echo write-rejected; return 1; }
+        _module_save_fields_inner() { echo sid-saved; }
+        if _module_reality_regenerate_keys_inner; then echo accepted; else echo aborted; fi
+    ''')
+    assert out.splitlines() == ["reported-success", "write-rejected", "aborted"], out
+
+
+def test_service_and_transaction_modules_have_single_responsibility_owners():
+    owners = {
+        "06_firewall.sh": {
+            "fw_desired_rules",
+            "_fw_read_managed_rules", "_fw_mark_rule", "_fw_unmark_rule",
+            "_fw_has_nftables", "_fw_select_backend", "_fw_nft_handles",
+            "_fw_rule_state", "_fw_nft_remove_empty", "_fw_change_backend",
+            "_fw_state_matches", "_fw_apply_step", "_fw_ledger_snapshot_state",
+            "_fw_restore_removed_rule_record", "_fw_undo_step", "_fw_scope_begin",
+            "_fw_keep_snapshot", "_fw_finish_standalone", "_fw_run",
+            "_fw_open_port_backend", "_fw_open_port_inner", "_fw_open_port",
+            "_fw_close_port", "_fw_close_port_inner", "fw_reconcile",
+            "_fw_restore_ledger", "_fw_restore_managed_snapshot", "fw_force_cleanup",
+        },
+        "07_lifecycle.sh": {
+            "lifecycle_rollback_sysctl",
+            "lifecycle_apply_hosts_patch", "lifecycle_rollback_hosts",
+        },
+        "08_service_adapters.sh": {
+            "svc_exec", "_svc_systemd_inactive_state", "_svc_runtime_state",
+            "_svc_systemd_unit_presence", "svc_status", "svc_enabled_state",
+            "svc_enabled_status", "svc_is_enabled", "svc_reload_daemon",
+            "svc_exec_mut", "_svc_with_lock", "_svc_openrc_confirm_stopped",
+            "_svc_write_file", "svc_reload_xray",
+            "_svc_remove_units", "_svc_stop_and_disable", "_svc_systemd_apply_enablement",
+            "_svc_systemd_enablement_snapshot", "_svc_systemd_set_wants", "_svc_systemd_wants_ours",
+        },
+        "08_tunnel_runtime.sh": {
+            "_standalone_identity", "_standalone_boot_id", "_standalone_status",
+            "_argo_temporary", "_argo_quick_log_safe", "_argo_domain",
+            "_argo_quick_args", "_argo_quick_template", "_standalone_args",
+            "_argo_quick_start",
+            "_standalone_service",
+        },
+        "08_web_service.sh": {
+            "_web_binary_snapshot", "_web_prepare_binary", "_web_binary_owned",
+            "_web_config", "_svc_tpl_web_systemd", "_svc_tpl_web_openrc",
+            "_web_owned", "_web_config_owned", "_web_unit", "_web_snapshot", "_web_start",
+            "_web_deb_binary",
+        },
+        "08_managed_services.sh": {
+            "_svc_tpl_xray_systemd", "_svc_tpl_xray_openrc_legacy",
+            "_svc_tpl_xray_openrc", "_svc_tpl_tunnel_systemd", "_svc_tpl_tunnel_openrc",
+            "_svc_write_argo_env", "_openrc_supervision_available", "svc_apply_xray",
+            "svc_apply_tunnel", "svc_restart_xray", "svc_enable_start_verify",
+            "_xray_listeners_ready", "svc_verify_health",
+        },
+        "10_transactions.sh": {
+            "_transaction_begin", "_transaction_restore_files", "_transaction_service_snapshot",
+            "_transaction_enablement_snapshot", "_transaction_apply_service_enablement",
+            "_transaction_restore_service", "_transaction_record_openrc_start",
+            "_transaction_restore_openrc_before_files", "_transaction_rollback_stop_standalone",
+            "_transaction_rollback",
+            "_transaction_end", "_transaction_run", "_transaction_collect_artifacts",
+            "_transaction_snapshot_file", "_transaction_snapshot_argo_binary",
+            "_transaction_snapshot_files", "_commit_state_and_firewall", "_commit_inner",
+            "_commit", "_commit_port_change", "_commit_port_change_inner",
+        },
+        "11_module_operations.sh": {
+            "_module_disable_commit_inner", "_module_disable_commit",
+            "_module_enable_commit_inner", "_module_enable_commit",
+            "_module_save_fields", "_module_save_fields_inner",
+            "_module_update_state_transaction", "_module_update_listen_transaction_inner",
+            "_module_update_listen_transaction", "_module_enable_transaction_inner",
+            "_module_enable_transaction", "_module_disable_transaction_inner",
+            "_module_disable_transaction", "_module_enable_with_state",
+            "_module_ff_enable_prepare", "_module_reality_enable_prepare",
+            "_ss2022_validate_key_mode", "_ss2022_validate_credentials",
+            "_ss2022_prepare_credentials", "_module_ss2022_enable_prepare",
+            "_ss2022_disable_state", "_ss2022_select_method",
+            "_ss2022_update_credentials", "_module_ss2022_apply_credentials",
+            "_module_cforigin_enable_prepare", "_reality_uninstall_prepare",
+            "_module_vltcp_uninstall_prepare", "_cforigin_read_transport",
+            "_cforigin_save_transport", "_module_cforigin_save_domain",
+            "_argo_activate_tunnel",
+        },
+        "16_module_actions.sh": {
+            "module_update_port_action", "module_update_listen_action", "module_ff_enable",
+            "module_ff_disable", "module_reality_enable", "module_reality_disable",
+            "module_vltcp_enable", "module_vltcp_disable", "module_socks_action",
+            "module_socks_enable", "module_socks_disable", "module_ss2022_enable",
+            "module_ss2022_disable", "module_ss2022_uninstall", "module_http_action",
+            "module_http_enable", "module_http_disable", "module_cforigin_enable",
+            "module_cforigin_disable", "module_ff_uninstall", "module_reality_uninstall",
+            "module_vltcp_uninstall", "module_socks_uninstall", "module_http_uninstall",
+            "module_vlquic_uninstall", "module_cforigin_uninstall",
+        },
+    }
+    _assert_source_owners(owners)
+
+
+def test_certificate_tunnel_download_and_install_owners_are_separated():
+    owners = {
+        "12_certificate_integrations.sh": {
+            "_cert_prompt_email", "_cert_prompt_secret", "_cert_prompt_file",
+            "_tls_cert_config", "cforigin_config_cert", "_cforigin_check_ready",
+            "_cforigin_check_origin_tls", "_check_tls_certificate",
+            "vlquic_config_cert", "_vlquic_check_ready", "_vlquic_apply_cert",
+        },
+        "12_certificate_manager.sh": {
+            "_cert_runtime_fingerprint", "_cert_resolve_path", "_cert_affected_inbounds",
+            "_cert_write_paths", "_cert_check_destination", "_cert_check_impact",
+            "_cert_apply_draft", "module_cforigin_update_cert", "_cert_read_draft",
+            "_cert_preview", "_cert_submit_draft", "_module_update_certificate",
+            "_cert_schedule_status", "module_vlquic_update_cert",
+        },
+        "15_service_lifecycle.sh": {
+            "_install_detect_existing_xray", "_install_check_port_conflicts",
+            "module_xray_install_core", "module_xray_uninstall",
+            "_uninstall_certificate_domains", "_uninstall_managed_files",
+            "_uninstall_service_is_managed", "_uninstall_script_is_managed",
+            "_uninstall_pending", "_uninstall_write_pending", "_uninstall_finish_locked",
+            "_web_uninstall", "_module_xray_uninstall_locked",
+        },
+        "14_xray_upgrade.sh": {
+            "_xray_health_check", "_xray_latest_tag", "_xray_download_from_mirrors",
+            "_xray_binary_tag", "_xray_stage_release", "_xray_upgrade_hash",
+            "_xray_upgrade_no_pending_rollback", "_xray_upgrade_check_current",
+            "_xray_upgrade_write_record", "_xray_upgrade_note_phase", "_xray_upgrade_cleanup",
+            "_xray_upgrade_service_state", "_xray_upgrade_task", "_xray_upgrade_cancel_task",
+            "_xray_upgrade_test_config", "_update_wait_for_go", "_xray_upgrade_locked",
+            "_xray_upgrade_already_latest_locked", "_core_target", "_core_check",
+            "module_xray_upgrade",
+            "download_xray",
+        },
+        "15_script_handoff.sh": {
+            "shortcut_is_managed", "_script_candidate_compatible",
+            "_script_handoff_candidate_gate", "_install_main_script",
+            "module_config_update_shortcut", "_module_config_save_uuid",
+            "module_config_update_uuid",
+        },
+        "14_downloads.sh": {
+            "_alpine_download_cloudflared", "download_cloudflared",
+        },
+        "13_tunnel_integration.sh": {
+            "_argo_gen_yml_cred", "_argo_gen_yml_token", "_argo_prepare_fixed_tunnel_from_state",
+            "_argo_read_transport", "_argo_sync_apply", "_argo_update_credential", "_argo_version",
+            "_module_argo_update_auth_impl", "_module_argo_update_auth_protocol_impl",
+            "_module_argo_update_domain_impl", "_module_argo_update_port_inner",
+            "_module_argo_update_protocol_impl", "_module_argo_update_trojan_password_impl",
+            "argo_apply_fixed_tunnel_from_state", "argo_check_health",
+            "module_argo_update_action", "module_argo_update_auth",
+            "module_argo_update_auth_protocol", "module_argo_update_domain",
+            "module_argo_update_port", "module_argo_update_protocol",
+            "module_argo_update_trojan_password",
+        },
+    }
+    owners["13_tunnel_integration.sh"].update(
+        name for name in _SHELL_FUNCTION.findall(TEXT)
+        if name.startswith(("_module_argo_update_", "module_argo_update_"))
+    )
+    _assert_source_owners(owners)
+
+
+def test_workbench_diagnostics_and_cli_owners_are_separated():
+    owners = {
+        "16_install_wizard.sh": {
+            "install_plan_reset_defaults", "install_plan_has_enabled_module",
+            "_install_plan_rows", "install_plan_validate", "_install_issue_certs_and_start",
+            "install_execute_current_plan", "install_wizard_render", "install_wizard_confirm",
+            "install_wizard_require_argo_domain", "install_wizard_require_argo_auth",
+            "install_wizard_menu", "install_plan_menu", "module_xray_install", "_quick_deploy",
+        },
+        "16_node_exports.sh": {
+            "module_show_nodes", "module_nodes_show",
+            "_menu_node_health", "_menu_nodes_append", "_menu_node_formats", "_menu_nodes", "_menu_nodes_inner",
+            "_argo_xhttp_export_mihomo", "_argo_xhttp_mihomo_warn_differences",
+        },
+        "16_module_workbench.sh": {
+            "_workpage_scope", "_workpage_apply", "_workpage_ui_width", "_workpage_ui_table",
+            "_workpage_rows", "_workpage_render", "_workpage_action", "_workpage_edit",
+            "_workpage_ready", "_workpage", "_workbench_certificates", "_menu_certificates",
+            "_edge_single_port_valid", "cforigin_print_cloudflare_hint", "_edge_toggle_tls",
+        },
+        "16_backup_restore.sh": {"_backup_local", "_restore_local_read", "_restore_local_apply"},
+        "17_diagnostics.sh": {
+            "_config_listeners", "_doctor", "_doctor_edge_http", "_doctor_listening_ports",
+            "_doctor_resources", "_doctor_site_headers", "_doctor_site_listeners",
+            "_doctor_transaction_rollbacks",
+        },
+        "18_cli.sh": {"usage", "parse_args", "cli_install", "cli_dispatch"},
+        "18_entrypoint.sh": {"main"},
+        "16_xhttp_workbench.sh": {
+            "_argo_split_menu", "_argo_split_summary", "_argo_xhttp_check_profile_split",
+            "_argo_xhttp_check_split_port", "_argo_xhttp_menu", "_argo_xhttp_render_status",
+            "_argo_xhttp_set_profile", "_cforigin_xhttp_menu", "_cforigin_xhttp_render_status",
+            "_cforigin_xhttp_set_profile", "_direct_xhttp_menu", "_ff_xhttp_render_status",
+            "_ff_xhttp_set_profile", "_reality_xhttp_render_status", "_reality_xhttp_set_profile",
+            "_unified_runtime_fn_or_plan", "_vlquic_xhttp_render_status",
+            "_vlquic_xhttp_set_profile", "_xhttp_apply_profile", "_xhttp_edit_advanced",
+            "_xhttp_edit_common", "_xhttp_edit_field", "_xhttp_legacy_padding",
+            "_xhttp_render_status_with_legacy_padding",
+            "_xhttp_set_profile", "_xhttp_store_profile", "_xhttp_validate_profile",
+            "unified_menu_argo", "unified_menu_cforigin", "unified_menu_freeflow",
+            "unified_menu_http", "unified_menu_reality", "unified_menu_socks",
+            "unified_menu_ss2022", "unified_menu_vlquic", "unified_menu_vltcp",
+        },
+        "16_menus_and_workbench.sh": {
+            "_menu_argo_sync", "_module_register_actions", "menu", "module_dispatch",
+        },
+    }
+    _assert_source_owners(owners, {"16_backup_restore.sh": {"_LOCAL_BACKUP"}})
+
+
+def test_transaction_temp_failure_restores_argo_files_before_returning():
+    out = run_bash(r'''
+        source ./xray_2go.sh
+        set -e
+        st_init
+        mkdir -p "$WORK_DIR"
+        printf 'original' > "$WORK_DIR/tunnel.yml"
+        before=$_G_STATE
+        svc_status() { return 1; }
+        _transaction_enablement_snapshot() { printf disabled; }
+        _svc_stop_and_disable() { :; }
+        _svc_remove_units() { :; }
+        _transaction_restore_service() { :; }
+        _fw_restore_managed_snapshot() { :; }
+        mktemp() {
+            case "$*" in
+                *'/.tmp_'*) touch "$WORK_DIR/failed"; return 1 ;;
+                *) command mktemp "$@" ;;
+            esac
+        }
+        if module_argo_uninstall; then exit 2; fi
+        [[ -e $WORK_DIR/failed && $(cat "$WORK_DIR/tunnel.yml") == original ]]
+        [[ $_TXN_ACTIVE == 0 && -z $_TXN_DIR && $_G_STATE == "$before" ]]
+        echo ROLLED_BACK
+    ''')
+    assert "ROLLED_BACK" in out
+
+
+def test_config_status_error_aborts_commit_and_restores_config():
+    run_bash(r'''
+        source ./xray_2go.sh
+        set -e
+        st_init
+        mkdir -p "$WORK_DIR"
+        printf 'original' > "$CONFIG_FILE"
+        before=$_G_STATE
+        _transaction_enablement_snapshot() { printf disabled; }
+        _transaction_restore_service() { :; }
+        _fw_restore_managed_snapshot() { :; }
+        _plugin_snapshot_ensure() { :; }
+        config_synthesize() { printf '{}'; }
+        svc_exec() {
+            [[ $1 == status ]] || return 99
+            if [[ $2 == "$_SVC_XRAY" && $(cat "$CONFIG_FILE") != original ]]; then
+                touch "$WORK_DIR/checked"
+                return "$status"
+            fi
+            return 0
+        }
+        svc_reload_xray() { touch "$WORK_DIR/reloaded"; }
+        st_persist() { touch "$WORK_DIR/persisted"; }
+        fw_reconcile() { touch "$WORK_DIR/reconciled"; }
+        for status in 2 127; do
+            if _module_save_fields ff '.ff.enabled=true | .ff.path="/new"'; then exit 2; fi
+            [[ -f $WORK_DIR/checked && $(cat "$CONFIG_FILE") == original && $_G_STATE == "$before" ]]
+            [[ ! -e $WORK_DIR/reloaded && ! -e $WORK_DIR/persisted && ! -e $WORK_DIR/reconciled ]]
+        done
+    ''')
+
+
+def test_config_stopped_and_absent_services_do_not_start_on_apply():
+    run_bash(r'''
+        source ./xray_2go.sh
+        set -e
+        mkdir -p "$WORK_DIR"
+        config_synthesize() { printf '{}'; }
+        svc_reload_xray() { touch "$WORK_DIR/reloaded"; }
+        for status in 1 3; do
+            _svc_runtime_state() { return "$status"; }
+            svc_exec() { return "$status"; }
+            config_apply
+            [[ ! -e $WORK_DIR/reloaded ]]
+        done
+        config_apply '' force
+        [[ -f $WORK_DIR/reloaded ]]
+    ''')
+
+
+def test_service_restart_only_reports_success_and_records_hash_after_health():
+    run_bash(r'''
+        source ./xray_2go.sh
+        set -e
+        mkdir -p "$WORK_DIR"
+        printf '{}' > "$CONFIG_FILE"
+        printf 'original' > "$_CONFIG_HASH_FILE"
+        svc_apply_xray() { :; }
+        svc_reload_daemon() { :; }
+        svc_exec_mut() { echo "$1" >> "$WORK_DIR/actions"; }
+        svc_verify_health() { return "$health"; }
+        log_ok() { touch "$WORK_DIR/success"; }
+        health=1
+        if svc_restart_xray; then exit 1; fi
+        [[ ! -e $WORK_DIR/success && $(cat "$_CONFIG_HASH_FILE") == original ]]
+        health=0
+        svc_restart_xray
+        [[ -e $WORK_DIR/success && $(cat "$_CONFIG_HASH_FILE") != original ]]
+        svc_reload_xray
+        svc_restart_xray
+        [[ $(grep -c '^restart$' "$WORK_DIR/actions") == 3 ]]
+    ''')
+
+
+def test_standalone_reserved_ssh_port_blocks_cli_plan_and_preview():
+    run_bash(r'''
+        source ./xray_2go.sh
+        set -e
+        st_init
+        plugin_refresh_runtime
+        is_standalone() { return 0; }
+        SERVER_PORT=29473
+        _transaction_run() { touch "$WORK_DIR/deployed"; }
+        _port_mgr_in_use_proto() { return 1; }
+        parse_args reality -p "$SERVER_PORT"
+        if cli_install; then exit 1; fi
+        [[ ! -e $WORK_DIR/deployed ]]
+        preset_apply_reality_tcp_default 29474
+        install_plan_validate
+        st_set '.ports.reality=29473'
+        if install_plan_validate; then exit 2; fi
+        if _workpage_ready reality; then exit 3; fi
+        fw_desired_rules() { echo 29473/tcp; }
+        if _install_check_port_conflicts preview; then exit 4; fi
+        SERVER_PORT=''
+        install_plan_validate
+    ''')
+
+
+def test_random_port_fallback_retries_distinct_candidates_without_shuf():
+    run_bash(r'''
+        source ./xray_2go.sh
+        set -e
+        mkdir -p "$WORK_DIR"
+        shuf() { return 127; }
+        awk() { printf '20000'; }
+        _port_mgr_in_use_proto() {
+            [[ $1 == both && $2 -ge 10000 && $2 -le 60000 ]] || return 2
+            if [[ ! -e $WORK_DIR/first ]]; then echo "$2" > "$WORK_DIR/first"; fi
+            [[ $2 == "$(cat "$WORK_DIR/first")" ]]
+        }
+        port=$(port_mgr_random_proto both)
+        [[ $port != "$(cat "$WORK_DIR/first")" ]]
+    ''')
+
+
+def test_state_read_returns_failure_for_jq_errors_but_not_missing_fields():
+    run_bash(r'''
+        source ./xray_2go.sh
+        set -e
+        _G_STATE='{"argo":true,"ff":{"enabled":false}}'
+        value=$(st_get '.ff.missing')
+        [[ -z $value && $(st_get '.ff.enabled') == false ]]
+        if value=$(st_get '.argo.edge_address'); then exit 1; fi
+        [[ -z $value ]]
+        if st_get '.broken['; then exit 2; fi
+        if _cert_runtime_fingerprint cforigin; then :; else exit 4; fi
+        _G_STATE='{"cforigin":true,"ff":true}'
+        if _cert_runtime_fingerprint cforigin; then exit 5; fi
+        st_persist() { touch "$X2G_TEST_ROOT/unexpected"; }
+        if _module_save_fields_inner ff '.'; then exit 6; fi
+        [[ ! -e $X2G_TEST_ROOT/unexpected ]]
+        _G_STATE='not-json'
+        if st_get '.ff'; then exit 3; fi
+    ''')
+
+
+def test_governance_uuid_lookup_error_never_rotates_existing_identity():
+    run_bash(r"""
+        source ./xray_2go.sh
+        set -e
+        mkdir -p "$WORK_DIR"
+        st_init
+        cp "$STATE_FILE" "$WORK_DIR/original"
+        crypto_gen_uuid() { touch "$WORK_DIR/generated"; return 1; }
+        st_get() { [[ $1 != .uuid ]] || return 5; }
+        if st_init; then exit 1; fi
+        _G_STATE_DISK=''
+        _G_STATE_BASE=$_G_STATE
+        if _st_refresh_transaction_state; then exit 2; fi
+        [[ ! -e $WORK_DIR/generated ]]
+        cmp "$STATE_FILE" "$WORK_DIR/original"
+    """)
+
+
+def test_governance_install_cannot_skip_invalid_enabled_module_on_query_error():
+    run_bash(r"""
+        source ./xray_2go.sh
+        set -e
+        st_init
+        plugin_refresh_runtime
+        st_set '.argo.enabled=false | .ff.enabled=true | .ff.protocol="invalid_probe" |
+                .http.enabled=true | .http.user="test" | .http.pass="test"'
+        if install_plan_validate; then exit 1; fi
+        st_set '.ff.protocol="ws"'
+        install_plan_validate
+        eval "$(declare -f st_get | sed '1s/st_get/_read_original/')"
+        st_get() {
+            if [[ $1 == *enabled* ]]; then
+                touch "$X2G_TEST_ROOT/query-failed"
+                return 5
+            fi
+            _read_original "$@"
+        }
+        if install_plan_validate; then exit 2; fi
+        [[ -f $X2G_TEST_ROOT/query-failed ]]
+        st_get() { _read_original "$@"; }
+        jq() { return 5; }
+        if install_plan_validate; then exit 3; fi
+    """)
+
+
+def test_governance_install_cannot_omit_certificate_snapshot_on_enabled_query_error():
+    run_bash(r"""
+        source ./xray_2go.sh
+        set -e
+        st_init
+        _CFORIGIN_ISSUE=(issue fixture origin.example.org)
+        install_plan_validate() { :; }
+        _transaction_run() { touch "$X2G_TEST_ROOT/transaction-started"; }
+        eval "$(declare -f st_get | sed '1s/st_get/_read_original/')"
+        st_get() { [[ $1 != '.cforigin.enabled' ]] || return 5; _read_original "$@"; }
+        if install_execute_current_plan; then exit 1; fi
+        [[ ! -e $X2G_TEST_ROOT/transaction-started ]]
+    """)
+
+
+def test_governance_hup_rolls_back_before_state_commit():
+    with XraySandbox() as box:
+        env = box.environment()
+        env.pop("BASH_ENV", None)
+        cp = subprocess.run(["bash", "--noprofile", "--norc", "-c", r"""
+            source ./xray_2go.sh
+            st_init || exit 1
+            mkdir -p "$WORK_DIR"
+            printf original > "$CONFIG_FILE"
+            _transaction_enablement_snapshot() { printf disabled; }
+            _transaction_restore_service() { :; }
+            _fw_restore_managed_snapshot() { :; }
+            _plugin_snapshot_ensure() { :; }
+            config_synthesize() { printf '{}'; }
+            svc_exec() { [[ $1 == status ]]; }
+            svc_exec_mut() { return 1; }
+            svc_reload_xray() { :; }
+            fw_reconcile() { return 1; }
+            st_persist() {
+                [[ $(<"$CONFIG_FILE") == '{}' ]] || exit 3
+                touch "$X2G_TEST_ROOT/window"
+                kill -HUP "$BASHPID"
+                return 1
+            }
+            _module_save_fields ff '.ff.enabled=true | .ff.path="/new"'
+        """], cwd=ROOT, env=env, start_new_session=True, capture_output=True, timeout=15, check=False)
+        assert (box.root / "window").exists()
+        assert (box.root / "etc/xray2go/config.json").read_text() == "original"
+        assert cp.returncode == 129
+
+
+def test_governance_hup_after_script_handoff_rolls_back():
+    with XraySandbox() as box:
+        env = box.environment()
+        env.pop("BASH_ENV", None)
+        cp = subprocess.run(["bash", "--noprofile", "--norc", "-c", r"""
+            source ./xray_2go.sh
+            set -e
+            st_init
+            mkdir -p "$WORK_DIR"
+            exec 9>"$_LOCK_FILE"
+            flock -x 9
+            _TXN_LOCK_FD=9 _TXN_LOCK_BORROWED=1
+            _script_handoff_candidate_gate "$X2G_TEST_ROOT" 0
+            [[ -f $X2G_TEST_ROOT/ready ]]
+            printf original > "$CONFIG_FILE"
+            svc_status() { return 1; }
+            svc_enabled_state() { printf disabled; }
+            _transaction_begin
+            printf changed > "$CONFIG_FILE"
+            kill -HUP "$BASHPID"
+            exit 42
+        """], cwd=ROOT, env=env, start_new_session=True, capture_output=True, timeout=15, check=False)
+        assert cp.returncode == 129, cp.returncode
+        assert (box.root / "etc/xray2go/config.json").read_text() == "original"
+
+
+def test_governance_exit_during_transaction_restores_published_config():
+    with XraySandbox() as box:
+        env = box.environment()
+        env.pop("BASH_ENV", None)
+        cp = subprocess.run(["bash", "--noprofile", "--norc", "-c", r"""
+            source ./xray_2go.sh
+            st_init || exit 1
+            mkdir -p "$WORK_DIR"
+            printf original > "$CONFIG_FILE"
+            _transaction_enablement_snapshot() { printf disabled; }
+            svc_status() { return 1; }
+            _fw_scope_begin() { :; }
+            _transaction_begin || exit 2
+            printf changed > "$CONFIG_FILE"
+            exit 41
+        """], cwd=ROOT, env=env, start_new_session=True, capture_output=True, timeout=15, check=False)
+        assert cp.returncode == 41, (cp.returncode, cp.stderr)
+        assert (box.root / "etc/xray2go/config.json").read_text() == "original"
+
+
+def test_governance_plugin_refresh_preserves_private_directories():
+    run_bash(r"""
+        source ./xray_2go.sh
+        set -e
+        mkdir -p "$PLUGIN_DIR"
+        chmod 750 "$WORK_DIR"
+        chmod 700 "$PLUGIN_DIR"
+        plugin_refresh_runtime
+        [[ $(stat -c %a "$WORK_DIR") == 750 && $(stat -c %a "$PLUGIN_DIR") == 700 ]]
+    """)
+
+
+def test_edge_cforigin_catalog_does_not_evaluate_argo_split():
+    run_bash(r"""
+        source ./xray_2go.sh
+        set -e
+        st_init
+        st_set '.cforigin.enabled=true | .cforigin.domain="origin.example.org" |
+                .cforigin.edge_address="198.51.100.8" | .argo.enabled=false'
+        plan=$(_edge_resolve_service_plan cforigin <<<"$_G_STATE")
+        _argo_xhttp_split_active() { touch "$X2G_TEST_ROOT/incorrect-split-check"; return 0; }
+        _edge_node_catalog "$plan" >/dev/null
+        [[ ! -e $X2G_TEST_ROOT/incorrect-split-check ]]
+    """)
+
+
+def test_governance_encrypted_enabled_output_never_becomes_exported_node():
+    run_bash(r"""
+        source ./xray_2go.sh
+        set -e
+        st_init
+        _PLUGIN_REGISTRY=(fixture)
+        _plg_fixture_capabilities() { printf 'encryption\n'; }
+        _plg_fixture_link() { :; }
+        _plg_fixture_enabled() { printf 'fixture://status\n'; return 0; }
+        _enc_enabled() { return 0; }
+        _enc_link() { printf 'fixture://actual\n'; }
+        [[ $(plugin_collect_links fixture) == 'fixture://actual' ]]
+        [[ $(plugin_collect_links) == 'fixture://actual' ]]
+    """)
+
+
+
+def test_governance_external_enabled_output_never_becomes_exported_node():
+    run_bash(r"""
+        source ./xray_2go.sh
+        set -e
+        st_init
+        _PLUGIN_REGISTRY=(fixture)
+        _plg_fixture_enabled() { printf 'true\n'; return 0; }
+        _plg_fixture_link() { printf 'fixture://valid\n'; }
+        [[ $(plugin_collect_links fixture) == 'fixture://valid' ]]
+        [[ $(plugin_collect_links) == 'fixture://valid' ]]
+        [[ -z $(install_plan_has_enabled_module) ]]
+    """)
+
+
+def test_governance_disabled_plugin_never_emits_links():
+    run_bash(r"""
+        source ./xray_2go.sh
+        set -e
+        st_init
+        _PLUGIN_REGISTRY=(dummy)
+        _plg_dummy_enabled() { return 1; }
+        _plg_dummy_ports() { :; }
+        _plg_dummy_inbound() { :; }
+        _plg_dummy_link() { touch "$X2G_TEST_ROOT/called"; echo 'dummy://test'; }
+        [[ -z $(_plugin_collect_links) && -z $(_plugin_collect_links dummy) ]]
+        [[ ! -e $X2G_TEST_ROOT/called ]]
+        _plg_dummy_enabled() { return 0; }
+        [[ $(_plugin_collect_links) == dummy://test ]]
+    """)
+
+
+def test_governance_preflight_failure_allows_recovery_before_uninstall_only():
+    run_bash(r"""
+        source ./xray_2go.sh
+        set -e
+        mkdir -p "$_CERT_DIR"
+        printf bad >"$STATE_FILE"
+        printf '{}' >"$STATE_FILE.bak"
+        _uninstall_service_is_managed() { exit 99; }
+        if _module_xray_uninstall_locked; then exit 1; fi
+        [[ ! -e $_UNINSTALL_PENDING ]]
+        _st_restore_backup "$STATE_FILE.bak"
+        printf bad >"$STATE_FILE"
+        _uninstall_write_pending
+        if _module_xray_uninstall_locked; then exit 2; fi
+        [[ -f $_UNINSTALL_PENDING ]]
+        if _st_restore_backup "$STATE_FILE.bak"; then exit 3; fi
+    """)
+
+
+def test_m15_secret_transport():
+    cp = run_bash_result(r"""
+        source ./xray_2go.sh
+        set -e
+        st_init
+        plugin_refresh_runtime
+        platform_get_realip() { echo 192.0.2.10; }
+        secret='m15Sensitive+#"中文'
+        prompt_secret() { printf -v "$2" '%s' "$secret"; }
+        export REAL_JQ=$(type -P jq)
+        cat > "$X2G_TEST_ROOT/jq" <<'WRAPPER'
+#!/usr/bin/env bash
+for arg; do
+    case $arg in
+        *Sensitive*|*b0c1d2e3-f456-4789-9123-0123456789ab*) echo hit >> "$X2G_TEST_ROOT/hits" ;;
+    esac
+done
+exec "$REAL_JQ" "$@"
+WRAPPER
+        chmod 700 "$X2G_TEST_ROOT/jq"
+        PATH=$X2G_TEST_ROOT:$PATH
+        st_set '.uuid=$u | .argo.enabled=false | .vltcp.enabled=true | .http.enabled=true | .socks.enabled=true' \
+            --arg u b0c1d2e3-f456-4789-9123-0123456789ab
+        install_plan_http_update_pass
+        install_plan_socks_update_pass
+        config_synthesize > "$WORK_DIR/result.json"
+        jq -e '[.inbounds[] | select(.protocol=="http" or .protocol=="socks") |
+            (.settings.users // .settings.accounts) | length==1 and .[0].user=="xray2go"] |
+            length==2 and all' "$WORK_DIR/result.json" >/dev/null
+        passes=$(jq -r '.inbounds[] | if .protocol=="http" then .settings.users[0].pass elif .protocol=="socks" then .settings.accounts[0].pass else empty end' "$WORK_DIR/result.json")
+        [[ $passes == "$secret"$'\n'"$secret" ]]
+        links=$(plugin_collect_links)
+        encoded=$(urlencode_path "$secret")
+        [[ $links == *"$encoded"* && $links == *'socks://'* ]]
+        if val_uuid $secret; then exit 4; fi
+        if [[ -s $X2G_TEST_ROOT/hits ]]; then echo argv-hit; fi
+    """)
+    assert cp.returncode == 0
+    assert "argv-hit" not in cp.stdout
+    assert "m15Sensitive" not in cp.stdout
+
+
+def test_m15_secret_transport_keeps_newlines_and_propagates_errors():
+    run_bash(r"""
+        source ./xray_2go.sh
+        set -e
+        st_init
+        pass=$'quote"\nline\n'
+        st_set '.http.pass=$p | .http.user=$u' --arg p "$pass" --arg u 'a b'
+        jq -e '.http.pass=="quote\"\nline\n" and .http.user=="a b"' <<< "$_G_STATE" >/dev/null
+        old=$_G_STATE
+        if st_set '.http.pass=$p' --arg p bad --argjson x '{'; then exit 2; fi
+        [[ $old == "$_G_STATE" ]]
+    """)
+
+
+def test_m15_restore_normalizes_disk_without_backing_up_draft():
+    cp = run_bash_result(r"""
+        source ./xray_2go.sh
+        set -e
+        mkdir -p "$WORK_DIR"
+        st_init
+        st_set 'del(.ports.ss2022) | .ports.vltcp=1234'
+        st_persist
+        st_init
+        st_set '.ports.vltcp=9999'
+        _backup_local
+        [[ $(port_of vltcp) == 9999 ]]
+        _restore_local_read
+        [[ $(port_of vltcp) == 1234 && $(port_of ss2022) == 8388 ]]
+        jq -e '.ports.ss2022==null' "$STATE_FILE" >/dev/null
+        snapshot=$(cat "$_LOCAL_BACKUP")
+        st_set '.ports.vltcp=65536'
+        st_persist
+        if _backup_local; then exit 2; fi
+        [[ $(cat "$_LOCAL_BACKUP") == "$snapshot" ]]
+    """)
+    assert cp.returncode == 0, cp.stdout
+
+
+def test_m15_restore_tunnel_updates_local_origin_and_preserves_stopped():
+    cp = run_bash_result(r"""
+        source ./xray_2go.sh
+        set -e
+        mkdir -p "$WORK_DIR" "${XRAY_BIN%/*}"
+        touch "$XRAY_BIN"
+        chmod 700 "$XRAY_BIN"
+        st_init
+        st_set '.argo.domain="t.example.org" | .argo.enabled=true | .ports.argo=17801'
+        st_persist
+        _backup_local
+        st_set '.ports.argo=17802'
+        st_persist
+        printf '{"TunnelID":"fixture123"}' > "$WORK_DIR/tunnel.json"
+        _argo_gen_yml_cred t.example.org fixture123 "$WORK_DIR/tunnel.json"
+        _uninstall_service_is_managed() { [[ $(port_of argo) == 17802 ]]; }
+        svc_exec_mut() { exit 99; }
+        svc_apply_tunnel() { exit 98; }
+        config_apply() { [[ $(port_of argo) == 17801 ]]; }
+        _commit_state_and_firewall() { st_persist; }
+        _TXN_PRE_TUNNEL_ACTIVE=0
+        _restore_local_apply
+        grep -q 'localhost:17801$' "$WORK_DIR/tunnel.yml"
+        [[ $(jq .ports.argo "$STATE_FILE") == 17801 ]]
+        st_set '.ports.argo=17802 | .argo.token="synthetic"'
+        if _restore_local_apply; then exit 2; fi
+    """)
+    assert cp.returncode == 0, cp.stdout
+
+
+def test_m15_restore_temporary_and_active_tunnel():
+    cp = run_bash_result(r"""
+        source ./xray_2go.sh
+        set -e
+        mkdir -p "$WORK_DIR" "${XRAY_BIN%/*}"
+        touch "$XRAY_BIN"
+        chmod 700 "$XRAY_BIN"
+        st_init
+        st_set '.argo.mode="temporary" | .argo.enabled=true | .ports.argo=17801'
+        st_persist
+        _backup_local
+        st_set '.ports.argo=17802'
+        _TXN_PRE_TUNNEL_ACTIVE=1
+        _uninstall_service_is_managed() { [[ $(port_of argo) == 17802 ]]; }
+        svc_exec_mut() { exit 99; }
+        svc_apply_tunnel() { [[ $(port_of argo) == 17801 ]] && echo template >> "$WORK_DIR/order"; }
+        svc_reload_daemon() { echo reload >> "$WORK_DIR/order"; }
+        config_apply() { echo apply >> "$WORK_DIR/order"; }
+        _argo_activate_tunnel() { [[ $1 == restart ]] && echo restart >> "$WORK_DIR/order"; }
+        _commit_state_and_firewall() { echo commit >> "$WORK_DIR/order"; }
+        _restore_local_apply
+        [[ $(cat "$WORK_DIR/order") == $'template\nreload\napply\nrestart\ncommit' ]]
+    """)
+    assert cp.returncode == 0, cp.stdout
+
+
+def test_m15_cf_zone_authorization_is_not_in_argv():
+    run_bash(r"""
+        source ./xray_2go.sh
+        set -e
+        curl() {
+            [[ $* != *fixtureSecret* ]] || return 42
+            local header
+            IFS= read -r header
+            [[ $header == 'Authorization: Bearer fixtureSecret' ]] || return 43
+            printf '%s' '{"success":true,"result":[{"id":"fixture","name":"example.org"}]}'
+        }
+        [[ $(acme_cf_find_zone example.org fixtureSecret) == fixture ]]
+    """)
+
+
+def test_m15_session_retry_recovery_selection():
+    with XraySandbox() as sandbox:
+        pages = _console_pty(sandbox, r'''
+source ./xray_2go.sh
+mkdir -p "$WORK_DIR"
+printf '{}' > "$STATE_FILE.bak"
+printf '{' > "$STATE_FILE"
+_st_offer_recovery || exit 1
+_st_read_object "$STATE_FILE" >/dev/null || exit 1
+        ''', [('回车退出）: ', '7'), ('回车退出）: ', '1')])
+    assert '无效' in pages[1]
+
+
+def test_m15_session_exit_only_after_complete_uninstall():
+    run_bash(r"""
+        source ./xray_2go.sh
+        set -e
+        _G_INIT_SYS=standalone
+        _menu_collect_status() { _MENU_STATE=running; }
+        _menu_render() { ((views+=1)); }
+        _pause() { :; }
+        _module_xray_uninstall_locked() { return "$result"; }
+        prompt() { printf -v "$2" %s "${answers[i++]}"; }
+        for mode in cancel success failure; do
+            result=0 i=0 views=0
+            answers=(3 5 y 0)
+            case $mode in cancel) answers[2]=n ;; failure) result=1 ;; esac
+            menu
+            if [[ $mode == success ]]; then [[ $views == 1 ]]; else [[ $views == 2 ]]; fi
+        done
+    """)
+    assert "再次执行 u" not in TEXT
+
+
+def test_m15_service_doctor_tunnel_and_unknown_platform():
+    run_bash(r"""
+        source ./xray_2go.sh
+        set -e
+        st_init >/dev/null
+        st_set '.argo.enabled=true | .argo.mode="fixed" | .argo.domain="t.example.org"'
+        st_persist
+        platform_detect_init() { return "$platform"; }
+        _doctor_resources() { :; }
+        _doctor_edge_http() { :; }
+        _config_listeners() { echo '443 tcp'; }
+        _port_mgr_probe() { :; }
+        _xray_upgrade_test_config() { :; }
+        svc_status() { if [[ $1 == "$_SVC_TUNNEL" ]]; then return 1; fi; }
+        platform=1 rc=0
+        out=$(_doctor) || rc=$?
+        [[ $rc == 2 && $out == *未确认* && $out != *服务未运行* ]]
+        platform=0 rc=0
+        out=$(_doctor) || rc=$?
+        [[ $rc == 1 && $out == *Tunnel*未运行* ]]
+        st_set '.argo.enabled=false'
+        st_persist
+        _doctor
+    """)
+
+
+def test_m15_service_prevent_last_inbound_removal():
+    out = run_bash(r"""
+        source ./xray_2go.sh
+        set -e
+        st_init >/dev/null
+        config_build_inbounds() { echo '[]'; }
+        _edge_validate() { :; }
+        if _config_apply_inner; then exit 9; fi
+        [[ ! -e $CONFIG_FILE ]]
+    """)
+    assert '至少一个入站' in out
+
+
+def test_m15_service_stopped_save_feedback():
+    out = run_bash(r"""
+        source ./xray_2go.sh
+        set -e
+        st_init >/dev/null
+        config_synthesize() { echo '{"inbounds":[{"port":1234}]}'; }
+        svc_reload_xray() { echo unexpected; return 1; }
+        _svc_runtime_state() { return 1; }
+        _config_apply_inner
+    """)
+    assert "未重载" in out and "unexpected" not in out
+
+
+def test_m15_draft_retry_after_rollback():
+    run_bash(r"""
+        source ./xray_2go.sh
+        set -e
+        st_init
+        st_set '.argo.enabled=false|.vltcp.enabled=true'
+        before=$_G_STATE
+        prompt(){ IFS= read -r "$2"; }
+        _manage_module_entry_check(){ :; }
+        n=0
+        _transaction_run(){
+            ((n+=1))
+            [[ $(port_of vltcp) == 24680 ]] || return 12
+            if ((n==1)); then _G_STATE=$before; _workpage_rolled_back=1; return 41; fi
+            return 0
+        }
+        _workpage vltcp runtime <<< $'2\n24680\n\ny\n\n0'
+        [[ $n == 2 && $(port_of vltcp) == 24680 ]]
+        _install_check_port_conflicts(){ :; }
+        install_execute_current_plan(){
+            ((n+=1))
+            [[ $(port_of reality) == 34567 ]] || return 12
+            if ((n==3)); then _G_STATE=$before; _workpage_rolled_back=1; return 31; fi
+            return 0
+        }
+        port_mgr_in_use(){ return 1; }
+        _quick_deploy reality <<< $'3\n34567\n\ny\n\n'
+        [[ $n == 4 && $(port_of reality) == 34567 ]]
+    """)
+
+
+def test_m15_draft_exit_and_reset_failure():
+    out = run_bash(r"""
+        source ./xray_2go.sh
+        set -e
+        st_init
+        _CFORIGIN_ISSUE=(keep)
+        st_get(){ return 7; }
+        prompt(){ IFS= read -r "$2"; }
+        _pause(){ :; }
+        install_plan_render_summary(){ :; }
+        install_plan_menu <<< $'9\n0'
+        [[ ${_CFORIGIN_ISSUE[0]} == keep ]]
+    """)
+    assert "重置失败" in out and "已重置" not in out
+
+
+def test_m15_node_authority_and_choice():
+    from urllib.parse import urlsplit
+
+    out = run_bash(r"""
+        source ./xray_2go.sh
+        set -e
+        st_init >/dev/null
+        plugin_refresh_runtime >/dev/null
+        st_set '.http.enabled=true | .socks.enabled=true | .vltcp.enabled=true |
+            .vltcp.listen="2001:db8::42" | .http.listen="127.0.0.1" | .socks.listen="::1"'
+        platform_get_realip(){ echo 192.0.2.10; }
+        _plg_http_link
+        _plg_socks_link
+        _plg_vltcp_link
+        st_set '.http.listen="0.0.0.0"'
+        _plg_http_link
+        platform_get_realip(){ return 1; }
+        [[ -z $(_plg_http_link 2>/dev/null) ]]
+        _node_names=(alpha beta)
+        _node_inputs=('' '')
+        _node_kinds=(link link)
+        _node_links=(first-link second-link)
+        _pause(){ :; }
+        _menu_node_formats 1
+    """)
+    links = [urlsplit(line) for line in out.splitlines() if line.startswith(("http://","socks://","vless://"))]
+    assert [(link.hostname, link.port) for link in links] == [
+        ("127.0.0.1", 1081), ("::1", 1080), ("2001:db8::42", 1234), ("192.0.2.10", 1081)]
+    assert "beta" in out and "second-link" in out and "first-link" not in out
+
+
+def test_m15_node_edge_consent_identifies_target():
+    run_bash(r"""
+        source ./xray_2go.sh
+        set -e
+        prompt(){ [[ $1 == *"$module"* && $1 == *"$host"* ]] || return 1; printf -v "$2" y; }
+        for module in argo cforigin; do
+            host=$module.example.org
+            _edge_export_accept menu "$module" 80 confirm plaintext_vless "$host"
+            if _edge_export_accept batch "$module" 80 confirm plaintext_vless "$host"; then exit 1; fi
+        done
+    """)
+
+
+def test_m15_page_batch_and_query_failure():
+    run_bash(r"""
+        source ./xray_2go.sh
+        set -e
+        st_init
+        st_set '.argo.enabled=false|.vltcp.enabled=true|.http.enabled=true|.http.user="PrivateUser"'
+        _MENU_STATE=stopped
+        prompt(){ printf -v "$2" 0; }
+        mkdir -p "$WORK_DIR"
+        jq(){ echo x >> "$WORK_DIR/count"; command jq "$@"; }
+        for page in _menu_render _menu_inbounds; do
+            : > "$WORK_DIR/count"
+            out=$("$page")
+            [[ $out == *VLESS-TCP*1234* && $out != *PrivateUser* ]]
+            (( $(wc -l < "$WORK_DIR/count") <= 5 ))
+        done
+        jq(){ return 7; }
+        for page in _menu_render _menu_inbounds; do
+            out=$("$page" 2>&1) || :
+            [[ $out == *无法读取* && $out != *未启用* ]]
+        done
+    """)
+
+
+def test_m15_page_color_and_no_terminal():
+    for opt in ("export NO_COLOR=1", "export TERM=dumb"):
+        cp = run_bash_result(opt + r"""
+            source ./xray_2go.sh
+            log_info sample
+            _uninstall_pending(){ return 0; }
+            main
+        """)
+        assert cp.returncode != 0 and "终端" in cp.stdout
+        assert "/dev/tty" not in cp.stdout and "\033" not in cp.stdout
+
+
+def test_m15_nested_headers_stay_in_payload():
+    cp = run_bash_result(r"""
+        source ./xray_2go.sh
+        set -e
+        st_init
+        plugin_refresh_runtime
+        marker=m15PrivateHeader
+        jq(){
+            for arg; do
+                if [[ $arg == *"$marker"* ]]; then echo hit >> "$WORK_DIR/hits"; fi
+            done
+            command jq "$@"
+        }
+        st_set '.cforigin.enabled=true | .cforigin.domain="edge.example.org" |
+            .cforigin.origin_tls=false | .cforigin.protocol="xhttp" | .cforigin.xhttp.server.headers.Authorization=$h' --arg h "$marker"
+        reply=$(_plg_cforigin_inbound)
+        [[ $reply == *"$marker"* ]]
+        _xhttp_render_status_with_legacy_padding cforigin
+        [[ ! -s $WORK_DIR/hits ]]
+    """)
+    assert cp.returncode == 0
+    assert "m15PrivateHeader" not in cp.stdout
+
+
+def test_m15_plugin_refresh_and_plan_cost():
+    run_bash(r"""
+        source ./xray_2go.sh
+        set -e
+        st_init
+        plugin_refresh_runtime
+        basename(){ echo bad >> "$WORK_DIR/basename"; command basename "$@"; }
+        plugin_refresh_runtime
+        jq(){ echo jq >> "$WORK_DIR/calls"; command jq "$@"; }
+        _edge_resolve_service_plan argo <<< "$_G_STATE" >/dev/null
+        [[ $(wc -l < "$WORK_DIR/calls") == 1 ]]
+        [[ ! -e $WORK_DIR/basename ]]
+        if _edge_resolve_service_plan argo <<< "$_G_STATE {}" >/dev/null; then exit 31; fi
+    """)
+
+
+def test_m15_workpage_disable_is_draft_only():
+    run_bash(r"""
+        source ./xray_2go.sh
+        set -e
+        st_init
+        prompt(){ printf -v "$2" y; }
+        for id in argo ff reality vltcp http socks vlquic cforigin; do
+            st_set '.[$m].enabled=true | .ff.protocol="ws"' --arg m "$id"
+            _workpage_edit "$id" d
+            [[ $(st_get '.[$m].enabled' --arg m "$id") == false && ! -e $STATE_FILE ]]
+        done
+    """)
+
+
+def test_m15_wildcard_ipv6_uri_has_single_bracket_pair():
+    from urllib.parse import urlsplit
+
+    out = run_bash(r"""
+        source ./xray_2go.sh
+        set -e
+        st_init >/dev/null
+        plugin_refresh_runtime >/dev/null
+        st_set '.http.enabled=true | .socks.enabled=true | .vltcp.enabled=true |
+            .http.listen="0.0.0.0" | .socks.listen="::" | .vltcp.listen="0.0.0.0"'
+        platform_get_realip(){ echo '[2001:db8::10]'; }
+        _plg_http_link
+        _plg_socks_link
+        _plg_vltcp_link
+    """)
+    links = [urlsplit(line) for line in out.splitlines()
+             if line.startswith(("http://", "socks://", "vless://"))]
+    assert len(links) == 3, out
+    assert {(link.hostname, link.port) for link in links} == {
+        ("2001:db8::10", 1080), ("2001:db8::10", 1081), ("2001:db8::10", 1234)
+    }
+
+
+def test_m15_retry_preserves_fields_completed_by_readiness_prompt():
+    source = (ROOT / "src/16_module_workbench.sh").read_text(encoding="utf-8")
+    workpage = source.split("\n_workpage() {", 1)[1].split("\n_workpage_")[0]
+    ready = workpage.index('_workpage_ready "$_id" || continue')
+    snapshot = workpage.index("_previous=$_G_STATE", ready)
+    assert snapshot > ready, "retry snapshot must include readiness-prompt edits"
+
+
+def test_m15_backup_rejects_unrestorable_empty_inbounds():
+    run_bash(r"""
+        source ./xray_2go.sh
+        set -e
+        mkdir -p "$WORK_DIR"
+        st_init
+        st_set '.vltcp.enabled=true'
+        st_persist
+        _backup_local
+        previous=$(cat "$_LOCAL_BACKUP")
+        st_set 'reduce ["argo","ff","reality","vltcp","vlquic","cforigin","socks","http","ss2022"][] as $m (. ; .[$m].enabled=false)'
+        st_persist
+        if _backup_local; then exit 2; fi
+        [[ $(cat "$_LOCAL_BACKUP") == "$previous" ]]
+    """)
+
+
+def test_m15_backup_and_apply_reject_null_external_inbound():
+    run_bash(r"""
+        source ./xray_2go.sh
+        set -e
+        st_init
+        st_set '.vltcp.enabled=true'
+        st_persist
+        _backup_local
+        cp "$_LOCAL_BACKUP" "$TMPDIR/previous"
+        st_set 'reduce ["argo","ff","reality","vltcp","vlquic","cforigin","socks","http","ss2022"][] as $m (. ; .[$m].enabled=false)'
+        st_persist
+        cat > "$PLUGIN_DIR/fixture.sh" <<'PLUGIN'
+_plg_fixture_enabled(){ [[ $fixture_mode == valid ]]; }
+_plg_fixture_ports(){ if _plg_fixture_enabled; then echo 28877; fi; }
+_plg_fixture_link(){ :; }
+_plg_fixture_inbound(){
+    case $fixture_mode in
+        null) echo null ;;
+        valid) echo '{"listen":"127.0.0.1","port":28877,"protocol":"socks","settings":{"auth":"noauth"}}' ;;
+    esac
+}
+PLUGIN
+        fixture_mode=null
+        plugin_refresh_runtime >/dev/null
+        if plugin_call fixture enabled; then exit 2; fi
+        inbounds=$(config_build_inbounds)
+        jq -e '. == [null]' <<< "$inbounds" >/dev/null
+        if _backup_local; then exit 3; fi
+        cmp -s "$TMPDIR/previous" "$_LOCAL_BACKUP"
+        if config_synthesize apply >/dev/null; then exit 4; fi
+
+        fixture_mode=empty
+        preview=$(config_synthesize)
+        jq -e '.inbounds == []' <<< "$preview" >/dev/null
+        if config_synthesize apply >/dev/null; then exit 5; fi
+
+        fixture_mode=valid
+        config=$(config_synthesize apply)
+        jq -e '.inbounds | length == 1 and .[0].protocol == "socks" and .[0].port == 28877' <<< "$config" >/dev/null
+        _backup_local
+        jq -e '.state.vltcp.enabled == false' "$_LOCAL_BACKUP" >/dev/null
+    """)
+
+
+def test_m15_old_state_missing_module_still_renders_menus():
+    run_bash(r"""
+        source ./xray_2go.sh
+        set -e
+        st_init
+        st_set 'del(.vlquic) | del(.ports.vlquic) | .vltcp.enabled=true'
+        st_persist
+        st_init
+        plugin_refresh_runtime >/dev/null
+        _MENU_STATE=stopped
+        _menu_render >/dev/null
+        _menu_inbounds >/dev/null
+        [[ $(jq -r '.vlquic.enabled | type' <<< "$_G_STATE") == boolean ]]
+        [[ $(jq -r '.ports.vlquic' <<< "$_G_STATE") == 443 ]]
+    """)
+
+
+def test_m15_quick_preset_failure_preserves_custom_install_draft():
+    run_bash(r"""
+        source ./xray_2go.sh
+        set -e
+        st_init
+        st_set '.vltcp.enabled=true | .ports.vltcp=4343'
+        _CFORIGIN_ISSUE=(keep_cf)
+        _VLQUIC_ISSUE=(keep_vl)
+        reality_pick_default_tcp_port(){ return 2; }
+        if _quick_deploy reality; then exit 2; fi
+        [[ $(st_get '.vltcp.enabled') == true ]]
+        [[ $(st_get '.ports.vltcp') == 4343 ]]
+        [[ ${_CFORIGIN_ISSUE[0]} == keep_cf && ${_VLQUIC_ISSUE[0]} == keep_vl ]]
+    """)
+
+
+def test_m15_backup_rejects_enabled_module_without_generated_inbound():
+    run_bash(r"""
+        source ./xray_2go.sh
+        set -e
+        mkdir -p "$WORK_DIR"
+        st_init
+        st_set '.vltcp.enabled=true'
+        st_persist
+        _backup_local
+        previous=$(cat "$_LOCAL_BACKUP")
+        st_set 'reduce ["argo","ff","reality","vltcp","vlquic","cforigin","socks","http","ss2022"][] as $m (. ; .[$m].enabled=false) |
+            .reality.enabled=true | .reality.pvk=null | .reality.pbk=null | .reality.sid=null'
+        st_persist
+        if _backup_local; then exit 2; fi
+        [[ $(cat "$_LOCAL_BACKUP") == "$previous" ]]
+    """)
+
+
+def test_m15_state_normalization_rejects_malformed_enabled_without_rewriting_state():
+    run_bash(r"""
+        source ./xray_2go.sh
+        st_init
+        _G_STATE=$(jq '.vlquic.enabled="false"' <<< "$_G_STATE")
+        before=$_G_STATE
+        if _st_normalize_schema; then exit 2; fi
+        [[ $_G_STATE == "$before" ]]
+    """)
+
+
+def test_m15_reality_preset_output_failure_restores_custom_draft():
+    run_bash(r"""
+        source ./xray_2go.sh
+        set -e
+        st_init
+        st_set '.vltcp.enabled=true | .ports.vltcp=4343'
+        _CFORIGIN_ISSUE=(keep_cf "two words" "")
+        _VLQUIC_ISSUE=("" keep_vl "tail words")
+        before=$(declare -p _G_STATE)
+        cf=$(declare -p _CFORIGIN_ISSUE)
+        vl=$(declare -p _VLQUIC_ISSUE)
+        if preset_apply_reality_tcp_default 2443 >/dev/full 2>&1; then exit 2; fi
+        [[ $(declare -p _G_STATE) == "$before" ]]
+        [[ $(declare -p _CFORIGIN_ISSUE) == "$cf" ]]
+        [[ $(declare -p _VLQUIC_ISSUE) == "$vl" ]]
+    """)

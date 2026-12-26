@@ -4,22 +4,22 @@ Xray-2go 是一个面向 Linux VPS 的交互式 Xray 安装与管理脚本，支
 
 ## 功能特性
 
-- 默认无参数运行进入交互式自定义选项搭建菜单
+- 无参数运行需要控制终端。首次运行选择部署方案，回车默认 Reality，选 5 自定义。安装后进入管理首页
 - 支持 `reality` 非交互一键安装（默认参数 + 443 冲突自动随机端口）
 - 交互式安装后管理菜单
 - 支持 systemd 与 OpenRC，自动识别 PID 1 为 `tini` 的沙盒（实验性）
 - 支持 Debian / Ubuntu / RHEL 系 / Alpine
 - 内置协议：
   - Argo：VLESS + WS / XHTTP，或 Trojan + WS + TLS，通过 Cloudflare Tunnel 转发
-  - FreeFlow：VLESS + WS / HTTPUpgrade / XHTTP / TCP HTTP 伪装
+  - FreeFlow：VLESS + WS / XHTTP
   - Reality：VLESS + Reality TCP Vision / XHTTP Reality
   - VLESS-TCP：可选原生 VLESS Encryption + Vision，未启用时为明文 TCP
-  - CF Origin：WebSocket、XHTTP 或 HTTPUpgrade，支持单独配置客户端 TLS 与回源 TLS
+  - CF Origin：WebSocket 或 XHTTP，支持单独配置客户端 TLS 与回源 TLS
   - VLESS-XHTTP-H3：UDP 直连，使用 TLS
   - SOCKS5：账号密码认证，可配置监听端口与地址
   - HTTP 代理：账号密码认证，可配置监听端口与地址；协议本身为明文 TCP，公开监听前请确认防火墙与网络边界
   - Shadowsocks 2022：复用 Xray-core 内置实现，支持 AES-128-GCM、AES-256-GCM、ChaCha20-Poly1305、TCP/UDP 与节点分享链接
-- 自动生成并打印分享链接
+- 交互部署后在首页选 1 查看节点。非交互部署完成后尝试打印分享链接。分享链接包含凭据，请勿转发到公开渠道
 - 支持修改 UUID、端口、路径、域名、Reality 目标站点等常用参数
 - xPadding 支持按协议独立开关，可实现 Argo 开启、Reality 关闭等组合
 - 防火墙规则采用托管标记文件记录，只删除脚本实际创建的规则，避免误删其它服务或管理员手动规则
@@ -27,21 +27,25 @@ Xray-2go 是一个面向 Linux VPS 的交互式 Xray 安装与管理脚本，支
 
 ### CDN 与 Argo 双入口
 
-快捷 CDN 和 Argo 默认使用 X25519、random 外观、关闭 Vision，并为同一个 VLESS 入站导出 HTTPS/443 与 HTTP/80 两个客户端节点。服务端仍只有一个 Xray 入站、一个 cloudflared（Argo 场景）和一套加密身份。选择“节点导出”切换单入口和双入口。在双入口模式下，选择“入口端口”可分别修改两个端口。单入口切换 TLS 时，默认端口会在 443 和 80 之间切换。自定义端口若与目标协议不匹配，工作台会提示重新选择，输入 0 可取消切换。
+快捷 CDN 和 Argo 默认使用 X25519、random 外观并关闭 Vision。CF Origin 和 Argo 使用 VLESS WS 或 XHTTP 时，每个模块都有 HTTPS/443 和 HTTP/80 两个固定的客户端入口。这两个入口共用该模块的回源入站，不改变服务端监听端口。Argo Trojan 保留单入口。
+
+启用 VLESS Encryption 后，查看节点和批量导出都会列出两个普通节点。关闭加密后，HTTP/80 会传输明文 VLESS。交互查看时，只有输入 `y` 或 `Y` 才会在本次查看中显示该节点。批量导出会跳过明文节点，并将原因写到标准错误，分享链接仍从标准输出返回。
 
 需要 No TLS 时请确认 CDN 不会将 HTTP 请求重定向到 HTTPS。`xray2go doctor` 只读检查 HTTP 根路径，不跟随跳转，也不修改 DNS 或站点规则。根路径响应正常仍需用客户端验证传输。Mihomo 的明文 XHTTP 未指定 `alpn` 时默认使用 h2c，并不会自动回退到 HTTP/1.1。脚本不强制指定 HTTP 版本，由客户端采用默认行为；仅支持 HTTP/1.1 的入口需要在客户端配置中显式加入 `alpn: ["http/1.1"]`。
+
+部署事务回滚失败时会保留私有快照，后续运行 `xray2go doctor` 可查看其目录。快照可能包含敏感配置，请勿公开；脚本不会自动重放旧快照。
 
 ### VLESS Encryption
 
 九个入站使用同一套工作台。终端宽度为 20 至 39 列时，字段和值上下排列。配置项在同页按顺序连续编号，输入当前显示的编号即可修改。加密、连接和维护操作直接可见，无需展开。查看节点用 `v`，卸载用 `u`，Argo 的连接检查和重启分别用 `h`、`j`。传输或认证变化可能改变后续编号，请以当前页面为准。重置 Reality 密钥与 Short ID 需要二次确认，确认后旧客户端需重新导入。回车按页尾提示保存或加入安装计划，`0` 返回，未保存的改动会提示确认放弃。
 
-VLESS-TCP 的传输固定为 TCP。CF Origin 选择 XHTTP 并启用 HTTPS 入口后才显示 H3 选项。
+VLESS-TCP 的传输固定为 TCP。CF Origin 选择 XHTTP 后显示 H3 选项，该选项只影响 HTTPS/443 客户端入口。
 
 仅修改 Argo 或 CF Origin 的客户端入口地址、端口或 TLS 时，保存不会重启 Xray 或隧道。切换 WS/XHTTP 或轮换 VLESS 加密参数需要更新 Xray。修改隧道类型、固定隧道凭证或本地回源端口会重新配置隧道。仅更换固定隧道凭证时，无需重新应用 Xray 配置和防火墙。
 
 脚本启动或重启临时隧道时会更换日志文件，等到新域名出现才允许导出。事务备份不复制或恢复临时日志。若绕过脚本直接重启 cloudflared，请确认域名已经重新分配后再导出。
 
-VLESS-TCP、Reality、CF Origin、Argo 和 FreeFlow 的工作台提供加密开关。WebSocket 和 XHTTP 均支持加密。HTTPUpgrade、TCP HTTP 伪装、Trojan 和 Argo 上下行分离请关闭此开关。客户端及服务端需使用支持相应传输、Vision 和 VLESS Encryption 的内核。
+VLESS-TCP、Reality、CF Origin、Argo 和 FreeFlow 的工作台提供加密开关。WebSocket 和 XHTTP 均支持加密。Trojan 和 Argo 上下行分离请关闭此开关。客户端及服务端需使用支持相应传输、Vision 和 VLESS Encryption 的内核。
 
 - 脚本通过官方 vlessenc 为每个入站生成独立参数。自定义部署仍默认 ML-KEM-768、native 和 Vision；快捷 CDN/Argo 默认 X25519、random，关闭 Vision，并导出 TLS 与 HTTP 两种入口。在“加密设置”中可修改认证方式、选择加密外观（native/random/xorpub）、切换 Vision 或轮换参数。确认保存后需重新导入节点。
 - 节点页可导出 Xray 出站 JSON；启用 ENC 的 VLESS WS 节点和 VLESS XHTTP 节点也可导出 Mihomo YAML。Argo XHTTP 分离继续提供专用 Mihomo provider。妥善保管链接和 JSON。手动本机备份不保存加密参数，恢复时沿用当前身份。
@@ -113,7 +117,7 @@ PID 1 为 `tini` 时，直接使用下方的首次部署命令。脚本自动选
 | 4 Argo | 临时隧道、WebSocket + Encryption、导出 HTTPS 和 HTTP | 在“传输方式”中切换协议，选择“隧道”可改用固定隧道并填写域名和凭证 |
 | 5 自定义部署 | 自选一个或多个入站 | 在每页选择“启用状态”开启入站，回车加入计划，最后选 `11` 预览并部署 |
 
-平台沙盒如提示填写端口，请使用分配给该服务的 TCP 端口，避开 SSH 端口。
+平台沙盒如提示填写端口，请使用分配给该服务的 TCP 端口，避开 SSH 端口。在 standalone 模式下，如果平台用 `SERVER_PORT` 标明了 SSH 端口，工作台、安装预览和命令行部署都会拒绝使用该端口。
 
 服务启动后，从首页 `1` 查看与导出节点。复制分享链接，在支持该协议和传输方式的客户端中从剪贴板导入，然后用自己的设备访问一个网页来验证连接。
 
@@ -193,7 +197,7 @@ sudo ./xray_2go.sh
 
 维护菜单的 `6` 查询内核版本，`7` 接受稳定版标签 `vX.Y.Z` 或 `reinstall`。降级可能丢失安全修复，安装前会用目标内核测试现有配置。`8` 显示系统和托管 cloudflared 的版本，确认后复制系统版本。Alpine 上只有托管副本时，可从同一入口更新至官方稳定版。内容一致时跳过替换，实际更新时运行中的 Tunnel 会短暂重启。
 
-`9` 覆盖本机备份 `/etc/xray2go/local-backup.json`（权限 0600），`10` 从备份参数重新生成配置。备份包含证书路径和防火墙账本，恢复时会重新计算规则。请保留当前证书、密钥和凭据，恢复时会复用它们。Tunnel 身份、启用状态或证书路径变更时会拒绝恢复。旧备份未记录的双入口和 WS 心跳默认关闭。如果备份要求 HTTP 入口而当前未启用 VLESS 加密，或端口与协议不匹配，恢复会停止并保留当前配置。备份可能包含自定义插件数据，请妥善保管，卸载后仍会保留。
+`9` 覆盖本机备份 `/etc/xray2go/local-backup.json`（权限 0600），`10` 从备份参数重新生成配置。备份包含证书路径和防火墙账本，恢复时会重新计算规则。请保留当前证书、密钥和凭据，恢复时会复用它们。Tunnel 身份、启用状态或证书路径变更时会拒绝恢复。旧备份中的入口端口不改变 VLESS 的固定 HTTPS/443 与 HTTP/80，也不要求恢复时开启 VLESS Encryption。未加密 HTTP 节点仍按导出规则处理；Argo Trojan 仍校验单入口。旧备份未记录的 WS 心跳默认关闭。备份可能包含自定义插件数据，请妥善保管，卸载后仍会保留。
 
 证书页显示当前用户的 acme.sh 定时任务是否可见，实际续期结果需要单独核对。安装支持回调的管理脚本后，新签发的 ACME 证书会先暂存再校验。已有证书可从证书页选 `3` 注册回调并应用。若影响运行中的入站，脚本会重启 Xray 并检查服务状态，失败时尝试恢复旧文件和服务。未安装管理脚本时沿用 acme.sh 直接写入方式。暂存文件位于 acme.sh 目录，卸载不会清理该目录或撤销外部续期任务。
 
@@ -206,6 +210,8 @@ systemd 会区分已停止、启动失败和状态未知。状态不明时暂停
 在 Argo 工作台选择 VLESS + XHTTP，关闭 VLESS Encryption 后再配置分离。“分离设置”可启停分离、改模式和 REALITY 上行端口，并显示当前配置。“高级设置”会显示模式、Padding 和 XMUX，按 `7` 可逐项修改，输入 `-` 清除对应覆盖。
 
 分离节点的上行使用 **XHTTP + REALITY**，直连服务器的独立公网 TCP 端口。下行使用 **XHTTP + TLS**，通过 Cloudflare CDN 和 Tunnel 回源。两条链路汇入同一个本机 `/argo` 入站。启用分离时，请为 REALITY 上行选一个可从公网访问的 TCP 端口，并在云平台安全组放行。
+
+启用 REALITY 和分离后，查看节点与批量导出都会在普通节点之后列出分离节点。缺少 REALITY 公钥或无法获取公网地址时，脚本会保留普通节点并提示跳过分离节点。分离与 VLESS Encryption 不能同时启用。关闭 REALITY 会暂停分离并保留其设置。
 
 按 `2` 打开高级 Extra 编辑。当前配置显示在提示上方，可直接粘贴新的单行 JSON，空行返回。校验失败会指出对应字段，可修正后重新粘贴。`server` 配置入站 Extra，`client` 配置普通客户端和分离上行 Extra，`split.download` 覆盖分离下行参数。
 
@@ -302,7 +308,7 @@ FreeFlow 在“传输方式”选择 XHTTP 后进入“高级设置”，直连 
 
 ### 插件扩展
 
-插件仍需提供 `inbound`、`link`、`ports`、`enabled` 四个方法。脚本只跳过已明确关闭且实现未变的内置插件，外部插件会照常执行。
+插件需提供 `inbound`、`link`、`ports`、`enabled` 四个方法。节点菜单和导出根据 `enabled` 的退出状态判断是否启用。返回 0 时可以导出，返回非零时跳过该插件。`enabled` 的标准输出不会进入分享链接。脚本只对明确关闭且实现未变的内置插件省略检查，外部插件始终由自己的 `enabled` 判断。
 
 可选的 `_plg_<名称>_capabilities` 输出以空格分隔的能力名。内置 VLESS 插件通过 `encryption` 使用共享的入站和链接处理。新增协议仍需接入密钥准备和对应的客户端导出逻辑。工作台将未被公共操作处理的按键传给可选的 `_plg_<名称>_workpage_edit`，第一个参数为按键。回调只修改草稿，保存和取消由工作台统一处理。
 
@@ -333,6 +339,10 @@ rc-service tunnel2go status
 
 如果防火墙后端拒绝清理，菜单会列出待处理规则并保留托管记录和管理入口。恢复防火墙后端后，重新运行脚本，选择 `1` 继续卸载并确认。清理完成前，运行 `reality` 会提示先完成卸载。
 防火墙清理只针对脚本记录为“已托管”的规则，不会盲目按端口删除系统中已有的其它规则。
+
+## 开发与构建
+
+安装和运行只需 `xray_2go.sh`。修改脚本时，请编辑 `src/` 下的对应模块，再从仓库根目录执行 `bash tools/build-single-file.sh` 重新生成发布文件。模块顺序和验证方法见[单文件构建说明](docs/SOURCE_BUILD.md)。
 
 ## 免责声明
 

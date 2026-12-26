@@ -137,6 +137,7 @@ _task_previous_pid=""
 
 trap '_trap_exit' EXIT
 trap '_trap_int'  INT TERM
+trap '_trap_int HUP' HUP
 
 _trap_exit() {
     # 新版启动的有限只读任务必须先停止，worker 才能恢复发布材料。
@@ -144,6 +145,13 @@ _trap_exit() {
         trap '' HUP INT TERM
         set +m
         _xray_upgrade_cancel_task
+    fi
+    if [ "${_TXN_ACTIVE:-0}" -eq 1 ] && [ -n "${_TXN_DIR:-}" ]; then
+        trap - EXIT
+        local _keep_snapshot=0
+        trap '' HUP INT TERM
+        _transaction_rollback || _keep_snapshot=1
+        _transaction_end "${_keep_snapshot}"
     fi
     if [ -n "${_TXN_DIR:-}" ]; then log_warn "事务快照保留于：${_TXN_DIR}"; fi
     [ -n "${_G_TMP_DIR:-}" ] && rm -rf "${_G_TMP_DIR}" 2>/dev/null || true
@@ -179,7 +187,7 @@ _trap_int() {
     fi
     if [ "${_TXN_ACTIVE:-0}" -eq 1 ]; then
         local _keep_snapshot=0
-        trap '' INT TERM
+        trap '' HUP INT TERM
         _transaction_rollback || _keep_snapshot=1
         _transaction_end "${_keep_snapshot}"
     fi
@@ -192,18 +200,29 @@ _ensure_tmp_dir() {
     if [ -z "${_G_TMP_DIR:-}" ]; then
         mkdir -p "${WORK_DIR}" 2>/dev/null || true
         _G_TMP_DIR=$(mktemp -d "${WORK_DIR}/.tmp_XXXXXX") \
-            || { printf '\033[1;91m[ERR ] 无法在 %s 创建临时目录\033[0m\n' "${WORK_DIR}" >&2; exit 1; }
+            || { printf '\033[1;91m[ERR ] 无法在 %s 创建临时目录\033[0m\n' "${WORK_DIR}" >&2; return 1; }
     fi
 }
 
-tmp_file() { _ensure_tmp_dir; mktemp "${_G_TMP_DIR}/${1:-tmp_XXXXXX}"; }
+tmp_file() { _ensure_tmp_dir || return 1; mktemp "${_G_TMP_DIR}/${1:-tmp_XXXXXX}"; }
 
 # ==============================================================================
 # Logging and string utilities
 # ==============================================================================
-readonly C_RST=$'\033[0m'  C_BOLD=$'\033[1m'
-readonly C_RED=$'\033[1;91m'  C_GRN=$'\033[1;32m'  C_YLW=$'\033[1;33m'
-readonly C_PUR=$'\033[1;35m'  C_CYN=$'\033[1;36m'
+if [[ -t 1 && -z ${NO_COLOR+x} && ${TERM:-} != dumb ]]; then
+    readonly C_RST=$'\033[0m'  C_BOLD=$'\033[1m'
+    readonly C_RED=$'\033[1;91m'  C_GRN=$'\033[1;32m'  C_YLW=$'\033[1;33m'
+    readonly C_PUR=$'\033[1;35m'  C_CYN=$'\033[1;36m'
+else
+    readonly C_RST='' C_BOLD='' C_RED='' C_GRN='' C_YLW='' C_PUR='' C_CYN=''
+fi
+
+_require_menu_tty() {
+    ( : </dev/tty ) 2>/dev/null || {
+        log_error '交互菜单需要控制终端。请用 ssh -t 连接，或运行 --help 查看非交互命令。'
+        return 1
+    }
+}
 
 log_info()  { printf '%s[INFO]%s %s\n'  "${C_CYN}" "${C_RST}" "$*"; }
 log_ok()    { printf '%s[ OK ]%s %s\n'  "${C_GRN}" "${C_RST}" "$*"; }
@@ -586,17 +605,25 @@ _port_mgr_in_use_proto() {
     esac
 }
 
-port_mgr_random() {
-    port_mgr_random_proto tcp
+_port_check_reserved() {
+    if is_standalone && [[ ${SERVER_PORT:-} =~ ^[0-9]+$ && $1 =~ ^[0-9]+$ ]] &&
+       [ "$1" -eq "$SERVER_PORT" ]; then
+        log_error '不能使用 SSH 端口'
+        return 1
+    fi
+    return 0
 }
 
 port_mgr_random_proto() {
     local _proto="${1:-tcp}"
-    local _i=0 _p
+    local _i=0 _p _start=
     case "${_proto}" in tcp|udp|both) : ;; *) log_error "未知端口协议: ${_proto}"; return 1 ;; esac
     while true; do
-        _p=$(shuf -i 10000-60000 -n 1 2>/dev/null \
-             || awk 'BEGIN{srand();print int(rand()*50000)+10000}')
+        # 精简环境只取一次随机起点，后续沿端口区间顺序探测，避免同秒反复播种。
+        if [[ -n $_start ]] || ! _p=$(shuf -i 10000-60000 -n 1 2>/dev/null); then
+            [[ -n $_start ]] || _start=$(( (RANDOM * 32768 + RANDOM) % 50001 ))
+            _p=$(( 10000 + (_start + _i) % 50001 ))
+        fi
         _i=$(( _i + 1 ))
         if _port_mgr_in_use_proto "${_proto}" "${_p}"; then
             [ "${_i}" -gt 30 ] && { log_error "无法找到空闲 ${_proto^^} 端口"; return 1; }
@@ -611,257 +638,8 @@ port_mgr_random_proto() {
 }
 
 # ==============================================================================
-# State management
-# ==============================================================================
-_G_STATE=""
-_G_STATE_DISK=""
-_G_STATE_BASE=""
-_CFORIGIN_ISSUE=()
-_VLQUIC_ISSUE=()
+# Shared input, protocol, and strict JSON validation helpers.
 
-# 当前 state schema：端口和协议状态集中管理
-# 加载 state 时自动规范化 schema
-readonly _STATE_DEFAULT='{
-  "uuid": "",
-  "ports": {
-    "argo":    18888,
-    "ff":      80,
-    "reality": 443,
-    "vltcp":   1234,
-    "vlquic":  443,
-    "cforigin": 28888,
-    "socks":   1080,
-    "http":    1081,
-    "ss2022": 8388
-  },
-  "argo": {
-    "enabled":  true,
-    "protocol": "ws",
-    "auth_protocol": "vless",
-    "trojan_password": "",
-    "mode":     "fixed",
-    "domain":   null,
-    "token":    null
-  },
-  "ff": {
-    "enabled":  false,
-    "protocol": "none",
-    "path":     "/",
-    "host":     ""
-  },
-  "reality": {
-    "enabled": false,
-    "sni":     "addons.mozilla.org",
-    "network": "tcp",
-    "pbk":     null,
-    "pvk":     null,
-    "sid":     null
-  },
-  "vltcp": {
-    "enabled": false,
-    "listen":  "0.0.0.0"
-  },
-  "socks": {
-    "enabled": false,
-    "listen":  "0.0.0.0",
-    "user":    "xray2go",
-    "pass":    "xray2go"
-  },
-  "http": {
-    "enabled": false,
-    "listen":  "0.0.0.0",
-    "user":    "xray2go",
-    "pass":    "xray2go"
-  },
-  "ss2022": {
-    "enabled": false,
-    "listen":  "0.0.0.0",
-    "method":  "2022-blake3-aes-256-gcm",
-    "key_mode": "single",
-    "server_key": "",
-    "user_key":   ""
-  },
-  "vlquic": {
-    "enabled": false,
-    "listen":  "0.0.0.0",
-    "domain":  "",
-    "cert":    "",
-    "key":     "",
-    "acme_method": "manual"
-  },
-  "cforigin": {
-    "enabled": false,
-    "domain":  "",
-    "protocol": "ws",
-    "path":    "/origin",
-    "listen":  "::",
-    "edge_port": 443,
-    "edge_h3": false,
-    "xhttp": null,
-    "origin_tls": true,
-    "cert":    "",
-    "key":     "",
-    "acme_method": "manual"
-  },
-  "xpad": {
-    "argo":    true,
-    "ff":      true,
-    "reality": true
-  },
-  "cfip":   "cf.tencentapp.cn",
-  "cfport": "443"
-}'
-
-# ── 原子写入（同 FS tmp → rename）─────────────────────────────────────────────
-atomic_write() {
-    local _dest="$1" _content="$2"
-    mkdir -p "$(dirname "${_dest}")" 2>/dev/null || true
-    local _t; _t=$(tmp_file "aw_XXXXXX") || return 1
-    printf '%s' "${_content}" > "${_t}" || { rm -f "${_t}"; return 1; }
-    mv "${_t}" "${_dest}"              || { rm -f "${_t}"; return 1; }
-}
-
-_secret_unchanged() {
-    [ -f "$1" ] && [ ! -L "$1" ] &&
-        [ "$(stat -c '%u:%g:%a:%h' "$1")" = "$EUID:$(id -g):600:1" ] &&
-        printf '%s' "$2" | cmp -s - "$1"
-}
-
-atomic_write_with_backup() {
-    local _dest="$1" _content="$2" _keep="${3:-3}"
-    _secret_unchanged "$_dest" "$_content" && return 0
-    if [ -f "${_dest}" ]; then
-        local _ts; _ts=$(date +%Y%m%d_%H%M%S 2>/dev/null || printf 'bak')
-        cp -f "${_dest}" "${_dest}.${_ts}.bak" 2>/dev/null || true
-        ls -t "${_dest}".*.bak 2>/dev/null \
-            | tail -n "+$(( _keep + 1 ))" | xargs rm -f 2>/dev/null || true
-    fi
-    atomic_write "${_dest}" "${_content}"
-}
-
-# 写入敏感文件：同 FS 原子替换 + 强制 0600，避免 state/token/凭证泄露。
-atomic_write_secret() {
-    local _dest="$1" _content="$2"
-    local _old_umask _rc
-    _ensure_tmp_dir || return 1
-    _old_umask=$(umask)
-    umask 077
-    atomic_write "${_dest}" "${_content}"
-    _rc=$?
-    umask "${_old_umask}"
-    [ "${_rc}" -eq 0 ] || return "${_rc}"
-    chmod 600 "${_dest}" 2>/dev/null || true
-}
-
-atomic_write_secret_with_backup() {
-    local _dest="$1" _content="$2" _keep="${3:-3}"
-    _secret_unchanged "$_dest" "$_content" && return 0
-    if [ -f "${_dest}" ]; then
-        local _ts; _ts=$(date +%Y%m%d_%H%M%S 2>/dev/null || printf 'bak')
-        cp -f "${_dest}" "${_dest}.${_ts}.bak" 2>/dev/null || true
-        chmod 600 "${_dest}.${_ts}.bak" 2>/dev/null || true
-        ls -t "${_dest}".*.bak 2>/dev/null \
-            | tail -n "+$(( _keep + 1 ))" | xargs rm -f 2>/dev/null || true
-    fi
-    atomic_write_secret "${_dest}" "${_content}"
-}
-
-# ── 文件锁（串行化所有 read-modify-write）────────────────────────────────────
-_transaction_lock_acquire() {
-    command -v flock >/dev/null 2>&1 || return 1
-    mkdir -p "$(dirname "${_LOCK_FILE}")" || return 1
-    exec {_TXN_LOCK_FD}>"${_LOCK_FILE}" || return 1
-    flock -x "${_TXN_LOCK_FD}" || {
-        eval "exec ${_TXN_LOCK_FD}>&-" 2>/dev/null || true
-        _TXN_LOCK_FD=""
-        return 1
-    }
-}
-
-_transaction_lock_release() {
-    [ -n "${_TXN_LOCK_FD:-}" ] || return 0
-    if [ "${_TXN_LOCK_BORROWED}" -eq 0 ]; then
-        flock -u "${_TXN_LOCK_FD}" 2>/dev/null || true
-    fi
-    eval "exec ${_TXN_LOCK_FD}>&-" 2>/dev/null || true
-    _TXN_LOCK_FD="" _TXN_LOCK_BORROWED=0
-}
-
-_deployment_lock_in_scope() {
-    [ "${_TXN_ACTIVE:-0}" -eq 1 ] || [ -n "${_TXN_LOCK_FD}" ]
-}
-
-with_lock() {
-    local _fn="$1"; shift
-    if _deployment_lock_in_scope; then
-        "${_fn}" "$@"
-        return $?
-    fi
-    command -v flock >/dev/null 2>&1 || { log_error "flock 不可用，拒绝无锁写入"; return 1; }
-    mkdir -p "$(dirname "${_LOCK_FILE}")" || return 1
-    (
-        flock -x 9 || { log_error "获取文件锁失败"; exit 1; }
-        _G_TMP_DIR=""
-        trap '_trap_exit' EXIT
-        "${_fn}" "$@"
-    ) 9>"${_LOCK_FILE}"
-}
-
-
-# 修改端口：事务在写 state 之前开始，失败时内存/磁盘状态、配置、服务与防火墙一并回滚。
-_commit_port_change_inner() {
-    local _proto="$1" _new_port="$2"
-    st_set ".ports.${_proto} = (\$p|tonumber)" --arg p "${_new_port}" || return 1
-    _commit_inner
-}
-
-_commit_port_change() {
-    local _proto="$1" _new_port="$2" _net_label="${3:-}"
-    _transaction_run "端口更新" _commit_port_change_inner "${_proto}" "${_new_port}" || return 1
-    log_ok "$(module_label "${_proto}") 端口已更新: $(port_of "${_proto}")${_net_label:+（${_net_label^^}）}"
-    config_print_nodes "${_proto}" || true
-}
-
-# ── State 读/写 ───────────────────────────────────────────────────────────────
-st_get() {
-    local _f="$1" _v
-    shift
-    _v=$(printf '%s' "${_G_STATE}" | jq -r "$@" "if (${_f}) == null then empty else (${_f}) end" 2>/dev/null) || true
-    printf '%s' "${_v}"
-}
-
-st_set() {
-    local _f="$1"; shift
-    local _n
-    _n=$(printf '%s' "${_G_STATE}" | jq "$@" "${_f}" 2>/dev/null) \
-        || { log_error "st_set 失败: ${_f}"; return 1; }
-    [ -n "${_n:-}" ] && _G_STATE="${_n}" \
-        || { log_error "st_set 返回空 JSON"; return 1; }
-}
-
-xpad_of() {
-    case "${1:-}" in
-        argo|ff|reality) : ;;
-        *) log_error "未知 xPadding 目标: ${1:-}"; return 1 ;;
-    esac
-    local _v
-    _v=$(printf '%s' "${_G_STATE}" | jq -r --arg k "${1}" '
-        if .xpad[$k] == true then "true"
-        elif .xpad[$k] == false then "false"
-        else empty end
-    ' 2>/dev/null) || true
-    [ -n "${_v:-}" ] && printf '%s' "${_v}" || printf 'true'
-}
-
-# 统一端口读取接口（单一数据源）
-# 所有模块禁止硬编码端口，必须调用此函数
-port_of() {
-    # 用法：port_of argo / ff / reality / vltcp / vlquic / cforigin / socks / http
-    local _v; _v=$(st_get '.ports[$name]' --arg name "$1")
-    [ -n "${_v:-}" ] && [ "${_v}" != "null" ] && printf '%s' "${_v}" || printf '0'
-}
-
-# ── 输入校验层 ───────────────────────────────────────────────────────────────
 # val_port: 限制端口为纯数字 1-65535，防止配置注入
 val_port() {
     local _p="$1"
@@ -874,7 +652,7 @@ val_port() {
 
 # val_uuid: 严格匹配 UUID v4 格式，防止 JSON 注入
 val_uuid() {
-    printf '%s' "${1:-}" | grep -qiE         '^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'         || { log_error "非法 UUID 格式: ${1:-}"; return 1; }
+    printf '%s' "${1:-}" | grep -qiE         '^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'         || { log_error "非法 UUID 格式"; return 1; }
     printf '%s' "${1}"
 }
 
@@ -1011,62 +789,252 @@ cf_edge_port_valid() {
     fi
 }
 
-# 旧 Argo 的单入口端口保存在根字段 cfport。
-readonly _EDGE_PORT='def edge_port($m): .[$m].edge_port // (if $m=="argo" then .cfport else null end) // 443;'
-
-_edge_port() {
-    jq -er --arg m "$1" "$_EDGE_PORT"'edge_port($m)' <<< "$_G_STATE"
-}
-
-_edge_single_port_valid() {
-    local _scheme=HTTPS
-    [ "$(st_get '.[$m].edge_tls' --arg m "$1")" != false ] || _scheme=HTTP
-    cf_edge_port_valid "$2" "$_scheme"
-}
-
-_edge_toggle_tls() {
-    local _id=$1 _port _next=HTTP _tls=false _default=80
-    if [ "$(st_get '.[$m].edge_tls' --arg m "$_id")" = false ]; then
-        _next=HTTPS; _tls=true; _default=443
-    fi
-    _port=$(_edge_port "$_id") || return 1
-    if [ "$(_edge_scheme "$_port")" != "$_next" ]; then
-        if [[ $_port == 443 || $_port == 80 ]]; then
-            _port=$_default
+_edge_utf8_valid() {
+    local LC_ALL=C _text=$1 _i=0 _length _b1 _b2 _b3 _b4
+    _length=${#_text}
+    while (( _i < _length )); do
+        printf -v _b1 '%d' "'${_text:_i:1}" || return 1
+        if (( _b1 <= 127 )); then
+            _i=$((_i + 1))
+        elif (( _b1 >= 194 && _b1 <= 223 )); then
+            (( _i + 1 < _length )) || return 1
+            printf -v _b2 '%d' "'${_text:_i+1:1}" || return 1
+            (( _b2 >= 128 && _b2 <= 191 )) || return 1
+            _i=$((_i + 2))
+        elif (( _b1 >= 224 && _b1 <= 239 )); then
+            (( _i + 2 < _length )) || return 1
+            printf -v _b2 '%d' "'${_text:_i+1:1}" || return 1
+            printf -v _b3 '%d' "'${_text:_i+2:1}" || return 1
+            (( _b3 >= 128 && _b3 <= 191 )) || return 1
+            if (( _b1 == 224 )); then
+                (( _b2 >= 160 && _b2 <= 191 )) || return 1
+            elif (( _b1 == 237 )); then
+                (( _b2 >= 128 && _b2 <= 159 )) || return 1
+            else
+                (( _b2 >= 128 && _b2 <= 191 )) || return 1
+            fi
+            _i=$((_i + 3))
+        elif (( _b1 >= 240 && _b1 <= 244 )); then
+            (( _i + 3 < _length )) || return 1
+            printf -v _b2 '%d' "'${_text:_i+1:1}" || return 1
+            printf -v _b3 '%d' "'${_text:_i+2:1}" || return 1
+            printf -v _b4 '%d' "'${_text:_i+3:1}" || return 1
+            (( _b3 >= 128 && _b3 <= 191 && _b4 >= 128 && _b4 <= 191 )) || return 1
+            if (( _b1 == 240 )); then
+                (( _b2 >= 144 && _b2 <= 191 )) || return 1
+            elif (( _b1 == 244 )); then
+                (( _b2 >= 128 && _b2 <= 143 )) || return 1
+            else
+                (( _b2 >= 128 && _b2 <= 191 )) || return 1
+            fi
+            _i=$((_i + 4))
         else
-            prompt "切换为 $_next，请输入对应端口（0 取消）: " _port || return 1
-            [[ -n $_port && $_port != 0 ]] || return 1
+            return 1
         fi
-    fi
-    cf_edge_port_valid "$_port" "$_next" || return 1
-    st_set '.[$m].edge_tls=$tls | .[$m].edge_port=$p' --arg m "$_id" --argjson tls "$_tls" --argjson p "$_port"
+    done
 }
 
-cforigin_print_cloudflare_hint() {
-    [ "$(st_get '.cforigin.enabled')" = "true" ] || return 0
-    local _domain _edge _origin _path _tls _proto _edge_h3
-    _domain=$(st_get '.cforigin.domain')
-    _edge=$(st_get 'if .cforigin.edge_dual then "HTTP \(.cforigin.http_port // 80) / HTTPS \(.cforigin.https_port // 443)" else .cforigin.edge_port end')
-    _origin=$(port_of cforigin)
-    _path=$(st_get '.cforigin.path')
-    _tls=$(st_get '.cforigin.origin_tls')
-    _proto=$(st_get '.cforigin.protocol')
-    _edge_h3=$(st_get '.cforigin.edge_h3')
-    echo ""
-    log_title "Cloudflare Origin 回源配置提示"
-    printf "  DNS: %s -> VPS IP，Proxy status: Proxied / 橙云\n" "${_domain:-<你的域名>}"
-    printf "  Origin Rule: Hostname equals %s -> Destination Port Override: %s\n" "${_domain:-<你的域名>}" "${_origin}"
-    printf "  客户端入口端口: %s；Xray 源站回源端口: %s；path: %s\n" "${_edge}" "${_origin}" "${_path}"
-    if [ "${_tls}" = "true" ]; then
-        printf "  SSL/TLS: 建议 Full 或 Full strict；源站 Xray 已按 TLS 回源生成配置。\n"
-    else
-        printf "  SSL/TLS: 当前为明文 HTTP 回源，需要 Flexible 或等效配置，不推荐。\n"
-    fi
-    if [ "${_proto}" = "xhttp" ] && [ "${_edge_h3}" = "true" ]; then
-        printf "  HTTP/3: 已生成客户端到 Cloudflare Edge 的实验性 HTTP/3 链接参数；需 Cloudflare Network 启用 HTTP/3，且客户端支持 XHTTP H3 extra。\n"
-        printf "  注意: 这不是 H3/QUIC 源站回源；Cloudflare 到源站仍按普通 HTTP 代理回源处理。失败可回退普通 XHTTP/WS。\n"
-    fi
-    printf "  注意: 节点链接端口写 %s，不要写源站回源端口 %s。\n" "${_edge}" "${_origin}"
+_edge_json_numbers_valid() {
+    local LC_ALL=C _text=$1 _i=0 _length _ch _token _in_string=0 _escaped=0
+    _length=${#_text}
+    while (( _i < _length )); do
+        _ch=${_text:_i:1}
+        if (( _in_string )); then
+            if (( _escaped )); then
+                _escaped=0
+            elif [[ $_ch == $'\\' ]]; then
+                _escaped=1
+            elif [[ $_ch == '"' ]]; then
+                _in_string=0
+            fi
+            _i=$((_i + 1))
+            continue
+        fi
+        if [[ $_ch == '"' ]]; then
+            _in_string=1
+            _i=$((_i + 1))
+            continue
+        fi
+        [[ ${_text:_i:3} != $'\357\273\277' ]] || return 1
+        if [[ $_ch == [0-9+.-] ]]; then
+            _token=''
+            while (( _i < _length )); do
+                _ch=${_text:_i:1}
+                [[ $_ch == [0-9eE+.-] ]] || break
+                _token+=$_ch
+                _i=$((_i + 1))
+            done
+            [[ $_token =~ ^-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?$ ]] || return 1
+            continue
+        fi
+        _i=$((_i + 1))
+    done
+}
+
+_edge_read_strict_json_object() {
+    local _raw
+    # Bash 变量不能保存 NUL；read 遇到 NUL 时成功返回，因此在截断前拒绝。
+    if IFS= read -r -d '' _raw; then return 1; fi
+    _edge_utf8_valid "$_raw" || return 1
+    _edge_json_numbers_valid "$_raw" || return 1
+    # 在同一次解析中验证唯一对象并执行调用方的固定过滤器。
+    jq -ces --arg id "${1:-}" '
+        select(length == 1 and (.[0] | type == "object")) | .[0] |
+    '"${2:-.}" <<< "$_raw" 2>/dev/null
+}
+
+# State ownership: in-memory state, schema, recovery, and persistence.
+_G_STATE=""
+_G_STATE_DISK=""
+_G_STATE_BASE=""
+_CFORIGIN_ISSUE=()
+_VLQUIC_ISSUE=()
+readonly _STATE_DEFAULT='{
+  "uuid": "",
+  "ports": {
+    "argo":    18888,
+    "ff":      80,
+    "reality": 443,
+    "vltcp":   1234,
+    "vlquic":  443,
+    "cforigin": 28888,
+    "socks":   1080,
+    "http":    1081,
+    "ss2022": 8388
+  },
+  "argo": {
+    "enabled":  true,
+    "protocol": "ws",
+    "auth_protocol": "vless",
+    "trojan_password": "",
+    "mode":     "fixed",
+    "domain":   null,
+    "token":    null
+  },
+  "ff": {
+    "enabled":  false,
+    "protocol": "none",
+    "path":     "/"
+  },
+  "reality": {
+    "enabled": false,
+    "sni":     "addons.mozilla.org",
+    "network": "tcp",
+    "pbk":     null,
+    "pvk":     null,
+    "sid":     null
+  },
+  "vltcp": {
+    "enabled": false,
+    "listen":  "0.0.0.0"
+  },
+  "socks": {
+    "enabled": false,
+    "listen":  "0.0.0.0",
+    "user":    "xray2go",
+    "pass":    "xray2go"
+  },
+  "http": {
+    "enabled": false,
+    "listen":  "0.0.0.0",
+    "user":    "xray2go",
+    "pass":    "xray2go"
+  },
+  "ss2022": {
+    "enabled": false,
+    "listen":  "0.0.0.0",
+    "method":  "2022-blake3-aes-256-gcm",
+    "key_mode": "single",
+    "server_key": "",
+    "user_key":   ""
+  },
+  "vlquic": {
+    "enabled": false,
+    "listen":  "0.0.0.0",
+    "domain":  "",
+    "cert":    "",
+    "key":     "",
+    "acme_method": "manual"
+  },
+  "cforigin": {
+    "enabled": false,
+    "domain":  "",
+    "protocol": "ws",
+    "path":    "/origin",
+    "listen":  "::",
+    "edge_port": 443,
+    "edge_h3": false,
+    "xhttp": null,
+    "origin_tls": true,
+    "cert":    "",
+    "key":     "",
+    "acme_method": "manual"
+  },
+  "xpad": {
+    "argo":    true,
+    "ff":      true,
+    "reality": true
+  },
+  "cfip":   "cf.tencentapp.cn",
+  "cfport": "443"
+}'
+
+# 缺失或 null 为成功且无输出。保留 false 和 0，查询失败不返回部分结果。
+st_get() {
+    local _f="$1" _v
+    shift
+    _v=$(jq -r "$@" "(${_f}) | select(. != null)" <<< "$_G_STATE" 2>/dev/null) || return 1
+    printf '%s' "${_v}"
+}
+
+# 通过管道传递状态参数，避免密码、身份和嵌套凭据出现在 jq 命令行。
+# 每层调用持有自己的进程替换描述符，直到最内层 jq 读完。
+_st_update_json() {
+    local _filter=$1 _type=$2 _name _value
+    shift 2
+    case "$_type" in
+        --) jq "$@" "$_filter" <<< "$_G_STATE" ;;
+        --arg|--argjson)
+            [ "$#" -ge 2 ] && [[ $1 =~ ^[a-zA-Z_][a-zA-Z_0-9]*$ ]] || return 1
+            _name=$1 _value=$2
+            shift 2
+            if [ "$_type" = --argjson ]; then
+                _filter="(\$$_name | fromjson) as \$$_name | ($_filter)"
+            fi
+            _st_update_json "$_filter" "$@" --rawfile "$_name" <(printf '%s' "$_value") ;;
+        *) return 1 ;;
+    esac
+}
+
+st_set() {
+    local _f="$1"; shift
+    local _n
+    _n=$(_st_update_json "$_f" "$@" -- 2>/dev/null) \
+        || { log_error "st_set 失败: ${_f}"; return 1; }
+    [ -n "${_n:-}" ] && _G_STATE="${_n}" \
+        || { log_error "st_set 返回空 JSON"; return 1; }
+}
+
+xpad_of() {
+    case "${1:-}" in
+        argo|ff|reality) : ;;
+        *) log_error "未知 xPadding 目标: ${1:-}"; return 1 ;;
+    esac
+    local _v
+    _v=$(printf '%s' "${_G_STATE}" | jq -r --arg k "${1}" '
+        if .xpad[$k] == true then "true"
+        elif .xpad[$k] == false then "false"
+        else empty end
+    ' 2>/dev/null) || true
+    [ -n "${_v:-}" ] && printf '%s' "${_v}" || printf 'true'
+}
+
+# 统一端口读取接口（单一数据源）
+# 所有模块禁止硬编码端口，必须调用此函数
+port_of() {
+    # 用法：port_of argo / ff / reality / vltcp / vlquic / cforigin / socks / http
+    local _v; _v=$(st_get '.ports[$name]' --arg name "$1")
+    [ -n "${_v:-}" ] && [ "${_v}" != "null" ] && printf '%s' "${_v}" || printf '0'
 }
 
 _st_persist_inner() {
@@ -1118,6 +1086,12 @@ _st_normalize_schema() {
         def default_value($v): if missing then $v else . end;
         def port_default($v): if missing or . == 0 or . == "0" then $v else . end;
         {state: ., warnings: []}
+        | reduce ["argo","ff","reality","vltcp","vlquic","cforigin","socks","http","ss2022"][] as $key (.;
+            if .state[$key] == null then .state[$key] = $defaults[$key] else . end
+            | if (.state[$key] | type) != "object" then error("invalid module state: " + $key)
+              elif (.state[$key] | has("enabled")) then
+                if (.state[$key].enabled | type) != "boolean" then error("invalid module enabled state: " + $key) else . end
+              else .state[$key].enabled = $defaults[$key].enabled end)
         | reduce ($defaults.ports | keys[]) as $key (.;
             .state[$key].port as $legacy
             | if ($legacy | missing) or $legacy == false then .
@@ -1142,7 +1116,6 @@ _st_normalize_schema() {
         | .reality.network |= default_value("tcp")
         | .cfip |= default_value("cf.tencentapp.cn")
         | .cfport |= default_value("443")
-        | .ff.host |= default_value("")
         | .vltcp.listen |= default_value("0.0.0.0")
         | .socks.enabled |= default_value(false)
         | .socks.listen |= default_value("0.0.0.0")
@@ -1178,7 +1151,7 @@ _st_normalize_schema() {
         | .ss2022 |= (if .key_mode == "single" or .key_mode == "dual" then .
                      elif .enabled == true or .user_key != "" then .key_mode = "dual"
                      else .key_mode = "single" end)
-        | .cforigin.protocol |= (if . == "httpupgrade" or . == "xhttp" then . else "ws" end))
+        | .cforigin.protocol |= (if . == "xhttp" then . else "ws" end))
     ' <<< "$_G_STATE") || return 1
     _warnings=${_result%%$'\n'*}
     [[ " $_warnings " != *" password "* ]] || log_warn "检测到非法 Trojan 密码，已清空并回退为使用 UUID"
@@ -1225,8 +1198,12 @@ _st_offer_recovery() {
         return 1
     fi
     ( : </dev/tty ) 2>/dev/null || return 1
-    prompt "输入备份编号以确认恢复（回车退出）: " _choice || return 1
-    [[ "${_choice:-}" =~ ^[1-9][0-9]{0,5}$ ]] && [ "${_choice}" -le "${#_backups[@]}" ] || return 1
+    while true; do
+        prompt "输入备份编号以确认恢复（回车退出）: " _choice || return 1
+        [ -n "$_choice" ] || return 1
+        [[ $_choice =~ ^[1-9][0-9]{0,5}$ ]] && [ "$_choice" -le "${#_backups[@]}" ] && break
+        log_error "无效编号，请输入 1 到 ${#_backups[@]} 之间的备份编号"
+    done
     with_lock _st_restore_backup "${_backups[_choice - 1]}"
 }
 
@@ -1246,6 +1223,17 @@ _st_check_disk_state() {
     fi
 }
 
+# 局部副本校验完成后再发布，查询失败不能触发身份轮换。
+_st_prepare_state() {
+    local _G_STATE=$1 _uuid
+    _st_normalize_schema || return 1
+    _uuid=$(st_get '.uuid') || return 1
+    if [ -z "$_uuid" ]; then
+        _uuid=$(crypto_gen_uuid) && st_set '.uuid = $u' --arg u "$_uuid" || return 1
+    fi
+    printf '%s' "$_G_STATE"
+}
+
 _st_refresh_transaction_state() {
     [ -n "${_G_STATE_BASE}" ] || return 0
     local _disk
@@ -1255,60 +1243,261 @@ _st_refresh_transaction_state() {
         log_error "状态已被其他会话修改，请重新载入后重试"
         return 1
     fi
-    _G_STATE="${_disk}"
-    _st_normalize_schema || return 1
-    if [ -z "$(st_get '.uuid')" ]; then
-        local _uuid
-        _uuid=$(crypto_gen_uuid) && st_set '.uuid = $u' --arg u "${_uuid}" || return 1
-    fi
+    local _next
+    _next=$(_st_prepare_state "$_disk") || return 1
+    _G_STATE=$_next
     _G_STATE_DISK="${_disk}"
     _G_STATE_BASE="${_G_STATE}"
 }
 
 st_init() {
-    local _u
+    local _disk="" _next
     if [ -e "${STATE_FILE}" ] || [ -L "${STATE_FILE}" ]; then
-        if ! _G_STATE=$(_st_read_object "${STATE_FILE}"); then
+        if ! _disk=$(_st_read_object "${STATE_FILE}"); then
             _st_offer_recovery || return 1
-            _G_STATE=$(_st_read_object "${STATE_FILE}") || { log_error "无法读取恢复后的状态文件"; return 1; }
+            _disk=$(_st_read_object "${STATE_FILE}") || { log_error "无法读取恢复后的状态文件"; return 1; }
         fi
-        _G_STATE_DISK="${_G_STATE}"
-        _st_normalize_schema || return 1
-        _u=$(st_get '.uuid')
-        if [ -z "${_u:-}" ]; then
-            _u=$(crypto_gen_uuid) && st_set '.uuid = $u' --arg u "${_u}" || return 1
-        fi
-        _G_STATE_BASE="${_G_STATE}"
-        return 0
     fi
-    _G_STATE_DISK=""
-    _G_STATE="${_STATE_DEFAULT}"
-    _st_normalize_schema || return 1
-    _u=$(st_get '.uuid')
-    if [ -z "${_u:-}" ]; then
-        _u=$(crypto_gen_uuid) && st_set '.uuid = $u' --arg u "${_u}" || return 1
-    fi
-    _G_STATE_BASE="${_G_STATE}"
-    if [ -d "${WORK_DIR}" ]; then
+    _next=$(_st_prepare_state "${_disk:-$_STATE_DEFAULT}") || return 1
+    _G_STATE=$_next
+    _G_STATE_DISK=$_disk
+    _G_STATE_BASE=$_G_STATE
+    if [ -z "$_disk" ] && [ -d "$WORK_DIR" ]; then
         st_persist || { log_error "状态初始化写入失败"; return 1; }
         log_info "状态已初始化"
     fi
 }
 
+# File publication and process locking primitives
 # ==============================================================================
-# Plugin runtime
-# ==============================================================================
-# 插件接口契约（每个插件文件必须实现）：
-#   plugin_inbound  — 输出单个 inbound JSON（或空字符串表示禁用）
-#   plugin_link     — 每行输出一个无空白或控制字符的 scheme:// 分享链接（或空）
-#   plugin_ports    — 每行输出一个端口号或 port/tcp、port/udp（或空）
-#   plugin_enabled  — 返回 0=启用 / 1=禁用
-#
-# 插件文件约定：
-#   PLUGIN_DIR/<name>.sh
-#   所有函数以 _plg_<name>_<method> 命名，避免全局污染
-#   注册后通过 plugin_call <name> <method> [args] 调用
+atomic_write() {
+    local _dest="$1" _content="$2" _mode="${3:-}"
+    mkdir -p "$(dirname "$_dest")" 2>/dev/null || return 1
+    # 在当前 Shell 登记目录，退出时才能清掉命令替换使用的临时文件。
+    _ensure_tmp_dir || return 1
+    local _t; _t=$(tmp_file "aw_XXXXXX") || return 1
+    if ! printf '%s' "$_content" > "$_t" ||
+        { [ -n "$_mode" ] && ! chmod "$_mode" "$_t"; } || ! mv "$_t" "$_dest"; then
+        rm -f -- "$_t"
+        return 1
+    fi
+}
+_secret_unchanged() {
+    [ -f "$1" ] && [ ! -L "$1" ] &&
+        [ "$(stat -c '%u:%g:%a:%h' "$1")" = "$EUID:$(id -g):600:1" ] &&
+        printf '%s' "$2" | cmp -s - "$1"
+}
 
+# 备份先写入同目录临时文件，复制和权限都成功后才发布。
+_atomic_backup() {
+    local _dest="$1" _keep="$2" _mode="${3:-}" _tmp _ts _backup _old _kept=1
+    [ -f "$_dest" ] || return 0
+    _ts=$(date +%Y%m%d_%H%M%S 2>/dev/null || printf 'bak')
+    _tmp=$(mktemp "$_dest.$_ts.XXXXXX") || return 1
+    _backup="$_tmp.bak"
+    if ! cp -- "$_dest" "$_tmp" ||
+        { [ -n "$_mode" ] && ! chmod "$_mode" "$_tmp"; } || ! mv -- "$_tmp" "$_backup"; then
+        rm -f -- "$_tmp"
+        return 1
+    fi
+    while IFS= read -r _old; do
+        [ "$_old" != "$_backup" ] || continue
+        if [ "$_kept" -lt "$_keep" ]; then
+            _kept=$((_kept + 1))
+        else
+            rm -f -- "$_old" || log_warn "历史备份轮换失败: $_old"
+        fi
+    done < <(ls -1t -- "$_dest".*.bak)
+}
+atomic_write_with_backup() {
+    local _dest="$1" _content="$2" _keep="${3:-3}"
+    _secret_unchanged "$_dest" "$_content" && return 0
+    _atomic_backup "$_dest" "$_keep" || { log_error "备份失败，未覆盖: $_dest"; return 1; }
+    atomic_write "$_dest" "$_content"
+}
+
+# 发布前设置敏感文件权限，chmod 失败不得替换目标。
+atomic_write_secret() {
+    atomic_write "$1" "$2" 600
+}
+atomic_write_secret_with_backup() {
+    local _dest="$1" _content="$2" _keep="${3:-3}"
+    _secret_unchanged "$_dest" "$_content" && return 0
+    _atomic_backup "$_dest" "$_keep" 600 || { log_error "备份失败，未覆盖: $_dest"; return 1; }
+    atomic_write_secret "$_dest" "$_content"
+}
+
+# ── 文件锁（串行化所有 read-modify-write）────────────────────────────────────
+_transaction_lock_acquire() {
+    command -v flock >/dev/null 2>&1 || return 1
+    mkdir -p "$(dirname "${_LOCK_FILE}")" || return 1
+    exec {_TXN_LOCK_FD}>"${_LOCK_FILE}" || return 1
+    flock -x "${_TXN_LOCK_FD}" || {
+        eval "exec ${_TXN_LOCK_FD}>&-" 2>/dev/null || true
+        _TXN_LOCK_FD=""
+        return 1
+    }
+}
+_transaction_lock_release() {
+    [ -n "${_TXN_LOCK_FD:-}" ] || return 0
+    if [ "${_TXN_LOCK_BORROWED}" -eq 0 ]; then
+        flock -u "${_TXN_LOCK_FD}" 2>/dev/null || true
+    fi
+    eval "exec ${_TXN_LOCK_FD}>&-" 2>/dev/null || true
+    _TXN_LOCK_FD="" _TXN_LOCK_BORROWED=0
+}
+_deployment_lock_in_scope() {
+    [ "${_TXN_ACTIVE:-0}" -eq 1 ] || [ -n "${_TXN_LOCK_FD}" ]
+}
+with_lock() {
+    local _fn="$1"; shift
+    if _deployment_lock_in_scope; then
+        "${_fn}" "$@"
+        return $?
+    fi
+    command -v flock >/dev/null 2>&1 || { log_error "flock 不可用，拒绝无锁写入"; return 1; }
+    mkdir -p "$(dirname "${_LOCK_FILE}")" || return 1
+    (
+        flock -x 9 || { log_error "获取文件锁失败"; exit 1; }
+        _G_TMP_DIR=""
+        trap '_trap_exit' EXIT
+        "${_fn}" "$@"
+    ) 9>"${_LOCK_FILE}"
+}
+
+# Canonical edge service plans and legacy adapters
+# ==============================================================================
+# 旧 Argo 的单入口端口保存在根字段 cfport。
+readonly _EDGE_PORT='def edge_port($m): .[$m].edge_port // (if $m=="argo" then .cfport else null end) // 443;'
+# 纯入口模型供服务计划与工作台共用。旧端口只影响单入口。
+readonly _EDGE_PROFILES="$_EDGE_PORT"'
+    def edge_profiles($m):
+        .[$m] as $svc |
+        if ($m=="cforigin" or ($svc.auth_protocol // "vless")=="vless") and
+            (($svc.protocol // "ws")|IN("ws","xhttp")) then
+            {mode:"fixed-dual", profiles:[
+                {id:"https", port:443, tls:true}, {id:"http", port:80, tls:false}
+            ]}
+        else
+            {mode:"legacy-single", profiles:[{id:"legacy",port:edge_port($m),tls:($svc.edge_tls!=false)}]}
+        end;
+    def edge_profile_text:
+        .profiles | reverse | map("\(if .tls then "HTTPS" else "HTTP" end) \(.port)") | join(" · ");
+'
+
+_edge_port() {
+    jq -er --arg m "$1" "$_EDGE_PORT"'edge_port($m)' <<< "$_G_STATE"
+}
+# 只从显式状态派生服务计划。普通节点与入站共用路径，
+# Argo 关闭加密后忽略保留的加密路径。不读取或修改 _G_STATE，不访问文件或网络。
+_edge_resolve_service_plan() {
+    local _id=$1
+    case "$_id" in
+        argo|cforigin) ;;
+        *) return 1 ;;
+    esac
+    _edge_read_strict_json_object "$_id" "$_EDGE_PROFILES"'
+        . as $state |
+        $state[$id] as $svc |
+        select($svc | type == "object") |
+        ($svc.enabled == true) as $enabled |
+        (if $id == "argo" then ($svc.auth_protocol // "vless") else "vless" end) as $auth |
+        ($svc.protocol // "ws") as $transport |
+        ($auth == "vless" and $svc.enc.enabled == true) as $vless_encryption |
+        (if $id == "argo" then
+            if $auth == "vless" and $vless_encryption
+            then ($svc.path // "/argo")
+            else "/argo"
+            end
+         else ($svc.path // "/origin")
+         end) as $server_path |
+        ($id == "argo" and $auth == "vless") as $split_supported |
+        ($id == "argo" and (($svc.xhttp.split | type) == "object")) as $split_configured |
+        ($id == "argo" and $enabled and $auth == "vless" and $transport == "xhttp" and
+            $state.reality.enabled == true and $split_configured) as $split_requested |
+        {
+            schema: 1,
+            module: $id,
+            enabled: $enabled,
+            auth: {
+                protocol: $auth,
+                vless_encryption: $vless_encryption
+            },
+            transport: {
+                kind: $transport,
+                server_path: $server_path,
+                client_path: $server_path,
+                path_consistent: true
+            },
+            origin: {
+                listen: (if $id == "argo" then "127.0.0.1" else ($svc.listen // "::") end),
+                port: ($state.ports[$id] // null),
+                tls: (if $id == "cforigin" then ($svc.origin_tls != false) else false end)
+            },
+            edge: ($state | edge_profiles($id)),
+            topologies: {
+                normal: {
+                    static_eligible: ($enabled and
+                        (if $id == "argo" then
+                            (($auth == "vless" and ($transport == "ws" or $transport == "xhttp")) or
+                             ($auth == "trojan" and $transport == "ws"))
+                         else ($transport == "ws" or $transport == "xhttp")
+                         end))
+                },
+                split: {
+                    supported: $split_supported,
+                    configured: $split_configured,
+                    port: (if $split_configured then $svc.xhttp.split.port else null end),
+                    static_eligible: ($split_requested and ($vless_encryption | not)),
+                    reasons: ([
+                        if $split_requested and $vless_encryption then "split_encryption_unsupported" else empty end,
+                        if $enabled | not then "service-disabled" else empty end,
+                        if $id != "argo" then "service-not-argo" else empty end,
+                        if $id == "argo" and $auth != "vless" then "auth-not-vless" else empty end,
+                        if $id == "argo" and $auth == "vless" and $transport != "xhttp"
+                            then "transport-not-xhttp" else empty end,
+                        if $id == "argo" and $auth == "vless" and $state.reality.enabled != true
+                            then "reality-disabled" else empty end,
+                        if $id == "argo" and $auth == "vless" and ($split_configured | not)
+                            then "split-not-configured" else empty end
+                    ])
+                }
+            },
+            legacy_edge: {
+                present: ((($svc | has("edge_port")) or ($svc | has("edge_tls")) or
+                    ($svc | has("edge_dual")) or ($svc | has("http_port")) or
+                    ($svc | has("https_port")) or ($svc | has("edge_h3"))) or
+                    ($id == "argo" and ($state | has("cfport")))),
+                edge_port: (if $svc | has("edge_port") then $svc.edge_port else null end),
+                edge_tls: (if $svc | has("edge_tls") then $svc.edge_tls else null end),
+                edge_dual: (if $svc | has("edge_dual") then $svc.edge_dual else null end),
+                http_port: (if $svc | has("http_port") then $svc.http_port else null end),
+                https_port: (if $svc | has("https_port") then $svc.https_port else null end),
+                edge_h3: (if $svc | has("edge_h3") then $svc.edge_h3 else null end),
+                cfport: (if $id == "argo" and ($state | has("cfport")) then $state.cfport else null end)
+            }
+        }
+    '
+}
+_argo_service_plan() {
+    local _plan
+    _plan=$(_edge_resolve_service_plan argo <<< "$_G_STATE") || return 1
+    if jq -e '.topologies.split.reasons | index("split_encryption_unsupported") != null' <<< "$_plan" >/dev/null; then
+        log_error "Argo XHTTP 分离与 VLESS Encryption 不能同时启用，请关闭其中一项"
+        return 1
+    fi
+    printf '%s' "$_plan"
+}
+_argo_xhttp_split_active() {
+    local _plan=${1:-}
+    if [ -z "$_plan" ]; then
+        _plan=$(_edge_resolve_service_plan argo <<< "$_G_STATE") || return 1
+    fi
+    jq -e '.topologies.split.static_eligible == true' <<< "$_plan" >/dev/null
+}
+
+# 04A Plugin Loader
+# ==============================================================================
 _plugin_path_safe() {
     local _path="$1" _meta _uid _gid _mode
     [ -e "${_path}" ] || { log_warn "插件路径不存在: ${_path}"; return 1; }
@@ -1353,13 +1542,11 @@ _plugin_stage_functions() (
     printf '%s\n' "${_new_functions[*]}"
     declare -f -- "${_new_functions[@]}"
 )
-
 _plugin_drop_functions() {
     local _name="$1" _fn
     for _fn in ${_PLUGIN_FUNCTIONS[${_name}]:-}; do unset -f -- "${_fn}" || return 1; done
     unset '_PLUGIN_FUNCTIONS[${_name}]'
 }
-
 _plugin_stage_file() {
     local _file="$1" _name="$2" _stage="$3"
     if [[ " ${_BUILTIN_PLUGINS[*]} " == *" ${_name} "* ]]; then
@@ -1370,27 +1557,32 @@ _plugin_stage_file() {
     fi
 }
 
+_plugin_prepare_dirs() {
+    [ ! -L "$WORK_DIR" ] && [ ! -L "$PLUGIN_DIR" ] || return 1
+    [ -d "$WORK_DIR" ] || mkdir -p -m 750 "$WORK_DIR" || return 1
+    _plugin_path_safe "$WORK_DIR" || return 1
+    [ -d "$PLUGIN_DIR" ] || mkdir -m 750 "$PLUGIN_DIR" || return 1
+    _plugin_path_safe "$PLUGIN_DIR"
+}
+
 # 已存在的插件逐个发布或保留上一套完整实现。
 plugin_load_all() {
-    mkdir -p "${PLUGIN_DIR}" || return 1
-    chmod 755 "${WORK_DIR}" "${PLUGIN_DIR}" 2>/dev/null || true
-    _plugin_path_safe "${WORK_DIR}" || return 1
-    _plugin_path_safe "${PLUGIN_DIR}" || return 1
-    local _f _name _stage _loaded _source _code
+    _plugin_prepare_dirs || return 1
+    local _f _name _stage _loaded _source
     local -a _next_registry=()
     local -A _present=()
     _stage=$(mktemp "${PLUGIN_DIR}/.load_XXXXXX") || return 1
     for _f in "${PLUGIN_DIR}"/*.sh; do
         [ -e "${_f}" ] || [ -L "${_f}" ] || continue
-        _name=$(basename "${_f}" .sh)
+        _name=${_f##*/}
+        _name=${_name%.sh}
         val_plugin_name "${_name}" >/dev/null || { log_warn "插件文件名不合法，已跳过且未加载: ${_f}"; continue; }
         _present["${_name}"]=1
         _source=''
         if [[ " ${_BUILTIN_PLUGINS[*]} " == *" $_name "* ]]; then
             _source=$(declare -f "_plugin_write_$_name") || return 1
             # 只复用本进程验证过的内置实现，外部插件始终重新隔离加载。
-            if [[ $_source == "${_BUILTIN_SOURCE[$_name]:-}" && -n ${_PLUGIN_FUNCTIONS[$_name]:-} ]] &&
-               _code=$(declare -f -- ${_PLUGIN_FUNCTIONS[$_name]}) && [[ $_code == "${_BUILTIN_CODE[$_name]}" ]]; then
+            if [[ $_source == "${_BUILTIN_SOURCE[$_name]:-}" ]] && _plugin_unchanged_builtin "$_name"; then
                 _next_registry+=("$_name")
                 continue
             fi
@@ -1425,7 +1617,47 @@ plugin_load_all() {
     _PLUGIN_SNAPSHOT_STAMP=""
 }
 
-# 调用插件方法
+plugin_refresh_runtime() {
+    plugin_install_builtins || return 1
+    plugin_load_all || return 1
+    _PLUGIN_SNAPSHOT_STAMP=""
+    _PLUGIN_SNAPSHOT_PORTS=""
+    _PLUGIN_SNAPSHOT_INBOUNDS=""
+}
+_plugin_is_managed_builtin() {
+    [ -f "$1" ] && [ ! -L "$1" ] &&
+        grep -Eq "^# xray-2go plugin: $2( |$)" "$1"
+}
+plugin_install_builtins() {
+    local _name _path _tmp _replace _owner=0:0
+    if is_standalone; then _owner="$EUID:$(id -g)"; fi
+    _plugin_prepare_dirs || return 1
+    for _name in "${_BUILTIN_PLUGINS[@]}"; do
+        _path="${PLUGIN_DIR}/${_name}.sh"
+        _replace=-nT
+        if [ -e "${_path}" ] || [ -L "${_path}" ]; then
+            if ! _plugin_is_managed_builtin "${_path}" "${_name}"; then
+                log_warn "保留归属未确认的插件文件: ${_path}（内置实现仍可用）"
+                continue
+            fi
+            if [ "$(stat -c '%u:%g:%a:%h' "$_path")" = "$_owner:644:1" ] &&
+               "_plugin_write_${_name}" | cmp -s - "$_path"; then
+                continue
+            fi
+            _replace=-fT
+        fi
+        _tmp=$(mktemp "${PLUGIN_DIR}/.builtin.XXXXXX") || return 1
+        if ! "_plugin_write_${_name}" > "${_tmp}" || ! chmod 644 "${_tmp}" ||
+           ! mv "${_replace}" -- "${_tmp}" "${_path}"; then
+            rm -f -- "${_tmp}"
+            return 1
+        fi
+        [ ! -f "${_tmp}" ] || rm -f -- "${_tmp}" || return 1
+    done
+}
+
+# VLESS Encryption, client inputs and format renderers
+# ==============================================================================
 # 只解析官方 vlessenc 生成的 native 成对参数，不依赖分组顺序。
 readonly _ENC_CHECK='def valid_pair:
         def part($variant;$purpose;$size): split(".") as $p | ($p|length)==4 and
@@ -1439,7 +1671,6 @@ readonly _ENC_CHECK='def valid_pair:
         (.decryption|split(".")[0])==(.encryption|split(".")[0]) and
         (.decryption|split(".")[3])!=(.encryption|split(".")[3])
     ;'
-
 _enc_generate() {
     local _header _mode=${2:-native}
     case "$1" in
@@ -1462,7 +1693,6 @@ _enc_generate() {
         else error("invalid native vlessenc pair") end |
         if valid_pair then .enabled=true else error("invalid vlessenc pair") end'
 }
-
 _enc_prepare() {
     [[ $_G_STATE == *'"enc"'* ]] || return 0
     local _plans _id _auth _mode _pair _next
@@ -1486,22 +1716,16 @@ $_pair") || { log_error "无法生成加密参数，请检查 Xray 的 vlessenc 
         _G_STATE=$_next
     done <<< "$_plans"
 }
-
 _enc_enabled() {
     [[ $_G_STATE == *'"enc"'* ]] && jq -e --arg m "$1" '.[$m].enc.enabled==true' <<< "$_G_STATE" >/dev/null
 }
-
 _enc_inbound() {
     local _input
     _input=$("$2") || return 1
     [ -n "$_input" ] || return 0
     jq -es --arg m "$1" "$_ENC_CHECK"'
-        (.[1].argo.path // "/argo") as $p | .[1][$m].enc as $pair |
+        .[1][$m].enc as $pair |
         select($pair|valid_pair) | $pair.decryption as $d | .[0] |
-        if $m=="argo" and $p then
-            if .streamSettings.network=="ws" then .streamSettings.wsSettings.path=$p
-            else .streamSettings.xhttpSettings.path=$p end
-        else . end |
         if .protocol!="vless" or ((.streamSettings.network // "tcp")|IN("ws","xhttp","raw","tcp")|not)
            or .streamSettings.tcpSettings.header.type=="http" then error("不支持此加密组合") else
            .settings.decryption=$d |
@@ -1520,16 +1744,25 @@ _enc_outbound() {
         vltcp) _ip=$(st_get '.vltcp.listen')
             if _is_wild_listen "$_ip"; then _ip=$(platform_get_realip) || return 1; fi ;;
     esac
-    if [ "$_id" = argo ] && _argo_temporary; then
-        local _domain _G_STATE="$_G_STATE"
-        _domain=$(_argo_domain) || return 1
-        st_set '.argo.domain=$d|.cfip=$d' --arg d "$_domain" || return 1
+    if [ "$_id" = argo ]; then
+        local _plan _path _tls=true
+        _plan=$(_edge_resolve_service_plan argo <<< "$_G_STATE") || return 1
+        _path=$(jq -er '.transport.client_path' <<< "$_plan") || return 1
+        _port=$(_edge_port argo) || return 1
+        [ "$(st_get '.argo.edge_tls')" != false ] || _tls=false
+        local _host _user _input
+        _host=$(_argo_domain) || return 1
+        _addr=$(_edge_client_address argo "$_host") || return 1
+        _user=$(_vless_client_user argo) || return 1
+        _input=$(_edge_normal_input argo ws "$_path" "$_port" "$_tls" "$_host" "$_addr" "$_user") || return 1
+        _render_xray "$_input"
+        return
     fi
-    _addr=$(st_get '.[$m].edge_address // (if $m=="argo" then .cfip elif $m=="cforigin" then .cforigin.domain else $ip end)' --arg m "$_id" --arg ip "$_ip")
+    _addr=$(st_get '.[$m].edge_address // (if $m=="cforigin" then .cforigin.domain else $ip end)' --arg m "$_id" --arg ip "$_ip")
     _addr="${_addr#[}"; _addr="${_addr%]}"
     [ -n "$_addr" ] || return 1
     case "$_id" in
-        argo|cforigin) _port=$(_edge_port "$_id") || return 1 ;;
+        cforigin) _port=$(_edge_port "$_id") || return 1 ;;
         *) _port=$(st_get '.ports[$m]' --arg m "$_id") ;;
     esac
     _stream=$(jq -ce --arg m "$_id" '
@@ -1539,12 +1772,11 @@ _enc_outbound() {
         elif $n!="tcp" then error("不支持的传输") else . end |
         if $m=="reality" then select($v.pbk and $v.sid) | .security="reality" |
             .realitySettings={serverName:$v.sni,fingerprint:"chrome",password:$v.pbk,shortId:$v.sid}
-        elif $m=="argo" or $m=="cforigin" then select(($v.domain|length)>0) |
+        elif $m=="cforigin" then select(($v.domain|length)>0) |
             if $v.edge_tls!=false then .security="tls"|.tlsSettings={serverName:$v.domain,fingerprint:"chrome"} else . end
         else . end' <<< "$_G_STATE") || return 1
     _xhttp_export_vless_outbound "$_addr" "$_port" "$_stream" "$_id"
 }
-
 _enc_link() {
     local _id=$1 _out
     if [ "$(st_get '.[$m].protocol // .[$m].network' --arg m "$_id")" = xhttp ]; then
@@ -1555,10 +1787,55 @@ _enc_link() {
     _enc_link_from_outbound "$_id" "$_out"
 }
 
+# 边缘节点仅在内存中保存客户端材料。其他插件仍可提供已有的 Xray 出站。
+readonly _CLIENT_INPUT='
+    def client_input:
+        if has("streamSettings") then
+            .settings.vnext[0] as $peer |
+            {protocol,address:$peer.address,port:$peer.port,user:$peer.users[0],stream:.streamSettings}
+        else . end;
+'
+_vless_client_user() {
+    jq -ce --arg m "$1" "$_ENC_CHECK"'
+        .uuid as $id | .[$m].enc as $enc |
+        if $m!="" and $enc.enabled==true then
+            $enc | select(valid_pair) |
+            {id:$id,encryption} + (if .vision==false then {} else {flow:"xtls-rprx-vision"} end)
+        else {id:$id,encryption:"none"} end' <<< "$_G_STATE"
+}
+
+_vless_client_input() {
+    jq -ce --arg m "$1" --arg address "$2" --argjson port "$3" --slurp '
+        {protocol:"vless",module:$m,address:$address,port:$port,user:.[0],stream:.[1]}
+    ' <<< "$4
+$5"
+}
+
+_render_xray() {
+    jq -e '
+        if has("streamSettings") then .
+        else
+            select(.protocol=="vless" and .user.id and .stream.network) |
+            {protocol,settings:{vnext:[{address,port,users:[.user]}]},streamSettings:.stream}
+        end' <<< "$1"
+}
+# URI 的主机应与实际监听一致。只有通配监听才需要查询公网地址。
+_client_uri_host() {
+    local _host
+    _host=$(st_get ".$1.listen") || return 1
+    if _is_wild_listen "$_host"; then _host=$(platform_get_realip) || return 1; fi
+    [ -n "$_host" ] || return 1
+    case $_host in
+        \[*\]) printf '%s' "$_host" ;;
+        *:*) printf '[%s]' "$_host" ;;
+        *) printf '%s' "$_host" ;;
+    esac
+}
+
 _enc_link_from_outbound() {
     local _id=$1 _out=$2
-    jq -r --arg m "$_id" '
-        .settings.vnext[0] as $p | $p.users[0] as $u | .streamSettings as $s |
+    jq -r --arg m "$_id" "$_CLIENT_INPUT"'
+        client_input | . as $p | .user as $u | .stream as $s |
         ($p.address | if contains(":") then "["+.+"]" else . end) as $a |
         "vless://\($u.id)@\($a):\($p.port)?encryption=\($u.encryption|@uri)" +
         (if $u.flow == null or $u.flow == "" then "" else "&flow=\($u.flow|@uri)" end) +
@@ -1567,7 +1844,8 @@ _enc_link_from_outbound() {
         (if $s.tlsSettings then "&sni=\($s.tlsSettings.serverName|@uri)&fp=chrome"
          elif $s.realitySettings then $s.realitySettings |
            "&sni=\(.serverName|@uri)&pbk=\(.password|@uri)&sid=\(.shortId|@uri)&fp=chrome&support-x25519mlkem768=true"
-         else "" end) + "#\($m)-\($s.network)-ENC"
+         else "" end) + "#\($m)-\($s.network)" +
+        (if ($u.encryption // "none") | IN("none","") then "" else "-ENC" end)
     ' <<< "$_out"
 }
 
@@ -1600,12 +1878,10 @@ readonly _MIHOMO_XHTTP='
              "sc-min-posts-interval-ms": (.extra.scMinPostsIntervalMs | string_or_null),
              "reuse-settings": (.extra.xmux | reuse_settings)} | omit_null;
 '
-
 _outbound_to_mihomo() {
     local _outbound=$2
-    jq -er --arg name "xray2go-$1" "$_MIHOMO_XHTTP"'
-        . as $out | .settings.vnext[0] as $peer | $peer.users[0] as $user |
-        .streamSettings as $stream |
+    jq -er --arg name "xray2go-$1" "$_CLIENT_INPUT$_MIHOMO_XHTTP"'
+        client_input | . as $peer | .user as $user | .stream as $stream |
         select(.protocol=="vless" and ($peer.address|type)=="string" and ($peer.port|type)=="number") |
         (["proxies:",
           "  - name: " + ($name|@json),
@@ -1642,12 +1918,36 @@ _outbound_to_mihomo() {
     ' <<< "$_outbound"
 }
 
+_render_split_mihomo() {
+    local _outbound=$1
+    jq "$_CLIENT_INPUT$_MIHOMO_XHTTP"'
+        client_input | . as $peer | .stream as $stream |
+        $stream.xhttpSettings.extra.downloadSettings as $down |
+        ($down.xhttpSettings | {path,host,headers:(.headers // .extra.headers),
+                               "reuse-settings":(.extra.xmux | reuse_settings)}) +
+        {server:$down.address, port:$down.port, tls:true, servername:$down.tlsSettings.serverName,
+         "client-fingerprint":$down.tlsSettings.fingerprint,
+         alpn:$down.tlsSettings.alpn, "skip-cert-verify":$down.tlsSettings.allowInsecure,
+         "reality-opts":{"public-key":""}} | omit_null | . as $download |
+        {proxies: [{name:"Argo-XHTTP-Split", type:"vless", server:$peer.address,
+                    port:$peer.port, uuid:$peer.user.id, udp:true, tls:true, network:"xhttp",
+                    servername:$stream.realitySettings.serverName,
+                    "client-fingerprint":$stream.realitySettings.fingerprint,
+                    "reality-opts":{"public-key":$stream.realitySettings.password,
+                                    "short-id":$stream.realitySettings.shortId,
+                                    "support-x25519mlkem768":true},
+                    "xhttp-opts": ($stream.xhttpSettings | xhttp_opts | . + {"download-settings":$download})}]}
+    ' <<< "${_outbound}"
+}
+
+# 04C Plugin Registry
+# ==============================================================================
 # 可选能力独立于必需的 inbound/link/ports/enabled 接口。
 _plugin_has_capability() {
     local _fn="_plg_${1}_capabilities" _caps
     declare -F "$_fn" >/dev/null && _caps=$("$_fn") && [[ " $_caps " == *" $2 "* ]]
 }
-
+# 调用插件方法
 plugin_call() {
     local _name="$1" _method="$2"; shift 2
     local _fn="_plg_${_name}_${_method}"
@@ -1657,14 +1957,13 @@ plugin_call() {
         inbound|link)
             if _plugin_has_capability "$_name" encryption && _enc_enabled "$_name"; then
                 if [ "$_method" = inbound ]; then _enc_inbound "$_name" "$_fn"; return; fi
-                "_plg_${_name}_enabled" || return 0
+                "_plg_${_name}_enabled" >/dev/null || return 0
                 _enc_link "$_name"
                 return
             fi ;;
     esac
     "${_fn}" "$@"
 }
-
 plugin_filter_links() {
     local _name="$1" _line _invalid=0 _uri='^[a-zA-Z][a-zA-Z0-9+.-]*://[^[:space:][:cntrl:]]+$'
     while IFS= read -r _line; do
@@ -1679,19 +1978,9 @@ plugin_filter_links() {
         log_warn "插件 ${_name} 返回了无效的分享链接格式"
     fi
 }
-
-plugin_refresh_runtime() {
-    plugin_install_builtins || return 1
-    plugin_load_all || return 1
-    _PLUGIN_SNAPSHOT_STAMP=""
-    _PLUGIN_SNAPSHOT_PORTS=""
-    _PLUGIN_SNAPSHOT_INBOUNDS=""
-}
-
 _plugin_snapshot_stamp() {
     printf '%s|%s' "${_PLUGIN_REGISTRY[*]}" "${_G_STATE}"
 }
-
 _plugin_port_rules() {
     local _name="$1" _ports _rule _port _proto
     _ports=$(plugin_call "${_name}" ports) || { log_error "插件 ports 失败: ${_name}"; return 1; }
@@ -1707,7 +1996,6 @@ _plugin_port_rules() {
         printf '%s/%s\n' "${_port}" "${_proto}"
     done <<< "${_ports}"
 }
-
 _plugin_unchanged_builtin() {
     local _code
     [[ -n ${_BUILTIN_CODE[$1]:-} && -n ${_PLUGIN_FUNCTIONS[$1]:-} ]] &&
@@ -1727,14 +2015,13 @@ _plugin_candidates() {
         _candidates+=("$_id")
     done
 }
-
 _plugin_snapshot_rebuild() {
     local _uuid_check _name _p _ibs='' _ib _rows _port _listen _proto _transports _key _socket
     local -A _used_ports=() _used_wild_ports=() _used_exact_keys=()
     _PLUGIN_SNAPSHOT_STAMP=""
-    _uuid_check=$(st_get '.uuid')
+    _uuid_check=$(st_get '.uuid') || return 1
     if ! val_uuid "${_uuid_check}" >/dev/null 2>&1; then
-        log_error "UUID 格式异常，拒绝生成插件快照: ${_uuid_check}"
+        log_error "UUID 格式异常，拒绝生成插件快照"
         return 1
     fi
     # 内部网站只参与 TCP 冲突检查，不向防火墙申报，也不要求它空闲。
@@ -1789,7 +2076,6 @@ _plugin_snapshot_rebuild() {
         log_error "inbounds 组装失败"; return 1; }
     _PLUGIN_SNAPSHOT_STAMP=$(_plugin_snapshot_stamp)
 }
-
 _plugin_snapshot_ensure() {
     local _stamp
     _stamp=$(_plugin_snapshot_stamp)
@@ -1797,7 +2083,6 @@ _plugin_snapshot_ensure() {
         _plugin_snapshot_rebuild || return 1
     fi
 }
-
 plugin_collect_ports_raw() {
     local _name _ports
     if [ "${1:-}" = preview ]; then
@@ -1812,7 +2097,6 @@ plugin_collect_ports_raw() {
     _plugin_snapshot_ensure || return 1
     printf '%s' "${_PLUGIN_SNAPSHOT_PORTS}"
 }
-
 plugin_is_loaded() {
     local _name
     for _name in "${_PLUGIN_REGISTRY[@]}"; do
@@ -1820,7 +2104,6 @@ plugin_is_loaded() {
     done
     return 1
 }
-
 plugin_collect_links() {
     if [ -z "${_export_ip_file:-}" ]; then
         _with_export_address _plugin_collect_links "$@"
@@ -1828,191 +2111,291 @@ plugin_collect_links() {
         _plugin_collect_links "$@"
     fi
 }
-
-_edge_dual() {
-    [[ $1 == argo || $1 == cforigin ]] && [[ $_G_STATE == *'"edge_dual"'* ]] &&
-        jq -e --arg m "$1" '.[$m].edge_dual==true' <<< "$_G_STATE" >/dev/null
-}
-
-_edge_nodes_supported() {
-    local _m=$1 _net
-    case "$_m" in
-        argo) [ "$(st_get '.argo.auth_protocol')" = vless ] || return 1 ;;
-        cforigin) ;;
-        *) return 1 ;;
-    esac
-    _net=$(st_get '.[$m].protocol' --arg m "$_m") || return 1
-    [ "$_net" = ws ] || [ "$_net" = xhttp ]
-}
-
-_edge_ports_valid() {
-    cf_edge_port_valid "$1" HTTP && cf_edge_port_valid "$2" HTTPS
-}
-
-# 工作台、备份恢复和实际生成配置共用，不提示输入、不修改状态。
-_edge_validate() {
-    local _rows _id _enc _dual _tls _h3 _single _http _https
-    _rows=$(jq -r --arg only "${1:-}" "$_EDGE_PORT"'
-        def port_text: if type=="number" or type=="string" then
-            tostring | if test("^[0-9]+$") then . else "-" end else "-" end;
-        ("argo","cforigin") as $m | .[$m] as $v |
-        select(($only=="" or $only==$m) and $v.enabled==true) |
-        if $v.enc.enabled and
-            (($v.protocol|IN("ws","xhttp")|not) or
-             ($m=="argo" and ($v.auth_protocol!="vless" or
-                ($v.protocol=="xhttp" and .reality.enabled and ($v.xhttp.split|type)=="object"))))
-        then error("加密需要 VLESS WS 或普通 XHTTP")
-        else [$m,$v.enc.enabled==true,$v.edge_dual==true,$v.edge_tls!=false,$v.edge_h3==true,
-            (edge_port($m)|port_text),($v.http_port // 80|port_text),($v.https_port // 443|port_text)] | @tsv end' <<< "$_G_STATE") || return 1
-    [ -n "$_rows" ] || return 0
-    while IFS=$'\t' read -r _id _enc _dual _tls _h3 _single _http _https; do
-        if [[ $_enc != true && ( $_dual == true || $_tls == false ) ]]; then
-            log_error "$_id 的 HTTP 入口需要 VLESS 加密，请核对当前加密设置"
-            return 1
-        fi
-        if [ "$_dual" = true ]; then
-            _edge_ports_valid "$_http" "$_https" || return 1
-        elif [ "$_tls" = false ]; then
-            [ "$_h3" != true ] || { log_error 'HTTP/3 需要入口 TLS'; return 1; }
-            cf_edge_port_valid "$_single" HTTP || return 1
-        else
-            cf_edge_port_valid "$_single" HTTPS || return 1
-        fi
-    done <<< "$_rows"
-}
-
-_edge_edit_ports() {
-    local _http _https _a _b
-    _a=$(st_get '.[$m].http_port // 80' --arg m "$1")
-    _b=$(st_get '.[$m].https_port // 443' --arg m "$1")
-    prompt "HTTP 端口（回车保持 $_a）: " _http && prompt "HTTPS 端口（回车保持 $_b）: " _https || return 1
-    _http=${_http:-$_a}; _https=${_https:-$_b}
-    _edge_ports_valid "$_http" "$_https" || return 1
-    st_set '.[$m].http_port=$a | .[$m].https_port=$b' --arg m "$1" --argjson a "$_http" --argjson b "$_https"
-}
-
-# 同一次导出只解析一次临时域名。局部状态不改变单入口偏好。
-_edge_nodes() {
-    local _m=$1 _G_STATE="$_G_STATE" _net _https_out _http_out _label _out _link _format _choice _index
-    _edge_nodes_supported "$_m" || return 1
-    # 客户端入口固定展示 HTTPS:443 和 HTTP:80，不读取旧的双入口端口。
-    local _http=80 _https=443
-    st_set '.[$m].edge_tls=true|.[$m].edge_port=$p' --arg m "$_m" --argjson p "$_https" || return 1
-    _net=$(st_get '.[$m].protocol' --arg m "$_m")
-    case "$_net" in
-        ws) _https_out=$( _enc_outbound "$_m" ) && _format=_enc_link_from_outbound || return 1 ;;
-        xhttp) _https_out=$("_${_m}_xhttp_export_json" normal) && _format=_xhttp_link_from_outbound || return 1 ;;
-        *) return 1 ;;
-    esac
-    local -a _labels=("HTTPS-$_https") _outputs=("$_https_out") _uris=()
-    if _enc_enabled "$_m"; then
-        _http_out=$(jq -e --argjson port "$_http" '.settings.vnext[0].port=$port |
-            .streamSettings.security="none" | del(.streamSettings.tlsSettings)' <<< "$_https_out") || return 1
-        _labels+=("HTTP-$_http")
-        _outputs+=("$_http_out")
-    elif [ "${2:-}" = menu ]; then
-        prompt 'HTTP 节点是未加密的明文 VLESS，仍生成 HTTP:80 节点？(y/N): ' _choice || _choice=''
-        if [[ $_choice = [yY] ]]; then
-            _http_out=$(jq -e --argjson port "$_http" '.settings.vnext[0].port=$port |
-                .streamSettings.security="none" | del(.streamSettings.tlsSettings)' <<< "$_https_out") || return 1
-            _labels+=("HTTP-$_http")
-            _outputs+=("$_http_out")
-        fi
-    else
-        log_warn 'VLESS Encryption 未启用，HTTP 节点是未加密的明文 VLESS；非交互导出仅生成 HTTPS:443'
-    fi
-    for _out in "${_outputs[@]}"; do
-        _link=$("$_format" "$_m" "$_out" | plugin_filter_links "$_m") && [ -n "$_link" ] || return 1
-        _uris+=("$_link-${_labels[${#_uris[@]}]}")
-    done
-    if [ "${2:-}" = menu ]; then
-        _label="$(module_label "$_m") · ${_net^^}"
-        for _index in "${!_labels[@]}"; do
-            _node_names+=("$_label · ${_labels[_index]}")
-            _node_outbounds+=("${_outputs[_index]}")
-            _node_links+=("${_uris[_index]}")
-            _node_kinds+=(direct)
-        done
-    else
-        printf '%s\n' "${_uris[@]}"
-    fi
-}
-
 _plugin_collect_module_links() {
     local _links
+    plugin_call "$1" enabled >/dev/null || return 0
     if _edge_nodes_supported "$1"; then
-        plugin_call "$1" enabled || return 0
         _edge_nodes "$1"
     else
         _links=$(plugin_call "$1" link) || return 1
         plugin_filter_links "$1" <<< "$_links"
     fi
 }
-
 _plugin_collect_links() {
-    local _mod="${1:-}" _links _name
+    local _mod="${1:-}" _name
     if [ -n "${_mod}" ]; then
         plugin_is_loaded "${_mod}" || return 0
         _plugin_collect_module_links "${_mod}"
         return
     fi
-    for _name in "${_PLUGIN_REGISTRY[@]}"; do
-        _plugin_collect_module_links "$_name" 2>/dev/null || continue
+    local -a _candidates=()
+    _plugin_candidates || return 1
+    for _name in "${_candidates[@]}"; do
+        _plugin_collect_module_links "$_name" || continue
     done
 }
-
 plugin_collect_inbounds() {
     _plugin_snapshot_ensure || return 1
     printf '%s' "${_PLUGIN_SNAPSHOT_INBOUNDS}"
 }
 
-_plugin_is_managed_builtin() {
-    [ -f "$1" ] && [ ! -L "$1" ] &&
-        grep -Eq "^# xray-2go plugin: $2( |$)" "$1"
-}
-
-plugin_install_builtins() {
-    local _name _path _tmp _replace _owner=0:0
-    if is_standalone; then _owner="$EUID:$(id -g)"; fi
-    mkdir -p "${PLUGIN_DIR}" || return 1
-    [ ! -L "${PLUGIN_DIR}" ] && _plugin_path_safe "${PLUGIN_DIR}" || return 1
-    for _name in "${_BUILTIN_PLUGINS[@]}"; do
-        _path="${PLUGIN_DIR}/${_name}.sh"
-        _replace=-nT
-        if [ -e "${_path}" ] || [ -L "${_path}" ]; then
-            if ! _plugin_is_managed_builtin "${_path}" "${_name}"; then
-                log_warn "保留归属未确认的插件文件: ${_path}（内置实现仍可用）"
-                continue
-            fi
-            if [ "$(stat -c '%u:%g:%a:%h' "$_path")" = "$_owner:644:1" ] &&
-               "_plugin_write_${_name}" | cmp -s - "$_path"; then
-                continue
-            fi
-            _replace=-fT
-        fi
-        _tmp=$(mktemp "${PLUGIN_DIR}/.builtin.XXXXXX") || return 1
-        if ! "_plugin_write_${_name}" > "${_tmp}" || ! chmod 644 "${_tmp}" ||
-           ! mv "${_replace}" -- "${_tmp}" "${_path}"; then
-            rm -f -- "${_tmp}"
-            return 1
-        fi
-        [ ! -f "${_tmp}" ] || rm -f -- "${_tmp}" || return 1
-    done
-}
-
+# 04D Edge Catalog Policy
 # ==============================================================================
-# Built-in protocol plugins
+_edge_nodes_supported() {
+    [[ $1 == argo || $1 == cforigin ]]
+}
+
+# 工作台、备份恢复和配置生成共用；不提示输入、不修改状态。
+_edge_validate() {
+    local _id _plan _port
+    for _id in argo cforigin; do
+        [[ -z ${1:-} || $1 = "$_id" ]] || continue
+        [ "$(st_get '.[$m].enabled' --arg m "$_id")" = true ] || continue
+        if [ "$_id" = argo ]; then
+            _plan=$(_argo_service_plan) || return 1
+        else
+            _plan=$(_edge_resolve_service_plan "$_id" <<< "$_G_STATE") || return 1
+        fi
+        jq -e '.topologies.normal.static_eligible' <<< "$_plan" >/dev/null || {
+            log_error "$_id 的认证与传输组合不支持"; return 1;
+        }
+        if jq -e '.auth.protocol=="trojan"' <<< "$_plan" >/dev/null; then
+            if _enc_enabled argo; then
+                log_error 'VLESS 加密不能用于 Trojan'; return 1
+            fi
+            jq -e '.edge.profiles[0].tls' <<< "$_plan" >/dev/null || {
+                log_error 'Argo Trojan 入口需要 TLS'; return 1;
+            }
+            _port=$(jq -er '.edge.profiles[0].port | tostring | select(test("^[0-9]+$"))' <<< "$_plan") || return 1
+            cf_edge_port_valid "$_port" HTTPS || return 1
+        fi
+    done
+    return 0
+}
+_argo_trojan_secret() {
+    jq -er '(.argo.trojan_password | select(type=="string" and length>0)) // .uuid' <<< "$_G_STATE"
+}
+_argo_trojan_uri() {
+    local _cfip=$1 _cfport=$2 _tls=$3 _domain=$4 _password=$5
+    [ -n "$5" ] || return 1
+    if [[ $_cfip == *:* && $_cfip != \[*\] ]]; then _cfip="[$_cfip]"; fi
+    printf 'trojan://%s@%s:%s?security=%s&sni=%s&type=ws&host=%s&path=%%2Fargo%%3Fed%%3D2560#Argo-Trojan\n' \
+            "${_password}" "${_cfip}" "${_cfport}" "${_tls}" "${_domain}" "${_domain}"
+}
+
+# 目录和旧单入口共用临时隧道及优选地址规则。
+_edge_client_address() {
+    local _address
+    case $1 in
+        argo)
+            _address=$(st_get '.argo.edge_address') || return 1
+            if [ -z "$_address" ]; then
+                if _argo_temporary; then _address=$2
+                else _address=$(st_get '.cfip') || return 1; fi
+            fi ;;
+        cforigin) _address=$(st_get '.cforigin.edge_address // .cforigin.domain') || return 1 ;;
+        *) return 1 ;;
+    esac
+    _address="${_address#[}"
+    printf '%s' "${_address%]}"
+}
+
+# 只投影计划和补充运行时可用性。凭据、分享链接和客户端配置不进入目录。
+_edge_node_catalog() {
+    local _plan=$1 _m _host='' _address='' _public='' _reason='' _material=''
+    _m=$(jq -er '.module | select(.=="argo" or .=="cforigin")' <<< "$_plan") || return 1
+    if jq -e '.topologies.normal.static_eligible' <<< "$_plan" >/dev/null; then
+        if [ "$_m" = argo ]; then
+            _host=$(_argo_domain) || _host=''
+        else
+            _host=$(st_get '.cforigin.domain') || return 1
+        fi
+        _address=$(_edge_client_address "$_m" "$_host") || return 1
+        if jq -e '.auth.vless_encryption' <<< "$_plan" >/dev/null &&
+           ! jq -e --arg m "$_m" "$_ENC_CHECK"'try (.[$m].enc | valid_pair) catch false' <<< "$_G_STATE" >/dev/null; then
+            _material=invalid_encryption_material
+        fi
+        if [ "$_m" = argo ] && [ -n "$_host" ] && _argo_xhttp_split_active "$_plan"; then
+            if ! jq -e '.reality.pbk | type=="string" and length>0' <<< "$_G_STATE" >/dev/null; then
+                _reason=missing_reality_public_key
+            else
+                _public=$(platform_get_realip) || _public=''
+                _public="${_public#[}"; _public="${_public%]}"
+                [ -n "$_public" ] || _reason=missing_public_address
+            fi
+        fi
+    fi
+    jq -ce --arg host "$_host" --arg address "$_address" --arg public "$_public" --arg reason "$_reason" \
+        --arg material "$_material" '
+        def availability($why):
+            {available:($why==""),reason:(if $why!="" then $why else null end)};
+        . as $p | .module as $m |
+        (if .enabled!=true then "disabled"
+         elif .topologies.normal.static_eligible!=true then "unsupported"
+         else "enabled" end) as $status |
+        (if $host=="" or $host=="null" then "missing_domain" else "" end) as $domain_error |
+        {schema:1,module:$m,status:$status,auth:.auth,transport:.transport.kind,
+         host:$host,path:.transport.client_path,nodes:[
+            if $status=="enabled" then
+                (.edge.profiles[] | {
+                    id:($m+":normal:"+ .id),topology:"normal",address:$address,port:.port,
+                    security:(if .tls then "tls" else "none" end),
+                    availability:availability(if $domain_error!="" then $domain_error
+                        elif $address=="" then "missing_address" else $material end)
+                }),
+                (if $p.topologies.split.static_eligible then {
+                    id:($m+":split"),topology:"split",address:$public,port:$p.topologies.split.port,
+                    security:"reality",
+                    availability:availability(if $domain_error!="" then $domain_error else $reason end)
+                } else empty end)
+            else empty end
+         ]}' <<< "$_plan"
+}
+
+# 只根据本次目录和导出方式决定候选节点，不读取状态或等待输入。
+_edge_export_policy() {
+    case "${1:-}" in menu|batch) ;; *) return 1 ;; esac
+    jq -ce --arg mode "$1" '
+        select(.schema==1 and (.nodes|type)=="array" and
+            (.auth.protocol|IN("vless","trojan")) and
+            (.auth.vless_encryption|type)=="boolean") |
+        .auth as $auth |
+        .nodes |= map(
+            .decision = (
+                if .availability.available==false and (.availability.reason|type)=="string" and
+                    (.availability.reason|length)>0 then
+                    {action:"skip",reason:.availability.reason}
+                elif .availability.available!=true or .availability.reason!=null or
+                    (.security|IN("tls","none","reality")|not) then
+                    error("节点目录无效")
+                elif $auth.protocol=="vless" and .security=="none" and ($auth.vless_encryption|not) then
+                    {action:(if $mode=="menu" then "confirm" else "skip" end),reason:"plaintext_vless"}
+                else {action:"export",reason:null} end
+            )
+        )' 2>/dev/null
+}
+
+# 只执行当前节点的决定。读取失败、空输入和非交互调用都不能视为同意。
+_edge_export_accept() {
+    local _mode=$1 _module=$2 _port=$3 _action=$4 _reason=$5 _choice=''
+    case "$_action" in
+        export) return 0 ;;
+        confirm)
+            [[ $_mode == menu && $_reason == plaintext_vless ]] || return 1
+            prompt "[$_module ${6:-}] HTTP 节点是未加密的明文 VLESS，仍生成 HTTP:$_port 节点？(y/N): " _choice || return 1
+            [[ $_choice = [yY] ]]
+            return ;;
+        skip)
+            case "$_reason" in
+                plaintext_vless) log_warn "VLESS Encryption 未启用，HTTP 节点是未加密的明文 VLESS；非交互导出跳过 HTTP:$_port" ;;
+                invalid_encryption_material) log_warn "$_module 的 VLESS 加密参数缺失或无效" ;;
+                missing_reality_public_key) log_warn 'Argo XHTTP 分离节点暂不可导出，缺少 Reality 公钥' ;;
+                missing_public_address) log_warn 'Argo XHTTP 分离节点暂不可导出，无法获取公网地址' ;;
+                missing_domain|missing_address) log_warn "$_module 节点暂不可导出，请检查域名和入口地址" ;;
+                *) log_warn "$_module 节点暂不可导出，请检查节点配置" ;;
+            esac ;;
+    esac
+    return 1
+}
+_edge_nodes() {
+    local _m=$1 _mode=${2:-batch} _plan _catalog _rows _row _net _host _path _auth
+    local _kind _address _port _security _action _reason _name _input _link _label _tls _stream _user=''
+    if [ "$_m" = argo ]; then
+        _plan=$(_argo_service_plan) || return 1
+    else
+        _plan=$(_edge_resolve_service_plan "$_m" <<< "$_G_STATE") || return 1
+    fi
+    _catalog=$(_edge_node_catalog "$_plan") || return 1
+    _catalog=$(_edge_export_policy "$_mode" <<< "$_catalog") || {
+        log_error "$_m 节点导出策略解析失败"
+        return 1
+    }
+    # 仅在内存中拆分字段。先收集行，保留标准输入给明文确认。
+    _rows=$(jq -er '
+        . as $c | .nodes[] |
+        [$c.transport,$c.host,$c.path,$c.auth.protocol,
+         .topology,.address,.port,.security,.decision.action,(.decision.reason // "")] |
+        map(tostring | if test("[[:cntrl:]]") then error("节点字段含控制字符") else . end) |
+        join("\u001f")' <<< "$_catalog") || return 1
+    local -a _entries=() _records=()
+    mapfile -t _entries <<< "$_rows"
+    for _row in "${_entries[@]}"; do
+        IFS=$'\x1f' read -r _net _host _path _auth _kind _address _port _security _action _reason <<< "$_row"
+        _edge_export_accept "$_mode" "$_m" "$_port" "$_action" "$_reason" "$_address" || continue
+        _input=''
+        if [ "$_auth" = vless ] && [ -z "$_user" ]; then
+            _user=$(_vless_client_user "$_m") || return 1
+        fi
+        if [ "$_auth" = trojan ]; then
+            _kind=link
+            _name=$(module_label "$_m")
+            local _secret
+            _secret=$(_argo_trojan_secret) || return 1
+            _link=$(_argo_trojan_uri "$_address" "$_port" "$_security" "$_host" "$_secret") || return 1
+        elif [ "$_kind" = split ]; then
+            _name=Argo-XHTTP-Split
+            if ! _stream=$(_argo_xhttp_client_stream split "$_path" "$_host" "$_plan") ||
+               ! _input=$(_vless_client_input "$_m" "$_address" "$_port" "$_user" "$_stream") ||
+               ! _link=$(_xhttp_link_from_outbound argo "$_input"); then
+                log_warn 'Argo XHTTP 分离节点暂不可导出，请检查分离配置'
+                continue
+            fi
+        else
+            _kind=direct
+            _tls=true
+            _label="HTTPS-$_port"
+            if [ "$_security" = none ]; then
+                _tls=false
+                _label="HTTP-$_port"
+            fi
+            _name="$(module_label "$_m") · ${_net^^} · $_label"
+            _input=$(_edge_normal_input "$_m" "$_net" "$_path" "$_port" "$_tls" "$_host" "$_address" "$_user") || return 1
+            case "$_net" in
+                ws) _link=$(_enc_link_from_outbound "$_m" "$_input") || return 1 ;;
+                xhttp) _link=$(_xhttp_link_from_outbound "$_m" "$_input") || return 1 ;;
+                *) return 1 ;;
+            esac
+            _link+="-${_label}"
+        fi
+        _link=$(plugin_filter_links "$_m" <<< "$_link") && [ -n "$_link" ] || return 1
+        if [ "$_mode" = menu ]; then
+            _records+=("$_name" "$_link" "$_input" "$_kind")
+        else
+            _records+=("$_link")
+        fi
+    done
+    [ "${#_records[@]}" -gt 0 ] || return 1
+    # 整组渲染成功后才交给调用方，避免菜单暴露半组节点。
+    if [ "$_mode" = menu ]; then
+        [ -n "${3:-}" ] || return 1
+        "$3" "${_records[@]}"
+    else
+        printf '%s\n' "${_records[@]}"
+    fi
+}
+# Shared WS and XHTTP transport helpers for built-in plugins
 # ==============================================================================
 # 设计原则：
 #   - 插件只读 state，不写 state
 #   - 插件不调用 svc_* 或 fw_*（由主程序调度）
 #   - 端口全部通过 port_of <name> 读取，不硬编码
 
-# Argo 分离节点沿用 Argo 的回源路径。额外的 REALITY 监听仅负责回落到该入站。
-_argo_xhttp_split_active() {
-    st_get '.argo.enabled == true and .argo.auth_protocol == "vless" and
-        .argo.protocol == "xhttp" and .reality.enabled == true and
-        (.argo.xhttp.split | type == "object")' | grep -qx true
+_ws_heartbeat() {
+    [[ $_G_STATE == *'"heartbeat"'* ]] || return 0
+    jq -r --arg m "$1" '.[$m] | select(.protocol=="ws") | .heartbeat // 0 |
+        if type!="number" or floor!=. or .<0 or .>3600 then error("WS 心跳无效")
+        elif .>0 then . else empty end' <<< "$_G_STATE"
+}
+
+# 读取已保存的 XHTTP 配置时，将旧版占位值和 Argo 的旧下行安全层视为缺省。
+_xhttp_saved_profile() {
+    st_get '.[$id].xhttp | (if type == "object" then
+        with_entries(select(((.key | IN("server", "client", "mode")) and (.value == false)) | not)) |
+        if $id == "argo" and (.split.download | type == "object") then
+            del(.split.download.realitySettings) |
+            if (.split.download.security | IN("reality", "none")) then del(.split.download.security) else . end
+        else . end
+        else null end) | tojson' --arg id "$1"
 }
 
 _xhttp_server_extra() {
@@ -2022,7 +2405,6 @@ _xhttp_server_extra() {
     esac
     st_get '.[$id].xhttp.server // $legacy' --arg id "${_module}" --argjson legacy "${_legacy}"
 }
-
 _xhttp_client_visible_server_extra() {
     jq -c 'with_entries(select(.key | IN(
         "xPaddingBytes", "xPaddingObfsMode", "xPaddingKey", "xPaddingHeader",
@@ -2030,7 +2412,6 @@ _xhttp_client_visible_server_extra() {
         "seqPlacement", "seqKey", "uplinkDataPlacement", "uplinkDataKey", "uplinkChunkSize", "uplinkHTTPMethod"
     )))'
 }
-
 _argo_xhttp_download_settings() {
     local _profile="$1" _host="$2" _server
     _server=$(_xhttp_server_extra argo) || return 1
@@ -2039,7 +2420,7 @@ _argo_xhttp_download_settings() {
         log_warn "历史 Argo 下行端口为 false，已使用 CDN 端口；请在高级配置中修正"
     fi
     jq -ce --arg address "$(st_get '.cfip')" --argjson port "$(st_get '.cfport')" \
-        --arg host "${_host}" --argjson server "${_server}" '
+        --arg host "${_host}" --rawfile server <(printf '%s' "${_server}") '($server | fromjson) as $server |
         (.split.download // {} | del(.security) |
          if .port == false then del(.port) else . end | with_entries(select(.value != null))) as $override |
         ({address:$address,port:$port,network:"xhttp",security:"tls",
@@ -2050,24 +2431,29 @@ _argo_xhttp_download_settings() {
         .xhttpSettings.extra //= $server | .tlsSettings.serverName //= $host
     ' <<< "${_profile}"
 }
-
 _argo_xhttp_client_stream() {
     local _kind="$1" _profile _settings _host _down _public
-    _host=$(_argo_domain) || return 1
+    local _path _plan
+    if [ "$#" -ge 3 ]; then
+        _plan=${4:-}
+        _path=$2
+        _host=$3
+    else
+        _host=$(_argo_domain) || return 1
+        _plan=$(_edge_resolve_service_plan argo <<< "$_G_STATE") || return 1
+        _path=$(jq -er '.transport.client_path' <<< "$_plan") || return 1
+    fi
     [ -n "${_host}" ] && [ "${_host}" != null ] || return 1
-    local _path=/argo
-    if _enc_enabled argo; then _path=$(st_get '.argo.path // "/argo"'); fi
     _settings=$(_xhttp_client_settings argo "$_path" "${_host}") || return 1
     if [ "${_kind}" = split ]; then
-        ! _enc_enabled argo || return 1
-        _argo_xhttp_split_active || return 1
+        _argo_xhttp_split_active "$_plan" || return 1
         _public=$(st_get '.reality.pbk') || return 1
         [ -n "${_public}" ] && [ "${_public}" != null ] || return 1
         _profile=$(_xhttp_saved_profile argo) || return 1
         _down=$(_argo_xhttp_download_settings "${_profile}" "${_host}") || return 1
-        jq -c --arg mode "$(jq -r '.split.mode // "packet-up"' <<< "${_profile}")" --argjson down "${_down}" \
-            --arg sni "$(st_get '.reality.sni')" --arg public "${_public}" --arg sid "$(st_get '.reality.sid')" '
-            {network:"xhttp",security:"reality",
+        jq -c --arg mode "$(jq -r '.split.mode // "packet-up"' <<< "${_profile}")" --rawfile down <(printf '%s' "${_down}") \
+            --arg sni "$(st_get '.reality.sni')" --arg public "${_public}" --rawfile sid <(printf '%s' "$(st_get '.reality.sid')") '
+            ($down | fromjson) as $down | {network:"xhttp",security:"reality",
              realitySettings:{serverName:$sni,fingerprint:"chrome",password:$public,shortId:$sid},
              xhttpSettings:(.mode = $mode | .extra.downloadSettings = $down)}
         ' <<< "${_settings}"
@@ -2077,30 +2463,22 @@ _argo_xhttp_client_stream() {
         ' <<< "${_settings}"
     fi
 }
-
 _xhttp_client_settings() {
     local _module="$1" _path="$2" _host="${3:-}" _mode=auto _profile _server
-    _profile=$(st_get '.[$id].xhttp // {}' --arg id "${_module}") || return 1
+    _profile=$(_xhttp_saved_profile "$_module") || return 1
     _server=$(_xhttp_server_extra "${_module}") || return 1
     _server=$(_xhttp_client_visible_server_extra <<< "${_server}") || return 1
-    jq -c --arg path "${_path}" --arg host "${_host}" --arg mode "${_mode}" --argjson server "${_server}" '
+    jq -c --arg path "${_path}" --arg host "${_host}" --arg mode "${_mode}" --rawfile server <(printf '%s' "${_server}") '($server | fromjson) as $server |
         {path:$path, mode:(.mode // $mode), extra:($server * (.client // {}))} |
         if $host == "" then . else .host = $host end |
         if .extra == {} then del(.extra) else . end
     ' <<< "${_profile}"
 }
-
-
 _ff_xhttp_client_stream() {
     local _settings
     _settings=$(_xhttp_client_settings ff "$(st_get '.ff.path')" "$1") || return 1
     jq -c '{network:"xhttp",security:"none",xhttpSettings:.}' <<< "${_settings}"
 }
-
-_ff_xhttp_link() {
-    _xhttp_link ff
-}
-
 _vlquic_xhttp_client_stream() {
     local _settings
     _settings=$(_xhttp_client_settings vlquic / "$1") || return 1
@@ -2108,11 +2486,6 @@ _vlquic_xhttp_client_stream() {
         {network:"xhttp",security:"tls",tlsSettings:{serverName:$domain,fingerprint:"chrome",alpn:["h3"]},xhttpSettings:.}
     ' <<< "${_settings}"
 }
-
-_vlquic_xhttp_link() {
-    _xhttp_link vlquic
-}
-
 _reality_xhttp_client_stream() {
     local _settings _public
     _public=$(st_get '.reality.pbk')
@@ -2121,32 +2494,52 @@ _reality_xhttp_client_stream() {
         return 1
     fi
     _settings=$(_xhttp_client_settings reality /) || return 1
-    jq -c --arg sni "$(st_get '.reality.sni')" --arg public "${_public}" --arg sid "$(st_get '.reality.sid')" '
+    jq -c --arg sni "$(st_get '.reality.sni')" --arg public "${_public}" --rawfile sid <(printf '%s' "$(st_get '.reality.sid')") '
         {network:"xhttp", security:"reality",
          realitySettings:{serverName:$sni,fingerprint:"chrome",password:$public,shortId:$sid},xhttpSettings:.}
     ' <<< "${_settings}"
 }
-
-_reality_xhttp_link() {
-    _xhttp_link reality
-}
-
 _cforigin_xhttp_client_stream() {
-    local _settings _host
-    _host=$(st_get '.cforigin.domain') || return 1
-    _settings=$(_xhttp_client_settings cforigin "$(st_get '.cforigin.path')" "${_host}") || return 1
+    local _settings _host _path
+    if [ "$#" -ge 2 ]; then _host=$2; else _host=$(st_get '.cforigin.domain') || return 1; fi
+    if [ "$#" -gt 0 ]; then _path=$1; else _path=$(st_get '.cforigin.path'); fi
+    _settings=$(_xhttp_client_settings cforigin "$_path" "${_host}") || return 1
     jq -c --arg host "${_host}" --arg edge_h3 "$(st_get '.cforigin.edge_h3')" '
         {network:"xhttp",security:"tls",tlsSettings:{serverName:$host,fingerprint:"chrome"},xhttpSettings:.} |
         if $edge_h3 == "true" then .tlsSettings.alpn = ["h3"] else . end
     ' <<< "${_settings}"
 }
-
-_cforigin_xhttp_link() {
-    _xhttp_link cforigin
+_edge_normal_input() {
+    local _module=$1 _net=$2 _path=$3 _port=$4 _tls=$5 _domain=$6 _address=$7 _user=$8 _stream
+    [ -n "$_domain" ] && [ "$_domain" != null ] && [ -n "$_address" ] || return 1
+    case "$_net" in
+        ws)
+            _stream=$(jq -cn --arg host "$_domain" --arg path "$_path" --argjson tls "$_tls" '
+                {network:"ws",security:"none",wsSettings:{host:$host,path:$path}} |
+                if $tls then .security="tls" | .tlsSettings={serverName:$host,fingerprint:"chrome"}
+                else . end') || return 1 ;;
+        xhttp)
+            if [ "$_module" = argo ]; then
+                _stream=$(_argo_xhttp_client_stream normal "$_path" "$_domain") || return 1
+            else
+                _stream=$(_cforigin_xhttp_client_stream "$_path" "$_domain") || return 1
+            fi ;;
+        *) return 1 ;;
+    esac
+    if [ "$_tls" = false ] && [ "$_net" = xhttp ]; then
+        _stream=$(jq -c '.security="none" | del(.tlsSettings)' <<< "$_stream") || return 1
+    fi
+    _vless_client_input "$_module" "$_address" "$_port" "$_user" "$_stream"
 }
-
-_argo_xhttp_link() {
-    _xhttp_link argo "$1"
+_xhttp_export_vless_outbound() {
+    local _module=${4:-} _user _input _stream=$3
+    _user=$(_vless_client_user "$_module") || return 1
+    if [ "$_module" != reality ] && jq -e '.encryption!="none"' <<< "$_user" >/dev/null &&
+       [ "$(st_get '.[$m].edge_tls' --arg m "$_module")" = false ]; then
+        _stream=$(jq -ce '.security="none"|del(.tlsSettings)' <<< "$_stream") || return 1
+    fi
+    _input=$(_vless_client_input "$_module" "$1" "$2" "$_user" "$_stream") || return 1
+    _render_xray "$_input"
 }
 
 _xhttp_link() {
@@ -2154,10 +2547,9 @@ _xhttp_link() {
     _outbound=$("_${_module}_xhttp_export_json" "${2:-}") || return 1
     _xhttp_link_from_outbound "${_module}" "${_outbound}"
 }
-
 _xhttp_link_from_outbound() {
-    jq -r --arg id "$1" '
-        .settings.vnext[0] as $peer | .streamSettings as $stream | $stream.xhttpSettings as $xhttp |
+    jq -r --arg id "$1" "$_CLIENT_INPUT"'
+        client_input | . as $peer | .stream as $stream | $stream.xhttpSettings as $xhttp |
         ($peer.address | if contains(":") then "[" + . + "]" else . end) as $address |
         ($stream.realitySettings // $stream.tlsSettings) as $security |
         ($stream.tlsSettings.alpn == ["h3"]) as $h3 |
@@ -2168,7 +2560,7 @@ _xhttp_link_from_outbound() {
          elif $id == "vlquic" then "VLESS-XHTTP-H3"
          elif $h3 then "CF-Origin-XHTTP-H3-Experimental"
          else "CF-Origin-XHTTP" end) as $tag |
-        "vless://\($peer.users[0].id)@\($address):\($peer.port)?encryption=\($peer.users[0].encryption | @uri)\(if $peer.users[0].flow then "&flow=" + $peer.users[0].flow else "" end)&security=\($stream.security)" +
+        "vless://\($peer.user.id)@\($address):\($peer.port)?encryption=\($peer.user.encryption | @uri)\(if $peer.user.flow then "&flow=" + $peer.user.flow else "" end)&security=\($stream.security)" +
         (if $security then "&sni=\($security.serverName | @uri)&fp=chrome" else "" end) +
         (if $id == "reality" then "&pbk=\($security.password | @uri)&sid=\($security.shortId | @uri)" else "" end) +
         (if $id == "vlquic" then "&alpn=h3" else "" end) +
@@ -2186,6 +2578,8 @@ _xhttp_link_from_outbound() {
     ' <<< "${2}"
 }
 
+# REALITY target and local site probes
+# ==============================================================================
 # 缺少 site_port 的历史配置仍按 SNI 选择第三方网站。只接受本机 TCP 端口。
 _reality_site_port() {
     [[ $_G_STATE == *'"site_port"'* ]] || return 0
@@ -2193,7 +2587,6 @@ _reality_site_port() {
         .site_port | select(type=="number" and floor==. and .>=1 and .<=65535)
         else "" end' <<< "$_G_STATE" || { log_error "Reality 网站端口无效"; return 1; }
 }
-
 _reality_target() {
     local _site
     _site=$(_reality_site_port) || return 1
@@ -2203,13 +2596,11 @@ _reality_target() {
         printf '%s:443' "$1"
     fi
 }
-
 _reality_site_domain() {
     local _label='[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?'
     [[ ${#1} -le 253 && $1 =~ ^($_label\.)+$_label$ && $1 =~ \.[a-zA-Z][^.]*$ ]] ||
         { log_error "请填写有效的 HTTPS 网站域名"; return 1; }
 }
-
 _reality_site_probe() {
     local _domain="$1" _port="$2" _code
     _reality_site_domain "$_domain" || return 1
@@ -2244,26 +2635,51 @@ _reality_site_probe() {
     return 1
 }
 
+# Built-in plugin: argo
+# ==============================================================================
+# Argo 分离节点沿用 Argo 的回源路径。额外的 REALITY 监听仅负责回落到该入站。
 _argo_xhttp_split_inbound() {
     local _private _target _sni
     _private=$(st_get '.reality.pvk')
     [ -n "${_private}" ] && [ "${_private}" != null ] || return 0
     _sni=$(st_get '.reality.sni')
     _target=$(_reality_target "$_sni") || return 1
-    jq -n --arg target "$_target" --argjson port "$(st_get '.argo.xhttp.split.port')" \
-        --arg dest "127.0.0.1:$(port_of argo)" --arg uuid "$(st_get '.uuid')" \
-        --arg sni "$_sni" --arg private "${_private}" --arg sid "$(st_get '.reality.sid')" '
-        {listen:"::",port:$port,protocol:"vless",
-         settings:{clients:[{id:$uuid}],decryption:"none",fallbacks:[{dest:$dest,xver:0}]},
+    jq -n --arg target "$_target" --rawfile plan <(printf '%s' "$1") \
+        --rawfile uuid <(printf '%s' "$(st_get '.uuid')") \
+        --arg sni "$_sni" --rawfile private <(printf '%s' "${_private}") --rawfile sid <(printf '%s' "$(st_get '.reality.sid')") '
+        ($plan | fromjson) as $plan | {listen:"::",port:$plan.topologies.split.port,protocol:"vless",
+         settings:{clients:[{id:$uuid}],decryption:"none",
+            fallbacks:[{dest:($plan.origin.listen + ":" + ($plan.origin.port|tostring)),xver:0}]},
          streamSettings:{network:"raw",security:"reality",
              realitySettings:{target:$target,serverNames:[$sni],privateKey:$private,shortIds:[$sid]}}}'
 }
+_argo_xhttp_export_json() {
+    local _stream _address _port _plan=${2:-} _host=${3:-} _path
+    if [ "$1" = split ]; then
+        if [ -z "$_plan" ]; then _plan=$(_argo_service_plan) || return 1; fi
+        if [ -z "$_host" ]; then _host=$(_argo_domain) || return 1; fi
+        _path=$(jq -er '.transport.client_path' <<< "$_plan") || return 1
+        _stream=$(_argo_xhttp_client_stream split "$_path" "$_host" "$_plan") || return 1
+        if [ "$#" -ge 5 ]; then
+            _address=$4
+            _port=$5
+        else
+            _address=$(platform_get_realip) || return 1
+            _port=$(jq -er '.topologies.split.port' <<< "$_plan") || return 1
+        fi
+    else
+        _stream=$(_argo_xhttp_client_stream "$1") || return 1
+        _host=$(jq -er '.xhttpSettings.host' <<< "$_stream") || return 1
+        _address=$(_edge_client_address argo "$_host") || return 1
+        _port=$(_edge_port argo) || return 1
+    fi
+    _address="${_address#[}"
+    [ -n "${_address%]}" ] || return 1
+    _xhttp_export_vless_outbound "${_address%]}" "${_port}" "${_stream}" argo
+}
 
-_ws_heartbeat() {
-    [[ $_G_STATE == *'"heartbeat"'* ]] || return 0
-    jq -r --arg m "$1" '.[$m] | select(.protocol=="ws") | .heartbeat // 0 |
-        if type!="number" or floor!=. or .<0 or .>3600 then error("WS 心跳无效")
-        elif .>0 then . else empty end' <<< "$_G_STATE"
+_argo_xhttp_link() {
+    _xhttp_link argo "$1"
 }
 
 _plugin_write_argo() {
@@ -2272,32 +2688,34 @@ cat << 'PLUGIN_EOF'
 # 接口：_plg_argo_inbound / _plg_argo_link / _plg_argo_ports / _plg_argo_enabled
 
 _plg_argo_capabilities() { echo 'encryption ws xhttp'; }
-
 _plg_argo_workpage_edit() {
     case "$1" in
         x) _argo_xhttp_menu 0 ;;
         *) log_error '无效选项'; return 1 ;;
     esac
 }
-
 _plg_argo_enabled() {
     [ "$(st_get '.argo.enabled')" = "true" ]
 }
-
 _plg_argo_ports() {
     _plg_argo_enabled || return 0
-    port_of argo
-    if _argo_xhttp_split_active; then
-        printf '\n%s/tcp\n' "$(st_get '.argo.xhttp.split.port')"
+    local _plan
+    _plan=$(_argo_service_plan) || return 1
+    jq -ej '.origin.port // 0' <<< "$_plan" || return 1
+    if _argo_xhttp_split_active "$_plan"; then
+        jq -er '"\n" + (.topologies.split.port|tostring) + "/tcp"' <<< "$_plan"
     fi
 }
-
 _plg_argo_inbound() {
     _plg_argo_enabled || return 0
     local _port _proto _auth _uuid _password
-    _port=$(port_of argo)
-    _proto=$(st_get '.argo.protocol')
-    _auth=$(st_get '.argo.auth_protocol')
+    local _plan _listen _path
+    _plan=$(_argo_service_plan) || return 1
+    _port=$(jq -er '.origin.port // 0' <<< "$_plan") || return 1
+    _listen=$(jq -er '.origin.listen' <<< "$_plan") || return 1
+    _path=$(jq -er '.transport.server_path' <<< "$_plan") || return 1
+    _proto=$(jq -er '.transport.kind' <<< "$_plan") || return 1
+    _auth=$(jq -er '.auth.protocol' <<< "$_plan") || return 1
     _uuid=$(st_get '.uuid')
     _password=$(st_get '.argo.trojan_password')
     [ -n "${_password:-}" ] || _password="${_uuid}"
@@ -2305,66 +2723,69 @@ _plg_argo_inbound() {
     _heartbeat=$(_ws_heartbeat argo) || return 1
     case "${_auth}:${_proto}" in
         trojan:ws)
-            jq -n --argjson port "${_port}" --arg password "${_password}" --arg hb "${_heartbeat}" '{
-                port:$port, listen:"127.0.0.1", protocol:"trojan",
+            jq -n --arg listen "$_listen" --arg path "$_path" --argjson port "${_port}" --rawfile password <(printf '%s' "${_password}") --arg hb "${_heartbeat}" '{
+                port:$port, listen:$listen, protocol:"trojan",
                 settings:{clients:[{password:$password}]},
-                streamSettings:{network:"ws", wsSettings:({path:"/argo"} +
+                streamSettings:{network:"ws", wsSettings:({path:$path} +
                     (if $hb=="" then {} else {heartbeatPeriod:($hb|tonumber)} end))}}' ;;
         trojan:*)
             log_error "Trojan Argo 当前仅支持 WS 传输"; return 1 ;;
         vless:xhttp)
             _xpad=$(_xhttp_server_extra argo) || return 1
-            _origin=$(jq -n --argjson port "${_port}" --arg uuid "${_uuid}" --argjson x "${_xpad}" '{
-                port:$port, listen:"127.0.0.1", protocol:"vless",
+            _origin=$(jq -n --arg listen "$_listen" --arg path "$_path" --argjson port "${_port}" --rawfile uuid <(printf '%s' "${_uuid}") --rawfile x <(printf '%s' "${_xpad}") '($x | fromjson) as $x | {
+                port:$port, listen:$listen, protocol:"vless",
                 settings:{clients:[{id:$uuid}], decryption:"none"},
                 streamSettings:{network:"xhttp",
-                    xhttpSettings:({path:"/argo", mode:"auto"} +
+                    xhttpSettings:({path:$path, mode:"auto"} +
                         (if ($x|length)>0 then {extra:$x} else {} end))}}') || return 1
-            if _argo_xhttp_split_active; then
-                _split=$(_argo_xhttp_split_inbound) || return 1
+            if _argo_xhttp_split_active "$_plan"; then
+                _split=$(_argo_xhttp_split_inbound "$_plan") || return 1
             fi
             if [ -n "${_split:-}" ]; then
-                jq -n --argjson origin "${_origin}" --argjson split "${_split}" '[$origin, $split]'
+                jq -s '.' <<< "$_origin
+$_split"
             else
                 printf '%s\n' "${_origin}"
             fi ;;
         *)
-            jq -n --argjson port "${_port}" --arg uuid "${_uuid}" --arg hb "${_heartbeat}" '{
-                port:$port, listen:"127.0.0.1", protocol:"vless",
+            jq -n --arg listen "$_listen" --arg path "$_path" --argjson port "${_port}" --rawfile uuid <(printf '%s' "${_uuid}") --arg hb "${_heartbeat}" '{
+                port:$port, listen:$listen, protocol:"vless",
                 settings:{clients:[{id:$uuid}], decryption:"none"},
-                streamSettings:{network:"ws", wsSettings:({path:"/argo"} +
+                streamSettings:{network:"ws", wsSettings:({path:$path} +
                     (if $hb=="" then {} else {heartbeatPeriod:($hb|tonumber)} end))}}' ;;
     esac
 }
-
 _plg_argo_link() {
     _plg_argo_enabled || return 0
-    local _domain _proto _auth _uuid _password _cfip _cfport
+    local _domain _proto _auth _uuid _cfip _cfport
     _domain=$(_argo_domain) || return 1
     [ -n "${_domain:-}" ] && [ "${_domain}" != "null" ] || return 0
-    _proto=$(st_get '.argo.protocol')
-    _auth=$(st_get '.argo.auth_protocol')
-    _uuid=$(st_get '.uuid')
-    _password=$(st_get '.argo.trojan_password')
-    [ -n "${_password:-}" ] || _password="${_uuid}"
-    _cfip=$(st_get '.argo.edge_address // .cfip')
-    if _argo_temporary && [ -z "$(st_get '.argo.edge_address')" ]; then _cfip=$_domain; fi
-    _cfport=$(_edge_port argo) || return 1
+    local _plan
+    _plan=$(_argo_service_plan) || return 1
+    _proto=$(jq -er '.transport.kind' <<< "$_plan") || return 1
+    _auth=$(jq -er '.auth.protocol' <<< "$_plan") || return 1
+    _cfip=$(_edge_client_address argo "$_domain") || return 1
     local _tls='tls'
-    [ "$(st_get '.argo.edge_tls')" != false ] || _tls='none'
     if [ "${_auth}" = "trojan" ]; then
         [ "${_proto}" = "ws" ] || return 0
-        printf 'trojan://%s@%s:%s?security=%s&sni=%s&type=ws&host=%s&path=%%2Fargo%%3Fed%%3D2560#Argo-Trojan\n' \
-            "${_password}" "${_cfip}" "${_cfport}" "${_tls}" "${_domain}" "${_domain}"
-        return 0
+        _cfport=$(jq -er '.edge.profiles[0].port' <<< "$_plan") || return 1
+        if jq -e '.edge.profiles[0].tls==false' <<< "$_plan" >/dev/null; then _tls=none; fi
+        local _secret
+        _secret=$(_argo_trojan_secret) || return 1
+        _argo_trojan_uri "$_cfip" "$_cfport" "$_tls" "$_domain" "$_secret"
+        return
     fi
+    _cfport=$(_edge_port argo) || return 1
+    [ "$(st_get '.argo.edge_tls')" != false ] || _tls='none'
     case "${_proto}" in
         xhttp)
             _argo_xhttp_link normal || return 1
-            if _argo_xhttp_split_active; then
+            if _argo_xhttp_split_active "$_plan"; then
                 _argo_xhttp_link split || log_warn "Argo XHTTP 分离节点暂不可导出，请检查 Reality 公钥和公网地址"
             fi ;;
         *)
+            _uuid=$(st_get '.uuid') || return 1
+            if [[ $_cfip == *:* ]]; then _cfip="[$_cfip]"; fi
             printf 'vless://%s@%s:%s?encryption=none&security=%s&sni=%s&fp=chrome&type=ws&host=%s&path=%%2Fargo%%3Fed%%3D2560#Argo-WS\n' \
                 "${_uuid}" "${_cfip}" "${_cfport}" "${_tls}" "${_domain}" "${_domain}" ;;
     esac
@@ -2372,22 +2793,33 @@ _plg_argo_link() {
 PLUGIN_EOF
 }
 
+# Built-in plugin: ff
+# ==============================================================================
+_ff_xhttp_export_json() {
+    local _ip _stream
+    _ip=$(platform_get_realip)
+    [ -n "${_ip}" ] || { log_warn "无法获取服务器 IP，FreeFlow 节点已跳过"; return 1; }
+    _stream=$(_ff_xhttp_client_stream "${_ip}") || return 1
+    _ip="${_ip#[}"; _ip="${_ip%]}"
+    _xhttp_export_vless_outbound "${_ip}" "$(port_of ff)" "${_stream}" ff
+}
+
+_ff_xhttp_link() {
+    _xhttp_link ff
+}
 _plugin_write_ff() {
 cat << 'PLUGIN_EOF'
 # xray-2go plugin: ff (FreeFlow)
 
 _plg_ff_capabilities() { echo 'encryption ws xhttp'; }
-
 _plg_ff_enabled() {
     [ "$(st_get '.ff.enabled')" = "true" ] && \
     [ "$(st_get '.ff.protocol')" != "none" ]
 }
-
 _plg_ff_ports() {
     _plg_ff_enabled || return 0
     port_of ff
 }
-
 _plg_ff_inbound() {
     _plg_ff_enabled || return 0
     local _proto _path _uuid _port
@@ -2400,43 +2832,22 @@ _plg_ff_inbound() {
         ws)
             local _heartbeat
             _heartbeat=$(_ws_heartbeat ff) || return 1
-            jq -n --arg hb "$_heartbeat" --argjson port "${_port}" --arg uuid "${_uuid}" --arg path "${_path}" '{
+            jq -n --arg hb "$_heartbeat" --argjson port "${_port}" --rawfile uuid <(printf '%s' "${_uuid}") --arg path "${_path}" '{
                 port:$port, listen:"::", protocol:"vless",
                 settings:{clients:[{id:$uuid}], decryption:"none"},
                 streamSettings:{network:"ws", wsSettings:({path:$path} + (if $hb=="" then {} else {heartbeatPeriod:($hb|tonumber)} end))}}' ;;
-        httpupgrade)
-            jq -n --argjson port "${_port}" --arg uuid "${_uuid}" --arg path "${_path}" '{
-                port:$port, listen:"::", protocol:"vless",
-                settings:{clients:[{id:$uuid}], decryption:"none"},
-                streamSettings:{network:"httpupgrade",
-                    httpupgradeSettings:{path:$path}}}' ;;
         xhttp)
             _mode=$(st_get '.ff.xhttp.mode // "auto"') || return 1
             _extra=$(_xhttp_server_extra ff) || return 1
-            jq -n --argjson port "${_port}" --arg uuid "${_uuid}" --arg path "${_path}" \
-                   --arg mode "${_mode}" --argjson x "${_extra}" '{
+            jq -n --argjson port "${_port}" --rawfile uuid <(printf '%s' "${_uuid}") --arg path "${_path}" \
+                   --arg mode "${_mode}" --rawfile x <(printf '%s' "${_extra}") '($x | fromjson) as $x | {
                 port:$port, listen:"::", protocol:"vless",
                 settings:{clients:[{id:$uuid}], decryption:"none"},
                 streamSettings:{network:"xhttp",
                     xhttpSettings:({path:$path, mode:$mode} + $x)}}' ;;
-        tcphttp)
-            local _host; _host=$(st_get '.ff.host')
-            jq -n --argjson port "${_port}" --arg uuid "${_uuid}" --arg host "${_host}" '{
-                port:$port, listen:"::", protocol:"vless",
-                settings:{clients:[{id:$uuid}], decryption:"none"},
-                streamSettings:{network:"tcp",
-                    tcpSettings:{header:{type:"http",request:{
-                        version:"1.1", method:"GET", path:["/"],
-                        headers:{
-                            Host:[$host],
-                            "User-Agent":["Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"],
-                            "Accept-Encoding":["gzip, deflate"],
-                            Connection:["keep-alive"], Pragma:["no-cache"]
-                        }}}}}}' ;;
         *) log_error "_plg_ff_inbound: 未知协议 ${_proto}"; return 1 ;;
     esac
 }
-
 _plg_ff_link() {
     _plg_ff_enabled || return 0
     local _proto _uuid _ip _penc _port
@@ -2454,35 +2865,37 @@ _plg_ff_link() {
         ws)
             printf 'vless://%s@%s:%s?encryption=none&security=none&type=ws&host=%s&path=%s#FreeFlow-WS\n' \
                 "${_uuid}" "${_ip}" "${_port}" "${_ip}" "${_penc}" ;;
-        httpupgrade)
-            printf 'vless://%s@%s:%s?encryption=none&security=none&type=httpupgrade&host=%s&path=%s#FreeFlow-HTTPUpgrade\n' \
-                "${_uuid}" "${_ip}" "${_port}" "${_ip}" "${_penc}" ;;
-        tcphttp)
-            local _host _henc
-            _host=$(st_get '.ff.host')
-            _henc=$(urlencode_path "${_host}")
-            printf 'vless://%s@%s:%s?encryption=none&security=none&type=tcp&headerType=http&host=%s&path=%%2F#FreeFlow-TCP-HTTP\n' \
-                "${_uuid}" "${_ip}" "${_port}" "${_henc}" ;;
     esac
 }
 PLUGIN_EOF
 }
 
+# Built-in plugin: reality
+# ==============================================================================
+_reality_xhttp_export_json() {
+    local _address _stream
+    _stream=$(_reality_xhttp_client_stream) || return 1
+    _address=$(platform_get_realip)
+    _address="${_address#[}"; _address="${_address%]}"
+    [ -n "${_address}" ] || { log_warn "无法获取服务器 IP，Reality 节点已跳过"; return 1; }
+    _xhttp_export_vless_outbound "${_address}" "$(port_of reality)" "${_stream}" reality
+}
+
+_reality_xhttp_link() {
+    _xhttp_link reality
+}
 _plugin_write_reality() {
 cat << 'PLUGIN_EOF'
 # xray-2go plugin: reality
 
 _plg_reality_capabilities() { echo 'encryption tcp xhttp'; }
-
 _plg_reality_enabled() {
     [ "$(st_get '.reality.enabled')" = "true" ]
 }
-
 _plg_reality_ports() {
     _plg_reality_enabled || return 0
     port_of reality
 }
-
 _plg_reality_inbound() {
     _plg_reality_enabled || return 0
     local _pvk; _pvk=$(st_get '.reality.pvk')
@@ -2500,9 +2913,9 @@ _plg_reality_inbound() {
         xhttp)
             _mode=$(st_get '.reality.xhttp.mode // "auto"') || return 1
             _extra=$(_xhttp_server_extra reality) || return 1
-            jq -n --argjson port "${_port}" --arg uuid "${_uuid}" \
-                   --arg target "$_target" --arg sni "$_sni" --arg pvk "${_pvk}" --arg sid "${_sid}" \
-                   --arg mode "${_mode}" --argjson x "${_extra}" '{
+            jq -n --argjson port "${_port}" --rawfile uuid <(printf '%s' "${_uuid}") \
+                   --arg target "$_target" --arg sni "$_sni" --rawfile pvk <(printf '%s' "${_pvk}") --rawfile sid <(printf '%s' "${_sid}") \
+                   --arg mode "${_mode}" --rawfile x <(printf '%s' "${_extra}") '($x | fromjson) as $x | {
                 port:$port, listen:"::", protocol:"vless",
                 settings:{clients:[{id:$uuid}], decryption:"none"},
                 streamSettings:{network:"xhttp", security:"reality",
@@ -2510,8 +2923,8 @@ _plg_reality_inbound() {
                         serverNames:[$sni], privateKey:$pvk, shortIds:[$sid]},
                     xhttpSettings:($x + {path:"/", mode:$mode})}}' ;;
         *)
-            jq -n --argjson port "${_port}" --arg uuid "${_uuid}" \
-                   --arg target "$_target" --arg sni "$_sni" --arg pvk "${_pvk}" --arg sid "${_sid}" '{
+            jq -n --argjson port "${_port}" --rawfile uuid <(printf '%s' "${_uuid}") \
+                   --arg target "$_target" --arg sni "$_sni" --rawfile pvk <(printf '%s' "${_pvk}") --rawfile sid <(printf '%s' "${_sid}") '{
                 port:$port, listen:"::", protocol:"vless",
                 settings:{clients:[{id:$uuid, flow:"xtls-rprx-vision"}], decryption:"none"},
                 streamSettings:{network:"tcp", security:"reality",
@@ -2519,7 +2932,6 @@ _plg_reality_inbound() {
                         serverNames:[$sni], privateKey:$pvk, shortIds:[$sid]}}}' ;;
     esac
 }
-
 _plg_reality_link() {
     _plg_reality_enabled || return 0
     local _rpbk _ip
@@ -2537,63 +2949,52 @@ _plg_reality_link() {
 PLUGIN_EOF
 }
 
+# Built-in plugin: vltcp
+# ==============================================================================
 _plugin_write_vltcp() {
 cat << 'PLUGIN_EOF'
 # xray-2go plugin: vltcp
 
 _plg_vltcp_capabilities() { echo 'encryption tcp'; }
-
 _plg_vltcp_enabled() {
     [ "$(st_get '.vltcp.enabled')" = "true" ]
 }
-
 _plg_vltcp_ports() {
     _plg_vltcp_enabled || return 0
     port_of vltcp
 }
-
 _plg_vltcp_inbound() {
     _plg_vltcp_enabled || return 0
-    local _port _listen _uuid
-    _port=$(port_of vltcp)
-    _listen=$(st_get '.vltcp.listen')
-    _uuid=$(st_get '.uuid')
-    jq -n --argjson port "${_port}" --arg listen "${_listen}" --arg uuid "${_uuid}" '{
-        port:$port, listen:$listen, protocol:"vless",
-        settings:{clients:[{id:$uuid}], decryption:"none"}}'
+    jq -e '{
+        port:.ports.vltcp, listen:.vltcp.listen, protocol:"vless",
+        settings:{clients:[{id:.uuid}], decryption:"none"}}' <<< "$_G_STATE"
 }
-
 _plg_vltcp_link() {
     _plg_vltcp_enabled || return 0
-    local _listen _vhost _uuid _port
-    _listen=$(st_get '.vltcp.listen')
-    _uuid=$(st_get '.uuid')
-    _port=$(port_of vltcp)
-    [ "${_listen}" = "0.0.0.0" ] || [ "${_listen}" = "::" ] \
-        && _vhost=$(platform_get_realip) || _vhost="${_listen}"
-    [ -z "${_vhost:-}" ] && { log_warn "无法获取服务器 IP，VLESS-TCP 节点已跳过"; return 0; }
+    local _vhost _uuid _port
+    _uuid=$(st_get '.uuid') || return 1
+    _port=$(port_of vltcp) || return 1
+    _vhost=$(_client_uri_host vltcp) || { log_warn "无法获取服务器 IP，VLESS-TCP 节点已跳过"; return 0; }
     printf 'vless://%s@%s:%s?encryption=none&type=tcp&security=none#VLESS-TCP\n' \
         "${_uuid}" "${_vhost}" "${_port}"
 }
 PLUGIN_EOF
 }
 
-
+# Built-in plugin: ss2022
+# ==============================================================================
 _plugin_write_ss2022() {
 cat << 'PLUGIN_EOF'
 # xray-2go plugin: ss2022 (Xray-core built-in Shadowsocks 2022)
-
 _plg_ss2022_enabled() {
     [ "$(st_get '.ss2022.enabled')" = "true" ]
 }
-
 _plg_ss2022_ports() {
     _plg_ss2022_enabled || return 0
     local _port
     _port=$(port_of ss2022)
     printf '%s/tcp\n%s/udp\n' "$_port" "$_port"
 }
-
 _plg_ss2022_inbound() {
     _plg_ss2022_enabled || return 0
     local _port _listen _method _key_mode _server _user
@@ -2605,13 +3006,12 @@ _plg_ss2022_inbound() {
     _user=$(st_get '.ss2022.user_key')
     _ss2022_validate_credentials "$_method" "$_key_mode" "$_server" "$_user" || return 1
     jq -n --argjson port "$_port" --arg listen "$_listen" --arg method "$_method" \
-        --arg server "$_server" --arg user "$_user" --arg key_mode "$_key_mode" '{
+        --rawfile server <(printf '%s' "$_server") --rawfile user <(printf '%s' "$_user") --arg key_mode "$_key_mode" '{
         port:$port, listen:$listen, protocol:"shadowsocks",
         settings: ({method:$method, password:$server, network:"tcp,udp"} +
             if $key_mode == "dual" then {clients:[{password:$user, email:"xray2go-ss2022", level:0}]} else {} end)
     }'
 }
-
 _plg_ss2022_link() {
     _plg_ss2022_enabled || return 0
     local _listen _host _port _method _key_mode _server _user _raw _encoded
@@ -2648,37 +3048,29 @@ _plg_ss2022_link() {
 PLUGIN_EOF
 }
 
+# Built-in plugin: socks
+# ==============================================================================
 _plugin_write_socks() {
 cat << 'PLUGIN_EOF'
 # xray-2go plugin: socks (SOCKS5 inbound)
-
 _plg_socks_enabled() {
     [ "$(st_get '.socks.enabled')" = "true" ]
 }
-
 _plg_socks_ports() {
     _plg_socks_enabled || return 0
     port_of socks
 }
-
 _plg_socks_inbound() {
     _plg_socks_enabled || return 0
-    local _port _listen _user _pass
-    _port=$(port_of socks)
-    _listen=$(st_get '.socks.listen')
-    _user=$(st_get '.socks.user')
-    _pass=$(st_get '.socks.pass')
-    jq -n --argjson port "${_port}" --arg listen "${_listen}" --arg user "${_user}" --arg pass "${_pass}" '{
-        port:$port, listen:$listen, protocol:"socks",
-        settings:{auth:"password", accounts:[{user:$user, pass:$pass}], udp:false}
-    }'
+    jq -e '{
+        port:.ports.socks, listen:.socks.listen, protocol:"socks",
+        settings:{auth:"password", accounts:[{user:.socks.user, pass:.socks.pass}], udp:false}
+    }' <<< "$_G_STATE"
 }
-
 _plg_socks_link() {
     _plg_socks_enabled || return 0
     local _ip _port _auth
-    _ip=$(platform_get_realip)
-    [ -z "${_ip:-}" ] && { log_warn "无法获取服务器 IP，SOCKS5 节点已跳过"; return 0; }
+    _ip=$(_client_uri_host socks) || { log_warn "无法获取服务器 IP，SOCKS5 节点已跳过"; return 0; }
     _port=$(port_of socks)
     _auth=$(printf '%s:%s' "$(st_get '.socks.user')" "$(st_get '.socks.pass')" | base64 | tr '+/' '-_' | tr -d '=\n')
     printf 'socks://%s@%s:%s#SOCKS5\n' "${_auth}" "${_ip}" "${_port}"
@@ -2686,37 +3078,29 @@ _plg_socks_link() {
 PLUGIN_EOF
 }
 
+# Built-in plugin: http
+# ==============================================================================
 _plugin_write_http() {
 cat << 'PLUGIN_EOF'
 # xray-2go plugin: http (HTTP proxy inbound)
-
 _plg_http_enabled() {
     [ "$(st_get '.http.enabled')" = "true" ]
 }
-
 _plg_http_ports() {
     _plg_http_enabled || return 0
     port_of http
 }
-
 _plg_http_inbound() {
     _plg_http_enabled || return 0
-    local _port _listen _user _pass
-    _port=$(port_of http)
-    _listen=$(st_get '.http.listen')
-    _user=$(st_get '.http.user')
-    _pass=$(st_get '.http.pass')
-    jq -n --argjson port "${_port}" --arg listen "${_listen}" --arg user "${_user}" --arg pass "${_pass}" '{
-        port:$port, listen:$listen, protocol:"http",
-        settings:{users:[{user:$user, pass:$pass}], allowTransparent:false, userLevel:0}
-    }'
+    jq -e '{
+        port:.ports.http, listen:.http.listen, protocol:"http",
+        settings:{users:[{user:.http.user, pass:.http.pass}], allowTransparent:false, userLevel:0}
+    }' <<< "$_G_STATE"
 }
-
 _plg_http_link() {
     _plg_http_enabled || return 0
     local _ip _port _user _pass
-    _ip=$(platform_get_realip)
-    [ -z "${_ip:-}" ] && { log_warn "无法获取服务器 IP，HTTP 代理节点已跳过"; return 0; }
+    _ip=$(_client_uri_host http) || { log_warn "无法获取服务器 IP，HTTP 代理节点已跳过"; return 0; }
     _port=$(port_of http)
     _user=$(urlencode_path "$(st_get '.http.user')")
     _pass=$(urlencode_path "$(st_get '.http.pass')")
@@ -2725,16 +3109,28 @@ _plg_http_link() {
 PLUGIN_EOF
 }
 
+# Built-in plugin: cforigin
+# ==============================================================================
+_cforigin_xhttp_export_json() {
+    local _domain _stream
+    _domain=$(st_get '.cforigin.domain') || return 1
+    [ -n "${_domain}" ] || { log_warn "请先配置 CF Origin 域名，再导出出站 JSON"; return 1; }
+    _stream=$(_cforigin_xhttp_client_stream) || return 1
+    _xhttp_export_vless_outbound "$(st_get '.cforigin.edge_address // .cforigin.domain')" "$(_edge_port cforigin)" "${_stream}" cforigin
+}
+
+_cforigin_xhttp_link() {
+    _xhttp_link cforigin
+}
 _plugin_write_cforigin() {
 cat << 'PLUGIN_EOF'
 # xray-2go plugin: cforigin (Cloudflare Origin Rule / Destination Port)
-
 _cf_origin_tls_json() {
     local _domain _cert _key
     _domain=$(st_get '.cforigin.domain')
     _cert=$(st_get '.cforigin.cert')
     _key=$(st_get '.cforigin.key')
-    [ "$(st_get '.cforigin.origin_tls')" = "true" ] || { printf '{}'; return 0; }
+    [ "$1" = "true" ] || { printf '{}'; return 0; }
     [ -n "${_domain:-}" ] && [ -n "${_cert:-}" ] && [ -n "${_key:-}" ] || {
         log_error "CF Origin 已启用 TLS 回源但缺少域名或证书路径"; return 1; }
     jq -n --arg domain "${_domain}" --arg cert "${_cert}" --arg key "${_key}" '{
@@ -2744,51 +3140,45 @@ _cf_origin_tls_json() {
 }
 
 _plg_cforigin_capabilities() { echo 'encryption ws xhttp'; }
-
 _plg_cforigin_workpage_edit() {
     case "$1" in
         x) _cforigin_xhttp_menu 0 ;;
         *) log_error '无效选项'; return 1 ;;
     esac
 }
-
 _plg_cforigin_enabled() {
     [ "$(st_get '.cforigin.enabled')" = "true" ]
 }
-
 _plg_cforigin_ports() {
     _plg_cforigin_enabled || return 0
-    port_of cforigin
+    local _plan
+    _plan=$(_edge_resolve_service_plan cforigin <<< "$_G_STATE") || return 1
+    jq -er '.origin.port // 0' <<< "$_plan"
 }
-
 _plg_cforigin_inbound() {
     _plg_cforigin_enabled || return 0
-    local _port _listen _uuid _proto _path _tls _profile _heartbeat
-    _port=$(port_of cforigin)
-    _listen=$(st_get '.cforigin.listen')
+    local _port _listen _uuid _proto _path _tls _profile _heartbeat _plan _origin_tls
     _uuid=$(st_get '.uuid')
-    _proto=$(st_get '.cforigin.protocol')
-    _path=$(st_get '.cforigin.path')
-    _tls=$(_cf_origin_tls_json) || return 1
+    _plan=$(_edge_resolve_service_plan cforigin <<< "$_G_STATE") || return 1
+    _proto=$(jq -er '.transport.kind' <<< "$_plan") || return 1
+    _path=$(jq -r '.transport.server_path' <<< "$_plan") || return 1
+    _listen=$(jq -r '.origin.listen' <<< "$_plan") || return 1
+    _port=$(jq -er '.origin.port // 0' <<< "$_plan") || return 1
+    _origin_tls=$(jq -r '.origin.tls' <<< "$_plan") || return 1
+    _tls=$(_cf_origin_tls_json "$_origin_tls") || return 1
     _heartbeat=$(_ws_heartbeat cforigin) || return 1
     case "${_proto}" in
         ws)
-            jq -n --argjson port "${_port}" --arg listen "${_listen}" --arg uuid "${_uuid}" \
+            jq -n --argjson port "${_port}" --arg listen "${_listen}" --rawfile uuid <(printf '%s' "${_uuid}") \
                   --arg path "${_path}" --argjson tls "${_tls}" --arg hb "${_heartbeat}" '{
                 port:$port, listen:$listen, protocol:"vless",
                 settings:{clients:[{id:$uuid}], decryption:"none"},
                 streamSettings:({network:"ws", wsSettings:({path:$path} +
                     (if $hb=="" then {} else {heartbeatPeriod:($hb|tonumber)} end))} + $tls)}' ;;
-        httpupgrade)
-            jq -n --argjson port "${_port}" --arg listen "${_listen}" --arg uuid "${_uuid}" \
-                  --arg path "${_path}" --argjson tls "${_tls}" '{
-                port:$port, listen:$listen, protocol:"vless",
-                settings:{clients:[{id:$uuid}], decryption:"none"},
-                streamSettings:({network:"httpupgrade", httpupgradeSettings:{path:$path}} + $tls)}' ;;
         xhttp)
             _profile=$(st_get '.cforigin.xhttp // {}') || return 1
-            jq -n --argjson port "${_port}" --arg listen "${_listen}" --arg uuid "${_uuid}" \
-                  --arg path "${_path}" --argjson tls "${_tls}" --argjson profile "${_profile}" '
+            jq -n --argjson port "${_port}" --arg listen "${_listen}" --rawfile uuid <(printf '%s' "${_uuid}") \
+                  --arg path "${_path}" --argjson tls "${_tls}" --rawfile profile <(printf '%s' "${_profile}") '($profile | fromjson) as $profile |
                 ({path:$path, mode:($profile.mode // "auto")} +
                   (if ($profile.server // {}) == {} then {} else {extra:$profile.server} end)) as $xhttp |
                 {port:$port, listen:$listen, protocol:"vless",
@@ -2797,7 +3187,6 @@ _plg_cforigin_inbound() {
         *) log_error "_plg_cforigin_inbound: 未知协议 ${_proto}"; return 1 ;;
     esac
 }
-
 _plg_cforigin_link() {
     _plg_cforigin_enabled || return 0
     local _domain _proto _uuid _edge_port _penc _address
@@ -2815,30 +3204,37 @@ _plg_cforigin_link() {
         ws)
             printf 'vless://%s@%s:%s?encryption=none&security=%s&sni=%s&fp=chrome&type=ws&host=%s&path=%s#CF-Origin-WS\n' \
                 "${_uuid}" "${_address}" "${_edge_port}" "${_tls}" "${_domain}" "${_domain}" "${_penc}" ;;
-        httpupgrade)
-            printf 'vless://%s@%s:%s?encryption=none&security=%s&sni=%s&fp=chrome&type=httpupgrade&host=%s&path=%s#CF-Origin-HTTPUpgrade\n' \
-                "${_uuid}" "${_address}" "${_edge_port}" "${_tls}" "${_domain}" "${_domain}" "${_penc}" ;;
         xhttp) _cforigin_xhttp_link ;;
     esac
 }
 PLUGIN_EOF
 }
 
+# Built-in plugin: vlquic
+# ==============================================================================
+_vlquic_xhttp_export_json() {
+    local _domain _stream
+    _domain=$(st_get '.vlquic.domain')
+    [ -n "${_domain}" ] || { log_warn "请先配置 VLESS-XHTTP-H3 域名，再导出出站 JSON"; return 1; }
+    _stream=$(_vlquic_xhttp_client_stream "${_domain}") || return 1
+    _xhttp_export_vless_outbound "${_domain}" "$(port_of vlquic)" "${_stream}"
+}
+
+_vlquic_xhttp_link() {
+    _xhttp_link vlquic
+}
 _plugin_write_vlquic() {
 cat << 'PLUGIN_EOF'
 # xray-2go plugin: vlquic (VLESS + XHTTP H3)
 
 _plg_vlquic_capabilities() { echo 'xhttp'; }
-
 _plg_vlquic_enabled() {
     [ "$(st_get '.vlquic.enabled')" = "true" ]
 }
-
 _plg_vlquic_ports() {
     _plg_vlquic_enabled || return 0
     printf '%s/udp\n' "$(port_of vlquic)"
 }
-
 _plg_vlquic_inbound() {
     _plg_vlquic_enabled || return 0
     local _port _listen _uuid _domain _cert _key _mode _extra
@@ -2852,9 +3248,9 @@ _plg_vlquic_inbound() {
         log_error "VLESS-XHTTP-H3 缺少域名或证书路径"; return 1; }
     _mode=$(st_get '.vlquic.xhttp.mode // "auto"') || return 1
     _extra=$(_xhttp_server_extra vlquic) || return 1
-    jq -n --argjson port "${_port}" --arg listen "${_listen}" --arg uuid "${_uuid}" \
+    jq -n --argjson port "${_port}" --arg listen "${_listen}" --rawfile uuid <(printf '%s' "${_uuid}") \
           --arg domain "${_domain}" --arg cert "${_cert}" --arg key "${_key}" \
-          --arg mode "${_mode}" --argjson server "${_extra}" '{
+          --arg mode "${_mode}" --rawfile server <(printf '%s' "${_extra}") '($server | fromjson) as $server | {
         port:$port, listen:$listen, protocol:"vless",
         settings:{clients:[{id:$uuid}], decryption:"none"},
         streamSettings:{
@@ -2864,7 +3260,6 @@ _plg_vlquic_inbound() {
             xhttpSettings:($server + {path:"/", mode:$mode})
         }}'
 }
-
 _plg_vlquic_link() {
     _plg_vlquic_enabled || return 0
     _vlquic_xhttp_link
@@ -2872,7 +3267,6 @@ _plg_vlquic_link() {
 PLUGIN_EOF
 }
 
-# ==============================================================================
 # Firewall reconciliation
 # ==============================================================================
 
@@ -2881,16 +3275,6 @@ fw_desired_rules() {
     local _rules
     _rules=$(plugin_collect_ports_raw "$@") || return 1
     [ -z "${_rules}" ] || sort -u <<< "${_rules}"
-}
-
-fw_desired_ports() {
-    local _rules
-    _rules=$(fw_desired_rules "$@") || return 1
-    [ -z "${_rules}" ] || cut -d/ -f1 <<< "${_rules}" | sort -un
-}
-
-_fw_read_managed() {
-    grep -E '^[0-9]+$' "${_FW_PORTS_FILE}" 2>/dev/null | sort -un || true
 }
 
 # 同步跳过无法确认的记录；卸载必须先验证整份记录，才能删除任何规则。
@@ -2964,6 +3348,7 @@ _fw_mark_rule() {
 _fw_unmark_rule() {
     local _backend="$1" _port="$2" _proto="${3:-tcp}" _tmp
     [ -f "${_FW_RULES_FILE}" ] || return 0
+    _ensure_tmp_dir || return 1
     _tmp=$(tmp_file "fw_rules_XXXXXX") || return 1
     LC_ALL=C grep -Fvx "${_backend}:${_port}/${_proto}" "${_FW_RULES_FILE}" > "${_tmp}" 2>/dev/null || [ "$?" -eq 1 ] || return 1
     mv "${_tmp}" "${_FW_RULES_FILE}" 2>/dev/null
@@ -3424,19 +3809,17 @@ fw_force_cleanup() {
 # ==============================================================================
 # §L_LIFECYCLE  系统变更生命周期（可追踪、可回滚）
 # ==============================================================================
-lifecycle_apply_sysctl() {
-    is_openrc || return 0
-    log_step "持久化内核参数..."
-    local _content
-    _content=$(printf '# xray2go managed - do not edit manually\nnet.ipv4.ping_group_range = 0 0\n')
-    atomic_write "${_SYSCTL_FILE}" "${_content}" || {
-        log_warn "sysctl drop-in 写入失败"; return 0; }
-    sysctl -p "${_SYSCTL_FILE}" >/dev/null 2>&1 || true
-    log_ok "sysctl 已持久化: ${_SYSCTL_FILE}"
-}
+# 新部署不再修改全局 ping 权限。卸载只清理未改动的旧版文件。
 lifecycle_rollback_sysctl() {
-    [ -f "${_SYSCTL_FILE}" ] || return 0
-    grep -Fxq '# xray2go managed - do not edit manually' "${_SYSCTL_FILE}" || return 0
+    is_standalone && return 0
+    [ -f "$_SYSCTL_FILE" ] && [ ! -L "$_SYSCTL_FILE" ] || return 0
+    local _meta
+    _meta=$(stat -c '%u:%g:%h' "$_SYSCTL_FILE") || return 1
+    if [ "$_meta" != 0:0:1 ] || ! printf '%s\n%s' '# xray2go managed - do not edit manually' \
+        'net.ipv4.ping_group_range = 0 0' | cmp -s - "$_SYSCTL_FILE"; then
+        log_warn "保留非原始托管配置: $_SYSCTL_FILE"
+        return 0
+    fi
     rm -f "${_SYSCTL_FILE}" || { log_error "sysctl drop-in 清理失败"; return 1; }
     log_info "sysctl drop-in 已清除"
 }
@@ -3488,6 +3871,368 @@ lifecycle_rollback_hosts() {
 # ==============================================================================
 _G_SYSD_DIRTY=0
 
+svc_exec() {
+    if is_standalone; then _standalone_service "$@"; return $?; fi
+    local _act="$1" _name="$2" _rc=0
+    # 测试根没有 init 时模拟停止。显式注入的查询错误仍由状态分类器处理。
+    if [[ $_act == status && ${X2G_TEST_MODE:-0} == 1 && -n ${_X2G_ROOT:-} &&
+          ${X2G_TEST_SERVICES_INACTIVE:-0} == 1 && -z ${_G_INIT_SYS:-} ]]; then
+        return 1
+    fi
+    if is_systemd; then
+        case "${_act}" in
+            enable)  systemctl enable  "${_name}" >/dev/null 2>&1; _rc=$? ;;
+            disable) systemctl disable "${_name}" >/dev/null 2>&1; _rc=$? ;;
+            enable-runtime) systemctl enable --runtime "${_name}" >/dev/null 2>&1; _rc=$? ;;
+            disable-runtime) systemctl disable --runtime "${_name}" >/dev/null 2>&1; _rc=$? ;;
+            status)  systemctl is-active --quiet "${_name}" 2>/dev/null; _rc=$? ;;
+            *)       systemctl "${_act}" "${_name}" >/dev/null 2>&1; _rc=$? ;;
+        esac
+    else
+        case "${_act}" in
+            enable)  rc-update add "${_name}" default >/dev/null 2>&1; _rc=$? ;;
+            disable) rc-update del "${_name}" default >/dev/null 2>&1; _rc=$? ;;
+            enable-runtime|disable-runtime) return 2 ;;
+            status)  rc-service "${_name}" status >/dev/null 2>&1; _rc=$? ;;
+            *)       rc-service "${_name}" "${_act}" >/dev/null 2>&1; _rc=$? ;;
+        esac
+    fi
+    return "${_rc}"
+}
+
+# is-active 退出码 3 包含停止、失败、过渡和不存在的单元。
+_svc_systemd_inactive_state() {
+    local _active _try
+    _svc_systemd_unit_presence "$1" || return $?
+    for _try in 1 2 3; do
+        _active=$(systemctl show --property=ActiveState --value "$1.service" 2>/dev/null) || return 2
+        case $_active in
+            active) return 0 ;;
+            inactive) return 1 ;;
+            failed) return 4 ;;
+            activating|deactivating|reloading) [ "$_try" = 3 ] || sleep 0.2 ;;
+            *) return 2 ;;
+        esac
+    done
+    return 2
+}
+
+# 0 active, 1 stopped, 2 unknown, 3 absent, 4 failed.
+_svc_runtime_state() {
+    local _name="$1" _rc=0
+    svc_exec status "${_name}" >/dev/null 2>&1 || _rc=$?
+    case "${_rc}" in
+        0) return 0 ;;
+        3) if is_systemd; then _svc_systemd_inactive_state "$_name"; return $?; fi
+           return 1 ;;
+    esac
+    if is_systemd; then
+        [ "${_rc}" -eq 4 ] && return 3
+    elif is_openrc; then
+        if [ "${_rc}" -eq 1 ] &&
+            [ ! -e "${_SVC_OPENRC_DIR}/${_name}" ] && [ ! -L "${_SVC_OPENRC_DIR}/${_name}" ]; then
+            return 3
+        fi
+    elif is_standalone && [ "$_rc" = 1 ] && [ ! -e "$CONFIG_FILE" ]; then
+        return 3
+    elif [ "${_rc}" -eq 1 ]; then
+        return 1
+    fi
+    return 2
+}
+
+# systemd is-active exit 3 may mean an absent unit. LoadState does not prove inactivity.
+# 0 recognized unit, 2 unknown, 3 absent.
+_svc_systemd_unit_presence() {
+    local _name="$1" _load
+    _load=$(systemctl show --property=LoadState --value "${_name}.service" 2>/dev/null) || return 2
+    case "${_load}" in
+        loaded|masked|merged) return 0 ;;
+        not-found) return 3 ;;
+        *) return 2 ;;
+    esac
+}
+
+svc_status() {
+    local _status=0
+    _svc_runtime_state "$1" || _status=$?
+    case "${_status}" in
+        3) return 1 ;;
+        *) return "${_status}" ;;
+    esac
+}
+
+# Exact supported enablement scope; unsupported/ambiguous states fail closed.
+svc_enabled_state() {
+    if is_standalone; then printf disabled; return 0; fi
+    local _name="$1" _raw _rc=0
+    if is_systemd; then
+        _raw=$(systemctl is-enabled "${_name}" 2>/dev/null) || _rc=$?
+        case "${_raw}:${_rc}" in
+            enabled:0|enabled-runtime:0) printf '%s' "${_raw}" ;;
+            disabled:1|not-found:1|not-found:4) printf disabled ;;
+            :1|:4)
+                # Some systemd versions report missing units only on stderr.
+                _raw=$(systemctl show -p LoadState --value "${_name}" 2>/dev/null) || return 2
+                [ "${_raw}" = not-found ] || return 2
+                printf disabled ;;
+            *) return 2 ;;
+        esac
+    elif is_openrc; then
+        _raw=$(rc-update show default 2>/dev/null) || return 2
+        if awk -v n="${_name}" '$1 == n { found=1 } END { exit(found ? 0 : 1) }' <<< "${_raw}"; then
+            printf enabled
+        else
+            printf disabled
+        fi
+    else
+        return 2
+    fi
+}
+
+# Boolean compatibility API: 0 enabled, 1 disabled, 2 unknown/unsupported.
+svc_enabled_status() { svc_is_enabled "$1"; }
+
+svc_is_enabled() {
+    local _state
+    _state=$(svc_enabled_state "$1") || return 2
+    case "${_state}" in
+        enabled|enabled-runtime) return 0 ;;
+        disabled) return 1 ;;
+        *) return 2 ;;
+    esac
+}
+
+svc_reload_daemon() {
+    is_systemd && [ "${_G_SYSD_DIRTY}" -eq 1 ] || return 0
+    systemctl daemon-reload >/dev/null 2>&1 || { log_error "刷新 systemd 服务单元失败"; return 1; }
+    _G_SYSD_DIRTY=0
+}
+
+# 服务状态变更互斥锁：start/stop/restart/enable/disable 统一通过此接口
+# 只读状态查询不加锁，避免死锁
+_SVC_LOCK_FILE="${WORK_DIR}/.svc_lock"
+svc_exec_mut() {
+    # 用法同 svc_exec，但对 mutating 操作加独立锁
+    [ "$1" != status ] || { svc_exec "$@"; return $?; }
+    if [[ $2 == "$_SVC_TUNNEL" && ( $1 == start || $1 == restart ) ]] && _argo_temporary; then
+        _svc_with_lock _argo_quick_start "$@"
+    else
+        _svc_with_lock svc_exec "$@"
+    fi
+}
+
+_svc_with_lock() {
+    command -v flock >/dev/null 2>&1 || { log_error '缺少 flock，拒绝变更服务'; return 1; }
+    mkdir -p "$WORK_DIR" || return 1
+    ( flock -x 9 || { log_error '获取 svc 锁失败'; exit 1; }
+      "$@"
+    ) 9>"$_SVC_LOCK_FILE"
+}
+
+_svc_openrc_confirm_stopped() {
+    local _name="$1" _may_have_started="$2" _status=0
+    _svc_runtime_state "${_name}" || _status=$?
+    case "${_status}" in
+        1) return 0 ;;
+        3) [ -z "${_may_have_started}" ]; return $? ;;
+    esac
+    svc_exec_mut stop "${_name}" >/dev/null 2>&1 || true
+    _status=0
+    _svc_runtime_state "${_name}" || _status=$?
+    [ "${_status}" -eq 1 ]
+}
+
+_svc_write_file() {
+    local _dest="$1" _content="$2"
+    local _cur; _cur=$(cat "${_dest}" 2>/dev/null || printf '')
+    if [ "${_cur}" != "${_content}" ]; then
+        atomic_write "${_dest}" "${_content}" || return 1
+        is_systemd && _G_SYSD_DIRTY=1
+    fi
+    return 0
+}
+
+# ── 配置重载策略 ──────────────────────────────────────────────────────────────
+# 遵循保守、可验证的服务管理路径：不依赖未确认的信号重载契约，统一通过 init 系统 restart。
+svc_reload_xray() {
+    [ -f "${CONFIG_FILE}" ] || { log_error "配置文件不存在"; return 1; }
+
+    local _new_hash
+    _new_hash=$(sha256sum "${CONFIG_FILE}" 2>/dev/null | awk '{print $1}') || \
+        _new_hash=$(md5sum  "${CONFIG_FILE}" 2>/dev/null | awk '{print $1}') || \
+        _new_hash="unknown"
+
+    local _old_hash=""
+    [ -f "${_CONFIG_HASH_FILE}" ] && _old_hash=$(cat "${_CONFIG_HASH_FILE}" 2>/dev/null || true)
+
+    if [ "${1:-}" != force ] && [ "${_new_hash}" = "${_old_hash}" ] && [ "${_new_hash}" != "unknown" ]; then
+        log_info "config.json 未变化，跳过 restart"
+        return 0
+    fi
+
+    log_step "重启 xray2go 以加载新配置..."
+    # 兼容旧版本/异常中断造成的 systemd active(not-found) 状态：
+    # 进程仍在运行，但 unit 文件不存在时，systemctl restart 会直接失败。
+    # 因此每次重载配置前都先确保托管服务单元存在并刷新 daemon。
+    svc_apply_xray || { log_error "xray2go 服务单元写入失败"; return 1; }
+    svc_reload_daemon || return 1
+    if [ "${_TXN_ACTIVE}" -eq 1 ]; then
+        _TXN_XRAY_RESTART_ATTEMPTED=1
+    fi
+    svc_exec_mut restart "${_SVC_XRAY}" || { log_error "xray restart 失败"; return 1; }
+    svc_verify_health "${_SVC_XRAY}" 6 || { log_error "xray 重载后未确认运行，未更新配置哈希"; return 1; }
+    printf '%s' "${_new_hash}" > "${_CONFIG_HASH_FILE}" 2>/dev/null || return 1
+    log_ok "xray 已重启并加载新配置"
+}
+
+# Accept only the link to the ordinary managed fragment path. The caller
+# independently checks whether the fragment is supposed to exist.
+_svc_systemd_wants_ours() {
+    local _path="$1" _unit="$2" _target _parent
+    _target=$(readlink -- "${_path}" && printf '.') || return 1
+    _target=${_target%$'\n.'}
+    case "${_target}" in
+        "${_X2G_ROOT}"/*) ;;  # An absolute path already rooted in the sandbox (or production /).
+        /*) _target="${_X2G_ROOT}${_target}" ;;
+        *) _target="${_path%/*}/${_target}" ;;
+    esac
+    [ "${_target##*/}" = "${_unit}" ] || return 1
+    _parent=$(cd -P -- "${_target%/*}" 2>/dev/null && pwd -P) || return 1
+    [ "${_parent}" = "${_SVC_SYSTEMD_DIR}" ]
+}
+
+_svc_systemd_enablement_snapshot() {
+    local _name="$1" _expected="${2:-}" _bits='' _unit="$1.service" _fragment _presence=absent
+    local _base _path _dir _evidence _aggregate _predicted=disabled
+    case "${_name}" in "${_SVC_XRAY}"|"${_SVC_TUNNEL}"|"$_SVC_WEB") ;; *) return 1 ;; esac
+    for _base in "${_X2G_ROOT}/etc" "${_X2G_ROOT}/run"; do
+        for _dir in "${_base}" "${_base}/systemd" "${_base}/systemd/system" "${_base}/systemd/system/multi-user.target.wants"; do
+            [ ! -L "${_dir}" ] || return 1
+            if [ -e "${_dir}" ]; then
+                [ -d "${_dir}" ] && [ -r "${_dir}" ] && [ -x "${_dir}" ] || return 1
+            fi
+        done
+    done
+    _fragment="${_SVC_SYSTEMD_DIR}/${_unit}"
+    [ ! -L "${_fragment}" ] || return 1
+    if [ -e "${_fragment}" ]; then
+        [ -f "${_fragment}" ] || return 1
+        _presence=present
+    fi
+    for _base in "${_SVC_SYSTEMD_DIR}" "${_SVC_SYSTEMD_RUNTIME_DIR}"; do
+        _path="${_base}/multi-user.target.wants/${_unit}"
+        if [ -L "${_path}" ]; then
+            _svc_systemd_wants_ours "${_path}" "${_unit}" || return 1
+            _bits+=1
+        else
+            [ ! -e "${_path}" ] || return 1
+            _bits+=0
+        fi
+        [ -d "${_base}" ] || continue
+        # Check contrary evidence in the two scope trees, not the full systemd
+        # load path. In particular enabled can hide extra target links, and
+        # not-found does not rule out dangling ones.
+        for _dir in "${_base}"/*.wants "${_base}"/*.requires "${_base}"/*.upholds; do
+            [ "${_dir}" != "${_base}/multi-user.target.wants" ] || continue
+            [ ! -e "${_dir}/${_unit}" ] && [ ! -L "${_dir}/${_unit}" ] || return 1
+        done
+        _evidence=$(find "${_base}" -mindepth 1 -maxdepth 2 -type l ! -path "${_path}" \
+            \( -lname "${_unit}" -o -lname "*/${_unit}" \) -print -quit) || return 1
+        [ -z "${_evidence}" ] || return 1
+    done
+    _path="${_SVC_SYSTEMD_RUNTIME_DIR}/${_unit}"
+    [ ! -e "${_path}" ] && [ ! -L "${_path}" ] || return 1
+    if [ "${_presence}" = present ]; then
+        case "${_bits}" in 1?) _predicted=enabled ;; 01) _predicted=enabled-runtime ;; esac
+    else
+        # Only rollback to a previously link-free absent unit may see our own
+        # dangling links after file restoration. Never accept them at begin.
+        [ "${_bits}" = 00 ] || [ "${_expected}" = 00:absent ] || return 1
+    fi
+    _aggregate=$(svc_enabled_state "${_name}") || return 1
+    [ "${_aggregate}" = "${_predicted}" ] || return 1
+    printf '%s:%s' "${_bits}" "${_presence}"
+}
+
+_svc_systemd_set_wants() {
+    local _base="$1" _name="$2" _bit="$3" _dir="$1/multi-user.target.wants" _unit="$2.service"
+    # Only mutate the exact template link: disable could sweep other links
+    # (even when it exits nonzero for an absent unit).
+    if [ "${_bit}" = 1 ]; then
+        mkdir -p -- "${_dir}" && ln -sT -- "/etc/systemd/system/${_unit}" "${_dir}/${_unit}"
+    else
+        _svc_systemd_wants_ours "${_dir}/${_unit}" "${_unit}" && rm -- "${_dir}/${_unit}"
+    fi
+}
+
+_svc_systemd_apply_enablement() {
+    local _name="$1" _wanted="$2" _now _idx _base _changed=0
+    case "${_wanted}" in [01][01]:present|00:absent) ;; *) return 1 ;; esac
+    _now=$(_svc_systemd_enablement_snapshot "${_name}" "${_wanted}") || return 1
+    [ "${_now#*:}" = "${_wanted#*:}" ] || return 1
+    _idx=0
+    for _base in "${_SVC_SYSTEMD_DIR}" "${_SVC_SYSTEMD_RUNTIME_DIR}"; do
+        if [ "${_now:_idx:1}" != "${_wanted:_idx:1}" ]; then
+            _svc_systemd_set_wants "${_base}" "${_name}" "${_wanted:_idx:1}" || return 1
+            _changed=1
+        fi
+        _idx=$((_idx + 1))
+    done
+    if [ "${_changed}" -eq 1 ]; then
+        _G_SYSD_DIRTY=1
+        svc_reload_daemon || return 1
+    fi
+    [ "$(_svc_systemd_enablement_snapshot "${_name}")" = "${_wanted}" ]
+}
+
+_svc_stop_and_disable() {
+    local _service="$1" _status
+    _status=0
+    svc_status "${_service}" || _status=$?
+    if [ "${_status}" -eq 2 ]; then
+        log_error "${_service} 状态查询失败，拒绝卸载"
+        return 1
+    fi
+    svc_exec_mut stop "${_service}" 2>/dev/null || true
+    if is_systemd; then
+        local _presence=absent
+        [ ! -e "$_SVC_SYSTEMD_DIR/$_service.service" ] || _presence=present
+        _svc_with_lock _svc_systemd_apply_enablement "$_service" "00:$_presence" || {
+            log_error "$_service 无法确认或清理 systemd 启用链接"
+            return 1
+        }
+    else
+        svc_exec_mut disable "${_service}" 2>/dev/null || true
+    fi
+    _status=0
+    svc_status "${_service}" || _status=$?
+    [ "${_status}" -eq 1 ] || { log_error "${_service} 停止状态无法确认"; return 1; }
+    _status=0
+    svc_enabled_status "${_service}" || _status=$?
+    [ "${_status}" -eq 1 ] || { log_error "${_service} 开机状态无法确认已禁用"; return 1; }
+}
+
+_svc_remove_units() {
+    is_standalone && return 0
+    local _name _dir _suffix=
+    if is_systemd; then
+        _dir="${_SVC_SYSTEMD_DIR}"
+        _suffix=.service
+    else
+        _dir="${_SVC_OPENRC_DIR}"
+    fi
+    for _name in "$@"; do
+        rm -f -- "${_dir}/${_name}${_suffix}" || return 1
+    done
+    if [ "${_suffix}" = .service ]; then
+        _G_SYSD_DIRTY=1
+        svc_reload_daemon || return 1
+    fi
+}
+
+# Standalone services and temporary tunnels
+# ==============================================================================
 # PID、启动时刻和可执行文件 inode 必须一起匹配；升级时路径上的程序可能已被替换。
 _standalone_identity() {
     local _line _exe _arg
@@ -3661,159 +4406,6 @@ _standalone_service() (
     return 1
 )
 
-_transaction_rollback_stop_standalone() {
-    local _failed=0
-    if [ "$_TXN_PRE_TUNNEL_ACTIVE" = 0 ]; then svc_exec_mut stop "$_SVC_TUNNEL" || _failed=1; fi
-    if [ "$_TXN_PRE_XRAY_ACTIVE" = 0 ]; then svc_exec_mut stop "$_SVC_XRAY" || _failed=1; fi
-    return "$_failed"
-}
-
-svc_exec() {
-    if is_standalone; then _standalone_service "$@"; return $?; fi
-    local _act="$1" _name="$2" _rc=0
-    if is_systemd; then
-        case "${_act}" in
-            enable)  systemctl enable  "${_name}" >/dev/null 2>&1; _rc=$? ;;
-            disable) systemctl disable "${_name}" >/dev/null 2>&1; _rc=$? ;;
-            enable-runtime) systemctl enable --runtime "${_name}" >/dev/null 2>&1; _rc=$? ;;
-            disable-runtime) systemctl disable --runtime "${_name}" >/dev/null 2>&1; _rc=$? ;;
-            status)  systemctl is-active --quiet "${_name}" 2>/dev/null; _rc=$? ;;
-            *)       systemctl "${_act}" "${_name}" >/dev/null 2>&1; _rc=$? ;;
-        esac
-    else
-        case "${_act}" in
-            enable)  rc-update add "${_name}" default >/dev/null 2>&1; _rc=$? ;;
-            disable) rc-update del "${_name}" default >/dev/null 2>&1; _rc=$? ;;
-            enable-runtime|disable-runtime) return 2 ;;
-            status)  rc-service "${_name}" status >/dev/null 2>&1; _rc=$? ;;
-            *)       rc-service "${_name}" "${_act}" >/dev/null 2>&1; _rc=$? ;;
-        esac
-    fi
-    return "${_rc}"
-}
-
-# is-active 退出码 3 包含停止、失败、过渡和不存在的单元。
-_svc_systemd_inactive_state() {
-    local _active _try
-    _svc_systemd_unit_presence "$1" || return $?
-    for _try in 1 2 3; do
-        _active=$(systemctl show --property=ActiveState --value "$1.service" 2>/dev/null) || return 2
-        case $_active in
-            active) return 0 ;;
-            inactive) return 1 ;;
-            failed) return 4 ;;
-            activating|deactivating|reloading) [ "$_try" = 3 ] || sleep 0.2 ;;
-            *) return 2 ;;
-        esac
-    done
-    return 2
-}
-
-# 0 active, 1 stopped, 2 unknown, 3 absent, 4 failed.
-_svc_runtime_state() {
-    local _name="$1" _rc=0
-    svc_exec status "${_name}" >/dev/null 2>&1 || _rc=$?
-    case "${_rc}" in
-        0) return 0 ;;
-        3) if is_systemd; then _svc_systemd_inactive_state "$_name"; return $?; fi
-           return 1 ;;
-    esac
-    if is_systemd; then
-        [ "${_rc}" -eq 4 ] && return 3
-    elif is_openrc; then
-        if [ "${_rc}" -eq 1 ] &&
-            [ ! -e "${_SVC_OPENRC_DIR}/${_name}" ] && [ ! -L "${_SVC_OPENRC_DIR}/${_name}" ]; then
-            return 3
-        fi
-    elif is_standalone && [ "$_rc" = 1 ] && [ ! -e "$CONFIG_FILE" ]; then
-        return 3
-    elif [ "${_rc}" -eq 1 ]; then
-        return 1
-    fi
-    return 2
-}
-
-# systemd is-active exit 3 may mean an absent unit. LoadState does not prove inactivity.
-# 0 recognized unit, 2 unknown, 3 absent.
-_svc_systemd_unit_presence() {
-    local _name="$1" _load
-    _load=$(systemctl show --property=LoadState --value "${_name}.service" 2>/dev/null) || return 2
-    case "${_load}" in
-        loaded|masked|merged) return 0 ;;
-        not-found) return 3 ;;
-        *) return 2 ;;
-    esac
-}
-
-svc_status() {
-    local _status=0
-    _svc_runtime_state "$1" || _status=$?
-    case "${_status}" in
-        3) return 1 ;;
-        *) return "${_status}" ;;
-    esac
-}
-
-# Exact supported enablement scope; unsupported/ambiguous states fail closed.
-svc_enabled_state() {
-    if is_standalone; then printf disabled; return 0; fi
-    local _name="$1" _raw _rc=0
-    if is_systemd; then
-        _raw=$(systemctl is-enabled "${_name}" 2>/dev/null) || _rc=$?
-        case "${_raw}:${_rc}" in
-            enabled:0|enabled-runtime:0) printf '%s' "${_raw}" ;;
-            disabled:1|not-found:1|not-found:4) printf disabled ;;
-            :1|:4)
-                # Some systemd versions report missing units only on stderr.
-                _raw=$(systemctl show -p LoadState --value "${_name}" 2>/dev/null) || return 2
-                [ "${_raw}" = not-found ] || return 2
-                printf disabled ;;
-            *) return 2 ;;
-        esac
-    elif is_openrc; then
-        _raw=$(rc-update show default 2>/dev/null) || return 2
-        if awk -v n="${_name}" '$1 == n { found=1 } END { exit(found ? 0 : 1) }' <<< "${_raw}"; then
-            printf enabled
-        else
-            printf disabled
-        fi
-    else
-        return 2
-    fi
-}
-
-# Boolean compatibility API: 0 enabled, 1 disabled, 2 unknown/unsupported.
-svc_enabled_status() { svc_is_enabled "$1"; }
-
-svc_is_enabled() {
-    local _state
-    _state=$(svc_enabled_state "$1") || return 2
-    case "${_state}" in
-        enabled|enabled-runtime) return 0 ;;
-        disabled) return 1 ;;
-        *) return 2 ;;
-    esac
-}
-
-svc_reload_daemon() {
-    is_systemd && [ "${_G_SYSD_DIRTY}" -eq 1 ] || return 0
-    systemctl daemon-reload >/dev/null 2>&1 || { log_error "刷新 systemd 服务单元失败"; return 1; }
-    _G_SYSD_DIRTY=0
-}
-
-# 服务状态变更互斥锁：start/stop/restart/enable/disable 统一通过此接口
-# 只读状态查询不加锁，避免死锁
-_SVC_LOCK_FILE="${WORK_DIR}/.svc_lock"
-svc_exec_mut() {
-    # 用法同 svc_exec，但对 mutating 操作加独立锁
-    [ "$1" != status ] || { svc_exec "$@"; return $?; }
-    if [[ $2 == "$_SVC_TUNNEL" && ( $1 == start || $1 == restart ) ]] && _argo_temporary; then
-        _svc_with_lock _argo_quick_start "$@"
-    else
-        _svc_with_lock svc_exec "$@"
-    fi
-}
-
 # 换用新文件，旧进程退出前的日志仍写到旧 inode。
 _argo_quick_start() {
     local _log="$WORK_DIR/quick.log" _new _rc=0
@@ -3827,74 +4419,12 @@ _argo_quick_start() {
     svc_exec "$@"
 }
 
-_svc_with_lock() {
-    mkdir -p "${WORK_DIR}" 2>/dev/null || true
-    if command -v flock >/dev/null 2>&1; then
-        ( flock -x 9 || { log_error "获取 svc 锁失败"; exit 1; }
-          "$@"
-        ) 9>"${_SVC_LOCK_FILE}"
-    else
-        "$@"
-    fi
+# Managed web server binaries, templates and runtime
+# ==============================================================================
+_web_binary_snapshot() {
+    _transaction_snapshot_file "$_WEB_PRIVATE" "${#_TXN_ARTIFACT_PATHS[@]}" || return 1
+    _TXN_ARTIFACT_PATHS+=("$_WEB_PRIVATE")
 }
-
-_svc_openrc_confirm_stopped() {
-    local _name="$1" _may_have_started="$2" _status=0
-    _svc_runtime_state "${_name}" || _status=$?
-    case "${_status}" in
-        1) return 0 ;;
-        3) [ -z "${_may_have_started}" ]; return $? ;;
-    esac
-    svc_exec_mut stop "${_name}" >/dev/null 2>&1 || true
-    _status=0
-    _svc_runtime_state "${_name}" || _status=$?
-    [ "${_status}" -eq 1 ]
-}
-
-_svc_write_file() {
-    local _dest="$1" _content="$2"
-    local _cur; _cur=$(cat "${_dest}" 2>/dev/null || printf '')
-    if [ "${_cur}" != "${_content}" ]; then
-        atomic_write "${_dest}" "${_content}" || return 1
-        is_systemd && _G_SYSD_DIRTY=1
-    fi
-    return 0
-}
-
-# ── 配置重载策略 ──────────────────────────────────────────────────────────────
-# 遵循保守、可验证的服务管理路径：不依赖未确认的信号重载契约，统一通过 init 系统 restart。
-svc_reload_xray() {
-    [ -f "${CONFIG_FILE}" ] || { log_error "配置文件不存在"; return 1; }
-
-    local _new_hash
-    _new_hash=$(sha256sum "${CONFIG_FILE}" 2>/dev/null | awk '{print $1}') || \
-        _new_hash=$(md5sum  "${CONFIG_FILE}" 2>/dev/null | awk '{print $1}') || \
-        _new_hash="unknown"
-
-    local _old_hash=""
-    [ -f "${_CONFIG_HASH_FILE}" ] && _old_hash=$(cat "${_CONFIG_HASH_FILE}" 2>/dev/null || true)
-
-    if [ "${1:-}" != force ] && [ "${_new_hash}" = "${_old_hash}" ] && [ "${_new_hash}" != "unknown" ]; then
-        log_info "config.json 未变化，跳过 restart"
-        return 0
-    fi
-
-    log_step "重启 xray2go 以加载新配置..."
-    # 兼容旧版本/异常中断造成的 systemd active(not-found) 状态：
-    # 进程仍在运行，但 unit 文件不存在时，systemctl restart 会直接失败。
-    # 因此每次重载配置前都先确保托管服务单元存在并刷新 daemon。
-    svc_apply_xray || { log_error "xray2go 服务单元写入失败"; return 1; }
-    svc_reload_daemon || return 1
-    if [ "${_TXN_ACTIVE}" -eq 1 ]; then
-        _TXN_XRAY_RESTART_ATTEMPTED=1
-    fi
-    svc_exec_mut restart "${_SVC_XRAY}" || { log_error "xray restart 失败"; return 1; }
-    svc_verify_health "${_SVC_XRAY}" 6 || { log_error "xray 重载后未确认运行，未更新配置哈希"; return 1; }
-    printf '%s' "${_new_hash}" > "${_CONFIG_HASH_FILE}" 2>/dev/null || return 1
-    log_ok "xray 已重启并加载新配置"
-}
-
-# ── 服务单元模板 ──────────────────────────────────────────────────────────────
 
 # Debian 的安装脚本可能启用默认 80 站点。仅从已签名索引指定的包提取程序。
 _web_deb_binary() (
@@ -3912,11 +4442,6 @@ _web_deb_binary() (
         [ -f extracted/usr/sbin/nginx ] && extracted/usr/sbin/nginx -v &&
         mv -T -- extracted/usr/sbin/nginx "$_out"
 )
-
-_web_binary_snapshot() {
-    _transaction_snapshot_file "$_WEB_PRIVATE" "${#_TXN_ARTIFACT_PATHS[@]}" || return 1
-    _TXN_ARTIFACT_PATHS+=("$_WEB_PRIVATE")
-}
 
 _web_prepare_binary() {
     local _sum
@@ -4081,6 +4606,8 @@ _web_start() {
     _web_owned "$1" "$2" && svc_enable_start_verify "$_SVC_WEB" 6
 }
 
+# Xray and tunnel service templates, installation and health checks
+# ==============================================================================
 _svc_tpl_xray_systemd() {
     printf '[Unit]\nDescription=Xray2go Service\nDocumentation=https://github.com/XTLS/Xray-core\nAfter=network.target nss-lookup.target\nWants=network-online.target\n\n[Service]\nType=simple\nNoNewPrivileges=yes\nPrivateTmp=yes\nProtectHome=yes\nProtectSystem=full\nReadWritePaths=%s\nExecStart=%s run -c %s\nRestart=always\nRestartSec=3\nRestartPreventExitStatus=23\nLimitNOFILE=1048576\nStandardOutput=journal\nStandardError=journal\n\n[Install]\nWantedBy=multi-user.target\n' \
         "${WORK_DIR}" "${XRAY_BIN}" "${CONFIG_FILE}"
@@ -4189,17 +4716,7 @@ svc_apply_tunnel() {
     fi
 }
 
-svc_restart_xray() {
-    [ -f "${CONFIG_FILE}" ] || { log_error "配置文件不存在"; return 1; }
-    svc_apply_xray || { log_error "xray2go 服务单元写入失败"; return 1; }
-    svc_reload_daemon || return 1
-    if [ "${_TXN_ACTIVE}" -eq 1 ]; then
-        _TXN_XRAY_RESTART_ATTEMPTED=1
-    fi
-    svc_exec_mut restart "${_SVC_XRAY}" \
-        && { log_ok "${_SVC_XRAY} 已重启"; svc_verify_health "${_SVC_XRAY}" 6; } \
-        || { log_error "${_SVC_XRAY} 重启失败"; return 1; }
-}
+svc_restart_xray() { svc_reload_xray force; }
 
 svc_enable_start_verify() {
     local _svc="$1" _max="${2:-0}" _mode="${3:-required}"
@@ -4297,8 +4814,7 @@ svc_verify_health() {
     return 1
 }
 
-# ==============================================================================
-# Crypto helpers
+# 09 crypto material
 # ==============================================================================
 crypto_gen_uuid() {
     [ -r /proc/sys/kernel/random/uuid ] && { cat /proc/sys/kernel/random/uuid; return; }
@@ -4307,7 +4823,6 @@ crypto_gen_uuid() {
         substr(h,1,8),substr(h,9,4),substr(h,14,3),
         substr("89ab",int(rand()*4)+1,1),substr(h,18,3),substr(h,21,12)}'
 }
-
 crypto_gen_reality_keypair() {
     [ -x "${XRAY_BIN}" ] || { log_error "xray 未就绪"; return 1; }
     local _out; _out=$("${XRAY_BIN}" x25519 2>&1) || { log_error "xray x25519 失败"; return 1; }
@@ -4317,10 +4832,9 @@ crypto_gen_reality_keypair() {
     [ -z "${_pvk:-}" ] || [ -z "${_pbk:-}" ] && { log_error "密钥解析失败"; return 1; }
     printf '%s' "${_pvk}" | grep -qE '^[A-Za-z0-9_=-]{20,}$' || { log_error "私钥格式异常"; return 1; }
     printf '%s' "${_pbk}" | grep -qE '^[A-Za-z0-9_=-]{20,}$' || { log_error "公钥格式异常"; return 1; }
-    st_set '.reality.pvk = $v | .reality.pbk = $b' --arg v "${_pvk}" --arg b "${_pbk}"
+    st_set '.reality.pvk = $v | .reality.pbk = $b' --arg v "${_pvk}" --arg b "${_pbk}" || return 1
     log_ok "x25519 密钥对已生成 (pubkey: ${_pbk:0:16}...)"
 }
-
 _crypto_random_hex() {
     local _bytes="$1" _hex
     if command -v openssl >/dev/null 2>&1; then
@@ -4336,7 +4850,6 @@ _crypto_random_hex() {
 
 crypto_gen_reality_sid() { _crypto_random_hex 8; }
 crypto_gen_trojan_password() { _crypto_random_hex 16; }
-
 crypto_gen_ss2022_key() {
     local _method="${1}" _bytes _key
     _bytes=$(ss2022_key_bytes "${_method}") || {
@@ -4361,49 +4874,68 @@ crypto_gen_ss2022_key() {
     printf '%s' "${_key}"
 }
 
+# 09 config synthesis
 # ==============================================================================
-# Config synthesis and apply
-# ==============================================================================
-
-# 遍历插件注册表，收集所有 inbound → JSON 数组
 _is_wild_listen() {
     case "${1:-}" in
         ::|0.0.0.0) return 0 ;;
         *) return 1 ;;
     esac
 }
-
+# 遍历插件注册表，收集所有 inbound → JSON 数组
 config_build_inbounds() {
     plugin_collect_inbounds
 }
-
+_config_inbounds_valid() {
+    jq -es 'length == 1 and (.[0] | type == "array" and length > 0 and
+        all(.[]; type == "object" and (.protocol | type == "string" and test("\\S"))))' \
+        <<< "$1" >/dev/null
+}
 config_synthesize() {
     local _ibs
     _edge_validate || return 1
     _ibs=$(config_build_inbounds) || return 1
-    [ "$(printf '%s' "${_ibs}" | jq 'length')" -eq 0 ] && \
-        log_warn "所有入站均已禁用，xray 将以零入站模式运行"
-    jq -n --argjson inbounds "${_ibs}" '{
+    if [ "${1:-}" = apply ] && ! _config_inbounds_valid "$_ibs"; then
+        log_error "请保留至少一个入站。如需暂停全部服务，请通过系统服务管理器停止 Xray。"
+        return 1
+    fi
+    jq -e 'if type != "array" then error("invalid inbounds") else . end | {
         log: {loglevel:"none", access:"none", error:"none"},
-        inbounds: $inbounds,
+        inbounds: .,
         outbounds: [{protocol:"freedom", settings:{domainStrategy:"AsIs"}}],
         policy: {
             levels: {"0": {connIdle:300, uplinkOnly:1, downlinkOnly:1,
                 statsUserUplink:false, statsUserDownlink:false}},
             system: {statsInboundUplink:false, statsInboundDownlink:false}
         }
-    }' || { log_error "config JSON 合成失败"; return 1; }
+    }' <<< "$_ibs" || { log_error "config JSON 合成失败"; return 1; }
+}
+config_print_nodes() {
+    [ "${_MENU_HIDE_LINKS:-0}" -eq 0 ] || return 0
+    local _links
+    _links=$(plugin_collect_links "${1:-}") || return 1
+
+    if [ -z "${_links:-}" ]; then
+        echo ""; log_warn "暂无可用节点"; return 1
+    fi
+    echo ""
+    printf '%s\n' "${_links}" | while IFS= read -r _l; do
+        _print_link "${_l}"
+    done
+    echo ""
 }
 
+# 09 config application
+# ==============================================================================
 _config_apply_inner() {
     local _mode="${1:-}" _reload="${2:-}" _t _json _failed_config="${WORK_DIR}/config_failed.json"
-    _ensure_tmp_dir
+    _ensure_tmp_dir || return 1
     _t=$(tmp_file "xray_next_XXXXXX.json") || return 1
     log_step "合成配置..."
     if [ "${_TXN_ACTIVE:-0}" -eq 1 ]; then
         _st_track_managed_certificates && _plugin_snapshot_ensure || { rm -f -- "${_t}"; return 1; }
     fi
-    config_synthesize > "${_t}" || { rm -f -- "${_t}"; return 1; }
+    config_synthesize apply > "${_t}" || { rm -f -- "${_t}"; return 1; }
 
     if [ -x "${XRAY_BIN}" ]; then
         log_step "验证配置 (xray -test)..."
@@ -4433,85 +4965,22 @@ _config_apply_inner() {
     log_ok "config.json 已就绪"
 
     # 管理菜单换证可强制加载新 TLS 材料，其他配置更新仍仅重启运行中的服务。
-    if [ "${_reload}" = force ] || svc_exec status "${_SVC_XRAY}" >/dev/null 2>&1; then
-        svc_reload_xray "${_reload}" || return 1
+    local _state=0
+    if [ "${_reload}" != force ]; then
+        _svc_runtime_state "$_SVC_XRAY" || _state=$?
+        case "$_state" in
+            0) ;;
+            1|3) log_info "Xray 未运行，配置已写入，未重载"; return 0 ;;
+            4) log_error "Xray 服务已失败，无法应用新配置"; return 1 ;;
+            *) log_error "无法确认 Xray 服务状态，取消配置更新"; return 1 ;;
+        esac
     fi
+    svc_reload_xray "${_reload}"
 }
 
 config_apply() { with_lock _config_apply_inner "$@"; }
-
-config_print_nodes() {
-    [ "${_MENU_HIDE_LINKS:-0}" -eq 0 ] || return 0
-    local _links
-    _links=$(plugin_collect_links "${1:-}") || return 1
-
-    if [ -z "${_links:-}" ]; then
-        echo ""; log_warn "暂无可用节点"; return 1
-    fi
-    echo ""
-    printf '%s\n' "${_links}" | while IFS= read -r _l; do
-        _print_link "${_l}"
-    done
-    echo ""
-}
-
-# ==============================================================================
 # 统一事务：锁定、快照、应用失败回滚
 # ==============================================================================
-_transaction_collect_artifacts() {
-    # quick.log 属于运行中的隧道。回滚重启时重新获取域名，不能恢复历史日志。
-    _TXN_ARTIFACT_PATHS=(
-        "${CONFIG_FILE}"
-        "${STATE_FILE}"
-        "${_CONFIG_HASH_FILE}"
-        "${_ARGO_ENV_FILE}"
-        "${_ACME_ENV_FILE}"
-        "${WORK_DIR}/tunnel.yml"
-        "${WORK_DIR}/tunnel.json"
-        "${_SVC_SYSTEMD_DIR}/${_SVC_XRAY}.service"
-        "${_SVC_SYSTEMD_DIR}/${_SVC_TUNNEL}.service"
-        "${_SVC_OPENRC_DIR}/${_SVC_XRAY}"
-        "${_SVC_OPENRC_DIR}/${_SVC_TUNNEL}"
-        "${_SYSCTL_FILE}"
-        "${_cert_artifacts[@]}"
-    )
-    local _p
-    for _p in "${STATE_FILE}".*.bak "${CONFIG_FILE}".*.bak; do
-        [ -e "${_p}" ] || continue
-        _TXN_ARTIFACT_PATHS+=("${_p}")
-    done
-}
-
-_transaction_snapshot_file() {
-    local _p="$1" _i="$2" _exists=0
-    if [ -e "${_p}" ] || [ -L "${_p}" ]; then
-        _exists=1
-        cp -a -- "${_p}" "${_TXN_DIR}/files/${_i}" || return 1
-    fi
-    printf '%s\t%s\t%s\n' "${_i}" "${_exists}" "${_p}" >> "${_TXN_DIR}/manifest"
-}
-
-_transaction_snapshot_argo_binary() {
-    [ "$_TXN_ACTIVE" -eq 1 ] || return 0
-    local _path
-    for _path in "${_TXN_ARTIFACT_PATHS[@]}"; do
-        [ "$_path" != "$ARGO_BIN" ] || return 0
-    done
-    _transaction_snapshot_file "$ARGO_BIN" "${#_TXN_ARTIFACT_PATHS[@]}" || return 1
-    _TXN_ARTIFACT_PATHS+=("$ARGO_BIN")
-}
-
-_transaction_snapshot_files() {
-    local _i=0 _p
-    _transaction_collect_artifacts
-    mkdir -p "${_TXN_DIR}/files"
-    : > "${_TXN_DIR}/manifest"
-    for _p in "${_TXN_ARTIFACT_PATHS[@]}"; do
-        _transaction_snapshot_file "${_p}" "${_i}" || return 1
-        _i=$(( _i + 1 ))
-    done
-}
-
 _transaction_begin() {
     _transaction_lock_acquire || {
         log_error "获取事务锁失败"
@@ -4623,112 +5092,12 @@ _transaction_service_snapshot() {
     esac
 }
 
-# Accept only the link to the ordinary managed fragment path. The caller
-# independently checks whether the fragment is supposed to exist.
-_svc_systemd_wants_ours() {
-    local _path="$1" _unit="$2" _target _parent
-    _target=$(readlink -- "${_path}" && printf '.') || return 1
-    _target=${_target%$'\n.'}
-    case "${_target}" in
-        "${_X2G_ROOT}"/*) ;;  # An absolute path already rooted in the sandbox (or production /).
-        /*) _target="${_X2G_ROOT}${_target}" ;;
-        *) _target="${_path%/*}/${_target}" ;;
-    esac
-    [ "${_target##*/}" = "${_unit}" ] || return 1
-    _parent=$(cd -P -- "${_target%/*}" 2>/dev/null && pwd -P) || return 1
-    [ "${_parent}" = "${_SVC_SYSTEMD_DIR}" ]
-}
-
-_svc_systemd_enablement_snapshot() {
-    local _name="$1" _expected="${2:-}" _bits='' _unit="$1.service" _fragment _presence=absent
-    local _base _path _dir _evidence _aggregate _predicted=disabled
-    case "${_name}" in "${_SVC_XRAY}"|"${_SVC_TUNNEL}"|"$_SVC_WEB") ;; *) return 1 ;; esac
-    for _base in "${_X2G_ROOT}/etc" "${_X2G_ROOT}/run"; do
-        for _dir in "${_base}" "${_base}/systemd" "${_base}/systemd/system" "${_base}/systemd/system/multi-user.target.wants"; do
-            [ ! -L "${_dir}" ] || return 1
-            if [ -e "${_dir}" ]; then
-                [ -d "${_dir}" ] && [ -r "${_dir}" ] && [ -x "${_dir}" ] || return 1
-            fi
-        done
-    done
-    _fragment="${_SVC_SYSTEMD_DIR}/${_unit}"
-    [ ! -L "${_fragment}" ] || return 1
-    if [ -e "${_fragment}" ]; then
-        [ -f "${_fragment}" ] || return 1
-        _presence=present
-    fi
-    for _base in "${_SVC_SYSTEMD_DIR}" "${_SVC_SYSTEMD_RUNTIME_DIR}"; do
-        _path="${_base}/multi-user.target.wants/${_unit}"
-        if [ -L "${_path}" ]; then
-            _svc_systemd_wants_ours "${_path}" "${_unit}" || return 1
-            _bits+=1
-        else
-            [ ! -e "${_path}" ] || return 1
-            _bits+=0
-        fi
-        [ -d "${_base}" ] || continue
-        # Check contrary evidence in the two scope trees, not the full systemd
-        # load path. In particular enabled can hide extra target links, and
-        # not-found does not rule out dangling ones.
-        for _dir in "${_base}"/*.wants "${_base}"/*.requires "${_base}"/*.upholds; do
-            [ "${_dir}" != "${_base}/multi-user.target.wants" ] || continue
-            [ ! -e "${_dir}/${_unit}" ] && [ ! -L "${_dir}/${_unit}" ] || return 1
-        done
-        _evidence=$(find "${_base}" -mindepth 1 -maxdepth 2 -type l ! -path "${_path}" \
-            \( -lname "${_unit}" -o -lname "*/${_unit}" \) -print -quit) || return 1
-        [ -z "${_evidence}" ] || return 1
-    done
-    _path="${_SVC_SYSTEMD_RUNTIME_DIR}/${_unit}"
-    [ ! -e "${_path}" ] && [ ! -L "${_path}" ] || return 1
-    if [ "${_presence}" = present ]; then
-        case "${_bits}" in 1?) _predicted=enabled ;; 01) _predicted=enabled-runtime ;; esac
-    else
-        # Only rollback to a previously link-free absent unit may see our own
-        # dangling links after file restoration. Never accept them at begin.
-        [ "${_bits}" = 00 ] || [ "${_expected}" = 00:absent ] || return 1
-    fi
-    _aggregate=$(svc_enabled_state "${_name}") || return 1
-    [ "${_aggregate}" = "${_predicted}" ] || return 1
-    printf '%s:%s' "${_bits}" "${_presence}"
-}
-
 _transaction_enablement_snapshot() {
     if is_systemd; then
         _svc_systemd_enablement_snapshot "$@" || printf unknown
     else
         _transaction_service_snapshot svc_enabled_state "$1"
     fi
-}
-
-_svc_systemd_set_wants() {
-    local _base="$1" _name="$2" _bit="$3" _dir="$1/multi-user.target.wants" _unit="$2.service"
-    # Only mutate the exact template link: disable could sweep other links
-    # (even when it exits nonzero for an absent unit).
-    if [ "${_bit}" = 1 ]; then
-        mkdir -p -- "${_dir}" && ln -sT -- "/etc/systemd/system/${_unit}" "${_dir}/${_unit}"
-    else
-        _svc_systemd_wants_ours "${_dir}/${_unit}" "${_unit}" && rm -- "${_dir}/${_unit}"
-    fi
-}
-
-_svc_systemd_apply_enablement() {
-    local _name="$1" _wanted="$2" _now _idx _base _changed=0
-    case "${_wanted}" in [01][01]:present|00:absent) ;; *) return 1 ;; esac
-    _now=$(_svc_systemd_enablement_snapshot "${_name}" "${_wanted}") || return 1
-    [ "${_now#*:}" = "${_wanted#*:}" ] || return 1
-    _idx=0
-    for _base in "${_SVC_SYSTEMD_DIR}" "${_SVC_SYSTEMD_RUNTIME_DIR}"; do
-        if [ "${_now:_idx:1}" != "${_wanted:_idx:1}" ]; then
-            _svc_systemd_set_wants "${_base}" "${_name}" "${_wanted:_idx:1}" || return 1
-            _changed=1
-        fi
-        _idx=$((_idx + 1))
-    done
-    if [ "${_changed}" -eq 1 ]; then
-        _G_SYSD_DIRTY=1
-        svc_reload_daemon || return 1
-    fi
-    [ "$(_svc_systemd_enablement_snapshot "${_name}")" = "${_wanted}" ]
 }
 
 _transaction_apply_service_enablement() {
@@ -4862,6 +5231,9 @@ _transaction_end() {
     local _keep_snapshot="$1"
     _TXN_ACTIVE=0
     if [ "${_keep_snapshot}" -eq 1 ]; then
+        if ! (umask 077; : > "$_TXN_DIR/.rollback_failed"); then
+            log_warn "无法记录回滚失败，请保存快照路径：$_TXN_DIR"
+        fi
         log_error "事务回滚未完全成功，快照保留于：${_TXN_DIR}"
     elif ! _fw_keep_snapshot && ! rm -rf -- "${_TXN_DIR}"; then
         log_warn "事务快照清理失败：${_TXN_DIR}"
@@ -4892,6 +5264,7 @@ _transaction_run() {
     "$@" || _rc=$?
     if [ "${_rc}" -ne 0 ]; then
         if _transaction_rollback; then
+            if [ -n "${_workpage_rolled_back+x}" ]; then _workpage_rolled_back=1; fi
             if [ -n "${_cert_recovery+x}" ]; then
                 _cert_recovery='已恢复变更前的配置与服务状态'
             elif [ "${_MENU_HIDE_LINKS:-0}" -eq 1 ] && [ "${_MENU_ACTION_PAUSES:-0}" -eq 0 ]; then
@@ -4922,6 +5295,79 @@ _commit_inner() {
 }
 _commit() { _transaction_run "配置提交" _commit_inner "$@"; }
 
+_commit_port_change() {
+    local _proto="$1" _new_port="$2" _net_label="${3:-}"
+    _transaction_run "端口更新" _commit_port_change_inner "${_proto}" "${_new_port}" || return 1
+    log_ok "$(module_label "${_proto}") 端口已更新: $(port_of "${_proto}")${_net_label:+（${_net_label^^}）}"
+    config_print_nodes "${_proto}" || true
+}
+
+# 修改端口：事务在写 state 之前开始，失败时内存/磁盘状态、配置、服务与防火墙一并回滚。
+_commit_port_change_inner() {
+    local _proto="$1" _new_port="$2"
+    st_set ".ports.${_proto} = (\$p|tonumber)" --arg p "${_new_port}" || return 1
+    _commit_inner
+}
+
+_transaction_collect_artifacts() {
+    # quick.log 属于运行中的隧道。回滚重启时重新获取域名，不能恢复历史日志。
+    _TXN_ARTIFACT_PATHS=(
+        "${CONFIG_FILE}"
+        "${STATE_FILE}"
+        "${_CONFIG_HASH_FILE}"
+        "${_ARGO_ENV_FILE}"
+        "${_ACME_ENV_FILE}"
+        "${WORK_DIR}/tunnel.yml"
+        "${WORK_DIR}/tunnel.json"
+        "${_SVC_SYSTEMD_DIR}/${_SVC_XRAY}.service"
+        "${_SVC_SYSTEMD_DIR}/${_SVC_TUNNEL}.service"
+        "${_SVC_OPENRC_DIR}/${_SVC_XRAY}"
+        "${_SVC_OPENRC_DIR}/${_SVC_TUNNEL}"
+        "${_cert_artifacts[@]}"
+    )
+    local _p
+    for _p in "${STATE_FILE}".*.bak "${CONFIG_FILE}".*.bak; do
+        [ -e "${_p}" ] || continue
+        _TXN_ARTIFACT_PATHS+=("${_p}")
+    done
+}
+_transaction_snapshot_file() {
+    local _p="$1" _i="$2" _exists=0
+    if [ -e "${_p}" ] || [ -L "${_p}" ]; then
+        _exists=1
+        cp -a -- "${_p}" "${_TXN_DIR}/files/${_i}" || return 1
+    fi
+    printf '%s\t%s\t%s\n' "${_i}" "${_exists}" "${_p}" >> "${_TXN_DIR}/manifest"
+}
+_transaction_snapshot_argo_binary() {
+    [ "$_TXN_ACTIVE" -eq 1 ] || return 0
+    local _path
+    for _path in "${_TXN_ARTIFACT_PATHS[@]}"; do
+        [ "$_path" != "$ARGO_BIN" ] || return 0
+    done
+    _transaction_snapshot_file "$ARGO_BIN" "${#_TXN_ARTIFACT_PATHS[@]}" || return 1
+    _TXN_ARTIFACT_PATHS+=("$ARGO_BIN")
+}
+_transaction_snapshot_files() {
+    local _i=0 _p
+    _transaction_collect_artifacts
+    mkdir -p "${_TXN_DIR}/files"
+    : > "${_TXN_DIR}/manifest"
+    for _p in "${_TXN_ARTIFACT_PATHS[@]}"; do
+        _transaction_snapshot_file "${_p}" "${_i}" || return 1
+        _i=$(( _i + 1 ))
+    done
+}
+
+_transaction_rollback_stop_standalone() {
+    local _failed=0
+    if [ "$_TXN_PRE_TUNNEL_ACTIVE" = 0 ]; then svc_exec_mut stop "$_SVC_TUNNEL" || _failed=1; fi
+    if [ "$_TXN_PRE_XRAY_ACTIVE" = 0 ]; then svc_exec_mut stop "$_SVC_XRAY" || _failed=1; fi
+    return "$_failed"
+}
+
+# Protocol and module operation preparation
+# ==============================================================================
 _module_disable_commit_inner() {
     local _name="$1"
     _commit_inner || return 1
@@ -4942,10 +5388,11 @@ _module_save_fields() {
 }
 
 _module_save_fields_inner() {
-    local _id="$1"
+    local _id="$1" _enabled
     shift
     st_set "$@" || return 1
-    if [ "$(st_get '.[$id].enabled' --arg id "${_id}")" = "true" ]; then
+    _enabled=$(st_get '.[$id].enabled' --arg id "$_id") || return 1
+    if [ "$_enabled" = true ]; then
         _commit_inner
     else
         st_persist || { log_error "state.json 写入失败"; return 1; }
@@ -5008,79 +5455,12 @@ _module_enable_with_state() {
     _module_enable_transaction "${_id}" st_set "${_jq_expr}"
 }
 
-module_update_port_action() {
-    local _proto="${1:-}" _net="${2:-tcp}" _label_suffix="${3:-}"
-    case "${_proto}" in
-        ff|reality|vltcp|vlquic|socks|http|ss2022)
-            _menu_update_port "${_proto}" "${_net}" "${_label_suffix}"
-            ;;
-        *)
-            log_error "不支持统一端口更新的模块: ${_proto}"
-            return 1
-            ;;
-    esac
-}
-
-_menu_read_listen() {
-    local _input
-    prompt "$1" _input || return 1
-    if [ -n "${_input:-}" ]; then
-        _input=$(val_listen_addr "${_input}") || return 1
-    fi
-    printf -v "$2" '%s' "${_input:-}"
-}
-
-_menu_warn_http_listen() {
-    case "$1:$2" in
-        http:0.0.0.0|http:::) log_warn "HTTP 代理为明文协议，请确认防火墙与网络边界" ;;
-    esac
-}
-
-module_update_listen_action() {
-    local _proto="${1:-}" _l _label
-    case "${_proto}" in
-        socks)  _label="SOCKS5" ;;
-        http)   _label="HTTP 代理" ;;
-        vltcp)  _label="VLESS-TCP" ;;
-        vlquic) _label="VLESS-XHTTP-H3" ;;
-        ss2022) _label="Shadowsocks 2022" ;;
-        *)
-            log_error "不支持统一监听地址更新的模块: ${_proto}"
-            return 1
-            ;;
-    esac
-    _menu_read_listen "新监听地址（0.0.0.0=所有，127.0.0.1=仅本地，回车保持）: " _l || return 1
-    [ -n "${_l}" ] || return 0
-    _module_update_listen_transaction "${_proto}" "${_l}" || return 1
-    _menu_warn_http_listen "${_proto}" "${_l}"
-    log_ok "${_label} 监听地址已更新: ${_l}"
-    [ "$(st_get ".${_proto}.enabled")" = true ] && { config_print_nodes "${_proto}" || true; }
-    return 0
-}
-
-module_reality_update_port() {
-    module_update_port_action reality tcp
-}
-
-module_vltcp_update_port() {
-    module_update_port_action vltcp tcp
-}
-
 _module_ff_enable_prepare() {
     local _proto
     _proto=$(st_get '.ff.protocol')
     [ -n "${_proto:-}" ] && [ "${_proto}" != "none" ] \
         || st_set '.ff.protocol = "ws"' || return 1
     st_set '.ff.enabled = true'
-}
-
-module_ff_enable() {
-    _module_enable_transaction ff _module_ff_enable_prepare
-}
-
-module_ff_disable() {
-    _module_disable_transaction FreeFlow st_set '.ff.enabled = false | .ff.protocol = "none"' || return 1
-    log_ok "FreeFlow 已禁用"
 }
 
 _module_reality_enable_prepare() {
@@ -5100,51 +5480,6 @@ _module_reality_enable_prepare() {
     if [ "${_split_was_active}" -eq 0 ] && _argo_xhttp_split_active; then
         _argo_xhttp_check_split_port "$(st_get '.argo.xhttp.split.port')" '' || return 1
     fi
-}
-
-module_reality_enable() {
-    [ -x "${XRAY_BIN}" ] || { log_error "xray 未就绪"; return 1; }
-    _module_enable_transaction reality _module_reality_enable_prepare
-}
-
-module_reality_disable() {
-    _module_disable_transaction Reality st_set '.reality.enabled = false' || return 1
-    log_ok "Reality 已禁用"
-}
-
-module_vltcp_enable() {
-    _module_enable_with_state '.vltcp.enabled = true' vltcp
-}
-
-module_vltcp_disable() {
-    _module_disable_transaction VLESS-TCP st_set '.vltcp.enabled = false' || return 1
-    log_ok "VLESS-TCP 已禁用"
-}
-
-
-module_socks_action() {
-    local _action="${1:-}"
-    case "${_action}" in
-        enable)
-            _module_enable_with_state '.socks.enabled = true' socks || return 1
-            ;;
-        disable)
-            _module_disable_transaction SOCKS5 st_set '.socks.enabled = false' || return 1
-            log_ok "SOCKS5 已禁用"
-            ;;
-        *)
-            log_error "SOCKS5 不支持动作: ${_action}"
-            return 1
-            ;;
-    esac
-}
-
-module_socks_enable() {
-    module_socks_action enable
-}
-
-module_socks_disable() {
-    module_socks_action disable
 }
 
 _ss2022_validate_key_mode() {
@@ -5175,7 +5510,7 @@ _ss2022_prepare_credentials() {
     elif ! val_ss2022_key "$_method" "$_user" >/dev/null 2>&1; then
         _user=$(crypto_gen_ss2022_key "$_method") || return 1
     fi
-    jq -nc --arg m "$_method" --arg k "$_key_mode" --arg s "$_server" --arg u "$_user" \
+    jq -nc --arg m "$_method" --arg k "$_key_mode" --rawfile s <(printf '%s' "$_server") --rawfile u <(printf '%s' "$_user") \
         '{method:$m, key_mode:$k, server_key:$s, user_key:$u}'
 }
 
@@ -5186,30 +5521,8 @@ _module_ss2022_enable_prepare() {
     st_set '.ss2022 += ($credentials + {enabled:true})' --argjson credentials "$_credentials"
 }
 
-module_ss2022_enable() {
-    _module_enable_transaction ss2022 _module_ss2022_enable_prepare
-}
-
 _ss2022_disable_state() {
     st_set '.ss2022.enabled = false'
-}
-
-module_ss2022_disable() {
-    _module_disable_transaction "Shadowsocks 2022" _ss2022_disable_state || return 1
-    log_ok "Shadowsocks 2022 已禁用"
-}
-
-module_ss2022_uninstall() {
-    _module_disable_transaction "Shadowsocks 2022" st_set '.ss2022.enabled = false | .ss2022.listen = "0.0.0.0" | .ss2022.method = "2022-blake3-aes-256-gcm" | .ss2022.key_mode = "single" | .ss2022.server_key = "" | .ss2022.user_key = "" | .ports.ss2022 = 8388' || return 1
-    log_ok "Shadowsocks 2022 已卸载"
-}
-
-module_ss2022_update_port() {
-    module_update_port_action ss2022 both "TCP/UDP"
-}
-
-module_ss2022_update_listen() {
-    module_update_listen_action ss2022
 }
 
 _ss2022_select_method() {
@@ -5257,46 +5570,10 @@ _module_ss2022_apply_credentials() {
     if [ "$(st_get '.ss2022.enabled')" = true ]; then config_print_nodes ss2022 || true; fi
 }
 
-module_ss2022_update_method() {
-    _ss2022_select_method runtime
-}
-
-module_ss2022_regenerate_keys() {
-    _module_ss2022_apply_credentials
-}
-
-module_http_action() {
-    local _action="${1:-}"
-    case "${_action}" in
-        enable)
-            case "$(st_get '.http.listen')" in
-                0.0.0.0|::) log_warn "HTTP 代理为明文协议，当前监听所有接口，请确认防火墙与网络边界" ;;
-            esac
-            _module_enable_with_state '.http.enabled = true' http || return 1
-            ;;
-        disable)
-            _module_disable_transaction "HTTP 代理" st_set '.http.enabled = false' || return 1
-            log_ok "HTTP 代理已禁用"
-            ;;
-        *)
-            log_error "HTTP 代理不支持动作: ${_action}"
-            return 1
-            ;;
-    esac
-}
-
-module_http_enable() {
-    module_http_action enable
-}
-
-module_http_disable() {
-    module_http_action disable
-}
-
 _module_cforigin_enable_prepare() {
     local _proto _path _listen _edge
     _proto=$(st_get '.cforigin.protocol')
-    case "${_proto:-}" in ws|httpupgrade|xhttp) : ;; *) st_set '.cforigin.protocol = "ws"' || return 1 ;; esac
+    case "${_proto:-}" in ws|xhttp) : ;; *) st_set '.cforigin.protocol = "ws"' || return 1 ;; esac
     _path=$(st_get '.cforigin.path')
     [ -n "${_path:-}" ] && [ "${_path}" != "null" ] || st_set '.cforigin.path = "/origin"' || return 1
     _listen=$(st_get '.cforigin.listen')
@@ -5305,28 +5582,6 @@ _module_cforigin_enable_prepare() {
     [ -n "${_edge:-}" ] && [ "${_edge}" != "null" ] || st_set '.cforigin.edge_port = 443' || return 1
     _cforigin_check_ready || return 1
     st_set '.cforigin.enabled = true' || return 1
-}
-
-module_cforigin_enable() {
-    _module_enable_transaction cforigin _module_cforigin_enable_prepare || return 1
-    cforigin_print_cloudflare_hint
-}
-
-module_cforigin_disable() {
-    _module_disable_transaction "CF Origin" st_set '.cforigin.enabled = false' || return 1
-    log_ok "CF Origin 已禁用"
-}
-
-module_ff_uninstall() {
-    _module_disable_transaction FreeFlow st_set '.ff.enabled = false | .ff.protocol = "none" | .ff.path = "/" | .ff.host = "" | del(.ff.heartbeat,.ff.xhttp,.ff.enc)' || return 1
-    log_ok "FreeFlow 已卸载"
-}
-
-module_reality_uninstall() {
-    local _default_sni
-    _default_sni=$(jq -r '.reality.sni' <<< "$_STATE_DEFAULT") || return 1
-    _module_disable_transaction Reality _reality_uninstall_prepare "$_default_sni" || return 1
-    log_ok "Reality 已卸载"
 }
 
 _reality_uninstall_prepare() {
@@ -5342,162 +5597,14 @@ _module_vltcp_uninstall_prepare() {
     st_set '.ports.vltcp = 1234'
 }
 
-module_vltcp_uninstall() {
-    _module_disable_transaction VLESS-TCP _module_vltcp_uninstall_prepare || return 1
-    log_ok "VLESS-TCP 已卸载"
-}
-
-
-module_socks_uninstall() {
-    _module_disable_transaction SOCKS5 st_set '.socks.enabled = false | .socks.listen = "0.0.0.0" | .socks.user = "xray2go" | .socks.pass = "xray2go" | .ports.socks = 1080' || return 1
-    log_ok "SOCKS5 已卸载"
-}
-
-module_socks_update_port() {
-    module_update_port_action socks tcp
-}
-
-module_socks_update_listen() {
-    module_update_listen_action socks
-}
-
-module_socks_update_auth() {
-    local _en _user _pass _du
-    _en=$(st_get '.socks.enabled')
-    _du=$(st_get '.socks.user')
-    prompt "新用户名（回车保持 ${_du}）: " _user || return 1
-    prompt_secret "新密码（回车保持当前）: " _pass || return 1
-    [ -n "${_user:-}${_pass:-}" ] || return 0
-    _module_save_fields socks '
-        (if $u == "" then . else .socks.user = $u end) |
-        (if $p == "" then . else .socks.pass = $p end)
-    ' --arg u "${_user:-}" --arg p "${_pass:-}" || return 1
-    _user=$(st_get '.socks.user')
-    log_ok "SOCKS5 账号已更新: ${_user}"
-    if [ "${_en}" = "true" ]; then config_print_nodes socks || true; fi
-}
-
-
-module_socks_update_user() {
-    local _en _du _user
-    _en=$(st_get '.socks.enabled')
-    _du=$(st_get '.socks.user')
-    prompt "新用户名（回车保持 ${_du}）: " _user || return 1
-    _user="${_user:-${_du}}"
-    _module_save_fields socks '.socks.user = $u' --arg u "${_user}" || return 1
-    log_ok "SOCKS5 用户名已更新: ${_user}"
-    if [ "${_en}" = "true" ]; then config_print_nodes socks || true; fi
-}
-
-module_socks_update_pass() {
-    local _en _pass
-    _en=$(st_get '.socks.enabled')
-    prompt_secret "新密码（回车保持当前）: " _pass || return 1
-    [ -n "${_pass:-}" ] || return 0
-    _module_save_fields socks '.socks.pass = $p' --arg p "${_pass}" || return 1
-    log_ok "SOCKS5 密码已更新"
-    if [ "${_en}" = "true" ]; then config_print_nodes socks || true; fi
-}
-
-module_http_uninstall() {
-    _module_disable_transaction "HTTP 代理" st_set '.http.enabled = false | .http.listen = "0.0.0.0" | .http.user = "xray2go" | .http.pass = "xray2go" | .ports.http = 1081' || return 1
-    log_ok "HTTP 代理已卸载"
-}
-
-module_http_update_port() {
-    module_update_port_action http tcp
-}
-
-module_http_update_listen() {
-    module_update_listen_action http
-}
-
-module_http_update_auth() {
-    local _en _user _pass _du
-    _en=$(st_get '.http.enabled')
-    _du=$(st_get '.http.user')
-    prompt "新用户名（回车保持 ${_du}）: " _user || return 1
-    prompt_secret "新密码（回车保持当前）: " _pass || return 1
-    [ -n "${_user:-}${_pass:-}" ] || return 0
-    _module_save_fields http '
-        (if $u == "" then . else .http.user = $u end) |
-        (if $p == "" then . else .http.pass = $p end)
-    ' --arg u "${_user:-}" --arg p "${_pass:-}" || return 1
-    _user=$(st_get '.http.user')
-    log_ok "HTTP 代理账号已更新: ${_user}"
-    if [ "${_en}" = "true" ]; then config_print_nodes http || true; fi
-}
-
-module_http_update_user() {
-    local _en _du _user
-    _en=$(st_get '.http.enabled')
-    _du=$(st_get '.http.user')
-    prompt "新用户名（回车保持 ${_du}）: " _user || return 1
-    _user="${_user:-${_du}}"
-    _module_save_fields http '.http.user = $u' --arg u "${_user}" || return 1
-    log_ok "HTTP 代理用户名已更新: ${_user}"
-    if [ "${_en}" = "true" ]; then config_print_nodes http || true; fi
-}
-
-module_http_update_pass() {
-    local _en _pass
-    _en=$(st_get '.http.enabled')
-    prompt_secret "新密码（回车保持当前）: " _pass || return 1
-    [ -n "${_pass:-}" ] || return 0
-    _module_save_fields http '.http.pass = $p' --arg p "${_pass}" || return 1
-    log_ok "HTTP 代理密码已更新"
-    if [ "${_en}" = "true" ]; then config_print_nodes http || true; fi
-}
-module_vlquic_uninstall() {
-    _module_disable_transaction VLESS-XHTTP-H3 st_set '.vlquic.enabled = false | .vlquic.listen = "0.0.0.0" | .vlquic.domain = "" | .vlquic.cert = "" | .vlquic.key = "" | .vlquic.acme_method = "manual" | del(.vlquic.xhttp)' || return 1
-    log_ok "VLESS-XHTTP-H3 已卸载"
-}
-
-module_cforigin_uninstall() {
-    _module_disable_transaction "CF Origin" st_set '.cforigin.enabled = false | .cforigin.domain = "" | .cforigin.protocol = "ws" | .cforigin.path = "/origin" | .cforigin.listen = "::" | .cforigin.edge_port = 443 | .cforigin.edge_h3 = false | .cforigin.xhttp = null | .cforigin.origin_tls = true | .cforigin.cert = "" | .cforigin.key = "" | .cforigin.acme_method = "manual" | .ports.cforigin = 28888 | del(.cforigin.heartbeat,.cforigin.edge_dual,.cforigin.http_port,.cforigin.https_port,.cforigin.enc,.cforigin.edge_tls,.cforigin.edge_address)' || return 1
-    log_ok "CF Origin 已卸载"
-}
-
-module_vlquic_update_port() {
-    module_update_port_action vlquic udp udp
-}
-
-module_cforigin_update_port() {
-    local _np
-    _menu_select_port tcp _np "新 Origin 回源端口（需与 Cloudflare Origin Rule 的 Destination Port 一致，回车随机）: " || return 1
-    _commit_port_change cforigin "${_np}" || return 1
-    log_warn "如果 Cloudflare Origin Rule 已手动配置，请同步确认 Destination Port Override = ${_np}"
-    cforigin_print_cloudflare_hint
-}
-
-module_reality_update_transport() {
-    local _en _net _nn
-    _en=$(st_get '.reality.enabled')
-    _net=$(st_get '.reality.network'); _net="${_net:-tcp}"
-    [ "${_net}" = "tcp" ] && _nn="xhttp" || _nn="tcp"
-    _module_save_fields reality '.reality.network = $n' --arg n "${_nn}" || return 1
-    log_ok "传输方式已切换: ${_nn}"
-    if [ "${_en}" = "true" ]; then config_print_nodes reality || true; fi
-}
-
-module_vltcp_update_listen() {
-    module_update_listen_action vltcp
-}
-
-module_vlquic_update_listen() {
-    module_update_listen_action vlquic
-}
-
 _cforigin_read_transport() {
     local _hint="$1" _output="$2" _option _protocol
     printf '\n  %s1.%s WS\n' "${C_GRN}" "${C_RST}"
-    printf '  %s2.%s HTTPUpgrade\n' "${C_GRN}" "${C_RST}"
-    printf '  %s3.%s XHTTP (auto)\n' "${C_GRN}" "${C_RST}"
-    prompt "CF Origin 传输协议 (1-3，${_hint}): " _option || return 1
+    printf '  %s2.%s XHTTP (auto)\n' "${C_GRN}" "${C_RST}"
+    prompt "CF Origin 传输协议 (1-2，${_hint}): " _option || return 1
     case "${_option:-}" in
         1) _protocol=ws ;;
-        2) _protocol=httpupgrade ;;
-        3) _protocol=xhttp ;;
+        2) _protocol=xhttp ;;
         '') _protocol='' ;;
         *) log_error "无效选项，请按提示输入"; return 1 ;;
     esac
@@ -5512,54 +5619,12 @@ _cforigin_save_transport() {
     ' --arg protocol "${_protocol}"
 }
 
-module_cforigin_update_protocol() {
-    local _en _current _proto
-    _en=$(st_get '.cforigin.enabled')
-    _current=$(st_get '.cforigin.protocol')
-    _cforigin_read_transport "回车保持 ${_current}" _proto || return 1
-    [ -n "${_proto}" ] || return 0
-    _cforigin_save_transport "${_proto}" _module_save_fields cforigin || return 1
-    log_ok "CF Origin 协议已更新: $(st_get '.cforigin.protocol')"
-    if [ "${_en}" = "true" ]; then config_print_nodes cforigin || true; fi
-}
-
-
 _module_cforigin_save_domain() {
     _cforigin_check_origin_tls "$1" || {
         log_error "请从 CF Origin 菜单 9 配置覆盖新域名的证书，并一并保存域名"
         return 1
     }
     _module_save_fields_inner cforigin '.cforigin.domain = $d' --arg d "$1"
-}
-
-module_cforigin_update_domain() {
-    local _en _domain
-    _en=$(st_get '.cforigin.enabled')
-    prompt "新域名（回车保持 $(st_get '.cforigin.domain')): " _domain || return 1
-    [ -n "${_domain:-}" ] || return 0
-    _domain=$(val_domain "${_domain}") || return 1
-    _module_update_state_transaction "CF Origin 域名更新" _module_cforigin_save_domain "${_domain}" || return 1
-    log_ok "CF Origin 域名已更新: ${_domain}"
-    if [ "${_en}" = "true" ]; then cforigin_print_cloudflare_hint; fi
-}
-module_cforigin_update_path() {
-    local _en _path _p _vp
-    _en=$(st_get '.cforigin.enabled')
-    _path=$(st_get '.cforigin.path')
-    prompt "新 path（回车保持 ${_path}）: " _p || return 1
-    [ -n "${_p:-}" ] || return 0
-    _vp=$(val_path "${_p}") || return 1
-    _module_save_fields cforigin '.cforigin.path = $p' --arg p "${_vp}" || return 1
-    log_ok "path 已更新: ${_vp}"
-    if [ "${_en}" = "true" ]; then config_print_nodes cforigin || true; fi
-}
-
-module_cforigin_update_listen() {
-    local _l
-    _menu_read_listen "新监听地址（:: / 0.0.0.0 / 127.0.0.1，回车保持）: " _l || return 1
-    [ -n "${_l}" ] || return 0
-    _module_update_listen_transaction cforigin "${_l}" || return 1
-    log_ok "监听地址已更新: ${_l}"
 }
 
 _argo_activate_tunnel() {
@@ -5577,6 +5642,8 @@ _argo_activate_tunnel() {
     svc_verify_health "${_SVC_TUNNEL}" 6
 }
 
+# Module lifecycle and managed site operations
+# ==============================================================================
 module_argo_enable_inner() {
     if [ ! -f "${ARGO_BIN}" ] || [ ! -x "${ARGO_BIN}" ]; then
         _transaction_snapshot_argo_binary || return 1
@@ -5599,32 +5666,6 @@ module_argo_enable() {
     _transaction_run "Argo 启用" module_argo_enable_inner "$@"
 }
 
-_svc_stop_and_disable() {
-    local _service="$1" _status
-    _status=0
-    svc_status "${_service}" || _status=$?
-    if [ "${_status}" -eq 2 ]; then
-        log_error "${_service} 状态查询失败，拒绝卸载"
-        return 1
-    fi
-    svc_exec_mut stop "${_service}" 2>/dev/null || true
-    if is_systemd; then
-        local _presence=absent
-        [ ! -e "$_SVC_SYSTEMD_DIR/$_service.service" ] || _presence=present
-        _svc_with_lock _svc_systemd_apply_enablement "$_service" "00:$_presence" || {
-            log_error "$_service 无法确认或清理 systemd 启用链接"
-            return 1
-        }
-    else
-        svc_exec_mut disable "${_service}" 2>/dev/null || true
-    fi
-    _status=0
-    svc_status "${_service}" || _status=$?
-    [ "${_status}" -eq 1 ] || { log_error "${_service} 停止状态无法确认"; return 1; }
-    _status=0
-    svc_enabled_status "${_service}" || _status=$?
-    [ "${_status}" -eq 1 ] || { log_error "${_service} 开机状态无法确认已禁用"; return 1; }
-}
 module_argo_disable_inner() {
     _svc_stop_and_disable "${_SVC_TUNNEL}" || return 1
     st_set '.argo.enabled = false' || return 1
@@ -5634,24 +5675,6 @@ module_argo_disable_inner() {
 
 module_argo_disable() {
     _transaction_run "Argo 禁用" module_argo_disable_inner "$@"
-}
-
-_svc_remove_units() {
-    is_standalone && return 0
-    local _name _dir _suffix=
-    if is_systemd; then
-        _dir="${_SVC_SYSTEMD_DIR}"
-        _suffix=.service
-    else
-        _dir="${_SVC_OPENRC_DIR}"
-    fi
-    for _name in "$@"; do
-        rm -f -- "${_dir}/${_name}${_suffix}" || return 1
-    done
-    if [ "${_suffix}" = .service ]; then
-        _G_SYSD_DIRTY=1
-        svc_reload_daemon || return 1
-    fi
 }
 
 module_argo_uninstall_inner() {
@@ -5669,62 +5692,6 @@ module_argo_uninstall() {
     _transaction_run "Argo 卸载" module_argo_uninstall_inner "$@"
 }
 
-_argo_read_transport() {
-    local _current="$1" _output="$2" _option _transport
-    echo ""
-    printf "  ${C_GRN}1.${C_RST} WS
-"
-    printf "  ${C_GRN}2.${C_RST} XHTTP
-"
-    prompt "协议 (回车维持 ${_current}): " _option || return 1
-    case "${_option:-}" in
-        '') _transport="${_current}" ;;
-        1) _transport=ws ;;
-        2)
-            if [ "$(st_get '.argo.auth_protocol')" = trojan ]; then
-                log_error "当前入站认证为 Trojan，仅支持 WS；请先将入站认证改回 VLESS"
-                return 1
-            fi
-            _transport=xhttp ;;
-        *) log_error "无效选项，请按提示输入"; return 1 ;;
-    esac
-    printf -v "${_output}" '%s' "${_transport}"
-}
-
-_module_argo_update_protocol_impl() {
-    local _old _new
-    [ "$(st_get '.argo.enabled')" = true ] || { log_warn "请先选项 1 启用 Argo"; return 1; }
-    _old=$(st_get '.argo.protocol')
-    _argo_read_transport "${_old}" _new || return 1
-    if [ "${_new}" = "${_old}" ]; then
-        _argo_update_changed=0
-        return 0
-    fi
-    st_set '.argo.protocol = $v' --arg v "${_new}" || return 1
-    argo_apply_fixed_tunnel_from_state || return 1
-    config_print_nodes argo || true
-}
-
-_module_argo_update_auth_protocol_impl() {
-    _argo_update_credential install_plan_argo_update_auth_protocol
-}
-
-_argo_update_credential() {
-    local _before="${_G_STATE}"
-    [ "$(st_get '.argo.enabled')" = true ] || { log_warn "请先启用 Argo"; return 1; }
-    "$@" || return 1
-    if [ "${_G_STATE}" = "${_before}" ]; then
-        _argo_update_changed=0
-        return 0
-    fi
-    argo_apply_fixed_tunnel_from_state || return 1
-    config_print_nodes argo || true
-}
-
-_module_argo_update_trojan_password_impl() {
-    _argo_update_credential install_plan_argo_update_trojan_password
-}
-
 module_ff_update_mode() {
     _transaction_run "更新 FreeFlow 模式" _module_ff_update_mode_inner
 }
@@ -5738,28 +5705,20 @@ module_ff_update_port() {
     module_update_port_action ff tcp
 }
 
-module_ff_update_host_or_path() {
-    local _en _proto _host _path _h _p _vp2
+module_ff_update_path() {
+    local _en _proto _path _p _vp2
     _en=$(st_get '.ff.enabled')
     _proto=$(st_get '.ff.protocol')
-    _host=$(st_get '.ff.host')
     _path=$(st_get '.ff.path')
     { [ "${_en}" != "true" ] || [ "${_proto}" = "none" ]; } && { log_warn "请先启用 FreeFlow"; return 1; }
-    if [ "${_proto}" = "tcphttp" ]; then
-        prompt "新免流 Host（回车保持 ${_host}）: " _h || return 1
-        [ -n "${_h:-}" ] || return 0
-        _module_save_fields ff '.ff.host = $h' --arg h "${_h}" || return 1
-        log_ok "Host 已更新: ${_h}"; config_print_nodes ff || true
-    else
-        prompt "新 path（回车保持 ${_path}）: " _p || return 1
-        [ -n "${_p:-}" ] || return 0
-        case "${_p}" in /*) :;; *) _p="/${_p}";; esac
-        if ! _vp2=$(val_path "${_p}" 2>/dev/null); then
-            log_error "path 格式不合法"; return 1
-        fi
-        _module_save_fields ff '.ff.path = $p' --arg p "${_vp2}" || return 1
-        log_ok "path 已更新: ${_p}"; config_print_nodes ff || true
+    prompt "新 path（回车保持 ${_path}）: " _p || return 1
+    [ -n "${_p:-}" ] || return 0
+    case "${_p}" in /*) :;; *) _p="/${_p}";; esac
+    if ! _vp2=$(val_path "${_p}" 2>/dev/null); then
+        log_error "path 格式不合法"; return 1
     fi
+    _module_save_fields ff '.ff.path = $p' --arg p "${_vp2}" || return 1
+    log_ok "path 已更新: ${_p}"; config_print_nodes ff || true
 }
 
 _web_hook_available() {
@@ -5974,360 +5933,6 @@ module_vlquic_disable() {
     log_ok "VLESS-XHTTP-H3 已禁用"
 }
 
-module_vlquic_update_cert() { _module_update_certificate vlquic; }
-
-_cert_runtime_fingerprint() {
-    local _module="$1" _field _file
-    if [ "${_module}" = cforigin ] && [ "$(st_get '.cforigin.origin_tls')" != true ]; then
-        return 0
-    fi
-    st_get '.[$id].domain' --arg id "${_module}" || return 1
-    for _field in cert key; do
-        _file=$(st_get '.[$id][$field]' --arg id "${_module}" --arg field "${_field}") || return 1
-        printf '%q\n' "${_file}"
-        if [ -f "${_file}" ]; then
-            sha256sum < "${_file}" || { log_error "${_module} 证书或私钥内容无法读取"; return 1; }
-        else
-            printf 'missing\n'
-        fi
-    done
-}
-
-_cert_resolve_path() {
-    local _rest="$1" _resolved='' _part _link _hops=0
-    [[ "${_rest}" = /* ]] || _rest="${PWD}/${_rest}"
-    # Resolve symlinks even if issuance will create some of the directories.
-    while [ -n "${_rest}" ]; do
-        _part=${_rest%%/*}
-        if [[ "${_rest}" = */* ]]; then _rest=${_rest#*/}; else _rest=''; fi
-        case "${_part}" in
-            ''|.) continue ;;
-            ..) _resolved=${_resolved%/*}; continue ;;
-        esac
-        if [ -L "${_resolved}/${_part}" ]; then
-            _hops=$((_hops + 1))
-            [ "${_hops}" -le 40 ] || return 1
-            _link=$(readlink -- "${_resolved}/${_part}" && printf '.') || return 1
-            _link=${_link%$'\n.'}
-            if [[ "${_link}" = /* ]]; then _resolved=''; fi
-            _rest="${_link}/${_rest}"
-        else
-            _resolved+="/${_part}"
-        fi
-    done
-    printf '%s\n' "${_resolved:-/}"
-}
-
-_cert_affected_inbounds() {
-    local _target="$1" _enabled_only="$2" _id _field _file _canonical _dest _canonical_dest
-    for _id in vlquic cforigin; do
-        if [ "${_enabled_only}" -eq 1 ] && [ "$(st_get '.[$id].enabled' --arg id "${_id}")" != true ]; then
-            continue
-        fi
-        if [ "${_id}" = "${_target}" ]; then
-            printf '%s\n' "${_id}"
-            continue
-        fi
-        [ "${#_cert_artifacts[@]}" -gt 0 ] || continue
-        if [ "${_id}" = cforigin ] && [ "$(st_get '.cforigin.origin_tls')" != true ]; then continue; fi
-        for _field in cert key; do
-            _file=$(st_get '.[$id][$field]' --arg id "${_id}" --arg field "${_field}") || return 1
-            [ -n "${_file}" ] || continue
-            _canonical=$(_cert_resolve_path "${_file}") || _canonical="${_file}"
-            for _dest in "${_cert_artifacts[@]}"; do
-                _canonical_dest=$(_cert_resolve_path "${_dest}") || _canonical_dest="${_dest}"
-                if [[ "${_canonical}" = "${_canonical_dest}" || "${_file}" -ef "${_dest}" ]]; then
-                    printf '%s\n' "${_id}"
-                    continue 3
-                fi
-            done
-        done
-    done
-    return 0
-}
-
-_cert_write_paths() {
-    _cert_artifacts=()
-    if [ "${_cert_target}" = cforigin ]; then
-        [ "${#_CFORIGIN_ISSUE[@]}" -gt 0 ] || return 0
-    else
-        [ "${#_VLQUIC_ISSUE[@]}" -gt 0 ] || return 0
-    fi
-    _cert_artifacts=("${_CERT_DIR}/${_cert_domain}/fullchain.pem" "${_CERT_DIR}/${_cert_domain}/privkey.pem")
-}
-
-_cert_check_destination() {
-    local _dest="$1" _path _links
-    if [ -L "${_dest}" ] || { [ -e "${_dest}" ] && [ ! -f "${_dest}" ]; }; then
-        log_error '签发目的地必须是普通文件，无法安全覆盖此路径'
-        return 1
-    fi
-    [ -e "${_dest}" ] || return 0
-    _links=$(stat -c '%h' -- "${_dest}") || return 1
-    [ "${_links}" -eq 1 ] || { log_error '签发目的地有硬链接，无法安全回滚'; return 1; }
-    _path=$(_cert_resolve_path "${_dest}") || return 1
-    # mountinfo escapes whitespace and backslashes in mount point paths.
-    _path=${_path//\\/\\134}
-    _path=${_path// /\\040}
-    _path=${_path//$'\t'/\\011}
-    _path=${_path//$'\n'/\\012}
-    if ! X2G_CERT_MOUNT_PATH="${_path}" awk '$5 == ENVIRON["X2G_CERT_MOUNT_PATH"] { found=1 } END { exit found }' /proc/self/mountinfo; then
-        log_error '无法确认签发目的地可安全恢复，请使用普通文件路径'
-        return 1
-    fi
-}
-
-_cert_check_impact() {
-    local _id _dest _enabled _saved_refs _draft_refs
-    if [ -n "${_cert_domain:-}" ] && [ "$(st_get '.web.domain')" = "$_cert_domain" ]; then
-        log_error "此域名已用于托管网站，请选择独立域名"; return 1
-    fi
-    _cert_affected=$(_cert_affected_inbounds "${_cert_target}" 0) || return 1
-    if [ "${_cert_approved}" != '*' ]; then
-        for _id in ${_cert_affected}; do
-            _enabled=$(st_get '.[$id].enabled' --arg id "${_id}")
-            if [ "${_enabled}" = true ] && [[ $'\n'${_cert_approved}$'\n' != *$'\n'"${_id}"$'\n'* ]]; then
-                log_warn '可能受影响的入站已增加，请重新确认'
-                return 75
-            fi
-        done
-    fi
-    if [ "$(jq -r '.acme_method' <<< "${_cert_draft}")" = manual_existing ]; then
-        _saved_refs=$(jq -c '.cforigin | {cert, key}' <<< "${_G_STATE}") || return 1
-        _draft_refs=$(jq -c '{cert, key}' <<< "${_cert_draft}") || return 1
-        if [ "${_saved_refs}" != "${_draft_refs}" ]; then
-            if [ "${_cert_approved}" = '*' ]; then
-                log_error '已配置的证书文件由其他会话更新，请重新选择证书来源'
-                return 1
-            fi
-            _cert_draft=$(jq -c --argjson refs "${_saved_refs}" '. + $refs' <<< "${_cert_draft}") || return 1
-            log_warn '已配置的证书文件由其他会话更新，请确认沿用最新保存的文件'
-            return 75
-        fi
-    fi
-    for _dest in "${_cert_artifacts[@]}"; do
-        # ACME may follow links or truncate a shared inode. The file snapshot
-        # can restore a managed path, but cannot undo writes through these aliases.
-        _cert_check_destination "${_dest}" || return 1
-    done
-}
-
-_cert_apply_draft() {
-    local _id _enabled _after _reload=''
-    local -a _issue=()
-    local -A _before=()
-    for _id in ${_cert_affected}; do
-        _before["${_id}"]=$(_cert_runtime_fingerprint "${_id}") || return 1
-    done
-    _enabled=$(st_get '.[$id].enabled' --arg id "${_cert_target}") || return 1
-    st_set '.[$id] += $draft' --arg id "${_cert_target}" --argjson draft "${_cert_draft}" || return 1
-    if [ "${_cert_target}" = cforigin ]; then
-        _issue=("${_CFORIGIN_ISSUE[@]}")
-    else
-        _issue=("${_VLQUIC_ISSUE[@]}")
-        _vlquic_check_ready plan || return 1
-    fi
-    if [ "${#_issue[@]}" -gt 0 ]; then
-        _cert_stage='签发证书'
-        "${_issue[@]}" || return 1
-    fi
-    _cert_stage='校验证书'
-    if [ "${_cert_target}" = vlquic ]; then
-        _vlquic_check_ready || return 1
-    elif [ "${_enabled}" = true ]; then
-        _cforigin_check_ready || return 1
-    else
-        _cforigin_check_origin_tls "${_cert_domain}" || return 1
-    fi
-    for _id in ${_cert_affected}; do
-        _after=$(_cert_runtime_fingerprint "${_id}") || return 1
-        [ "${_after}" != "${_before[${_id}]}" ] || continue
-        if [ "${_id}" != "${_cert_target}" ]; then
-            if [ "${_id}" = vlquic ]; then
-                _vlquic_check_ready || return 1
-            else
-                _cforigin_check_origin_tls "$(st_get '.cforigin.domain')" || return 1
-            fi
-        fi
-        if [ "$(st_get '.[$id].enabled' --arg id "${_id}")" = true ]; then _reload=force; fi
-    done
-    if [ "${_enabled}" = true ] || [ -n "${_reload}" ]; then
-        _cert_stage='验证并重新加载 Xray'
-        config_apply tls "${_reload}" || return 1
-    fi
-    if [ "${_cert_target}" = vlquic ] && [ "${_enabled}" = true ]; then
-        _cert_stage='保存配置及防火墙'
-        _commit_state_and_firewall
-    else
-        _cert_stage='保存配置'
-        st_persist || { log_error 'state.json 写入失败'; return 1; }
-    fi
-}
-
-module_cforigin_update_cert() { _module_update_certificate cforigin; }
-
-_cert_read_draft() {
-    local _G_STATE="${_G_STATE}"
-    "$1_config_cert" || return 1
-    _cert_draft=$(jq -c --arg id "$1" '.[$id] | {domain, cert, key, acme_method} +
-        if $id == "cforigin" then {origin_tls} else {} end' <<< "${_G_STATE}")
-}
-
-_cert_preview() {
-    local _cert_target="$1" _cert_domain="$2"
-    local -a _cert_artifacts=()
-    _cert_write_paths
-    _cert_affected_inbounds "${_cert_target}" 1
-}
-
-_cert_submit_draft() {
-    local _cert_target="$1" _cert_approved="${2-*}" _cert_domain _cert_affected='' _rc=0
-    local _cert_stage='读取或保存证书配置' _cert_recovery='未应用变更'
-    local -a _cert_artifacts=()
-    _cert_domain=$(jq -er '.domain' <<< "${_cert_draft}") || return 1
-    _cert_write_paths
-    _transaction_run "更新 $(module_label "${_cert_target}") 证书" --check _cert_check_impact _cert_apply_draft || _rc=$?
-    case "${_rc}" in
-        75) return 75 ;;
-        0) log_ok "${_cert_domain} 的证书配置已更新" ;;
-        *) log_error "证书更新失败（${_cert_stage}）：${_cert_recovery}"; return 1 ;;
-    esac
-}
-
-_module_update_certificate() {
-    local _cert_draft
-    local -a _VLQUIC_ISSUE=() _CFORIGIN_ISSUE=()
-    _cert_read_draft "$1" && _cert_submit_draft "$1"
-}
-
-_workbench_certificates() {
-    local -a _cert_issue_plan=()
-    local _cert_plan_saved=0
-    _menu_certificates "$@"
-    if [ "${_cert_plan_saved}" -eq 1 ]; then
-        case "$1" in
-            cforigin) _CFORIGIN_ISSUE=("${_cert_issue_plan[@]}") ;;
-            vlquic) _VLQUIC_ISSUE=("${_cert_issue_plan[@]}") ;;
-        esac
-    fi
-}
-
-_cert_schedule_status() {
-    local _tool _jobs _acme="${HOME}/.acme.sh/acme.sh"
-    case "$1" in
-        http01|dns_cf_token|dns_cf_key) ;;
-        *) printf '  手动证书 · 由用户管理续期\n'; return 0 ;;
-    esac
-    if [ ! -x "$_acme" ]; then
-        printf '  自动续期未确认 · acme.sh 不可用\n'
-        return 0
-    fi
-    for _tool in crontab fcrontab; do
-        _jobs=$("$_tool" -l 2>/dev/null) || continue
-        if awk -v acme="$_acme" '
-            /^[[:space:]]*#/ {next}
-            { i = ($1 ~ /^@/ ? 2 : 6); gsub(/[\042\047]/,"",$i)
-              if ($i == acme && $(i+1) == "--cron") found=1 }
-            END {exit !found}' <<< "$_jobs"; then
-            printf '  已发现 acme.sh 续期任务 · 执行结果未确认\n'
-            return 0
-        fi
-    done
-    printf '  自动续期未确认 · 未检测到可读的 acme.sh 定时任务\n'
-}
-
-_menu_certificates() {
-    local _module="$1" _runtime="$2" _cert_draft='' _cert_source='' _expires _path _domain _choice _confirm
-    local _affected _id _rc
-    local -a _VLQUIC_ISSUE=() _CFORIGIN_ISSUE=()
-    while true; do
-        log_title "$(module_label "${_module}") / 证书"
-        _domain=$(st_get '.[$id].domain' --arg id "${_module}")
-        _path=$(st_get '.[$id].cert' --arg id "${_module}")
-        if [ -n "${_path}" ]; then
-            _expires=$(LC_ALL=C openssl x509 -noout -enddate -in "${_path}" 2>/dev/null) || _expires='有效期无法读取'
-            printf '  %s · 到期时间 %s\n' "${_domain}" "${_expires#notAfter=}"
-            _cert_schedule_status "$(st_get '.[$id].acme_method' --arg id "${_module}")"
-
-            if ! openssl x509 -noout -checkend 0 -in "${_path}" >/dev/null 2>&1; then
-                log_warn '证书已过期或无法读取'
-            fi
-        elif [ "${_module}" = cforigin ] && [ -n "${_domain}" ] && [ "$(st_get '.cforigin.origin_tls')" = false ]; then
-            printf '  %s · 明文 HTTP 回源\n' "${_domain}"
-        else
-            printf '  %s · 尚无证书\n' "${_domain:-未配置域名}"
-        fi
-        _menu_print_action 1 '配置证书'
-        if [ -n "${_cert_draft}" ]; then _menu_print_action 2 '重试刚才的配置'; fi
-        if [ "$_runtime" = 1 ] && [ -n "$_path" ]; then _menu_print_action 3 '启用受控续期并应用 ACME 证书'; fi
-        _menu_print_back
-        prompt '选择证书操作: ' _choice || return 0
-        case "${_choice}" in
-            0) return 0 ;;
-            1) _cert_read_draft "${_module}" || continue ;;
-            2) [ -n "${_cert_draft}" ] || { log_error '没有待重试的配置'; continue; } ;;
-            3) [ "$_runtime" = 1 ] && [ -n "$_path" ] || continue
-               _cert_hook_available || { log_error '请先在维护中更新脚本'; continue; }
-               _menu_confirm_interrupt '重新安装 ACME 证书并注册续期回调' || continue
-               _renew_certificate "$_domain" 1 || log_error '启用失败，请确认当前域名使用脚本管理的 ACME 证书'
-               continue ;;
-
-            *) log_error '无效证书操作'; continue ;;
-        esac
-        _domain=$(jq -r '.domain' <<< "${_cert_draft}")
-        while true; do
-            printf '  域名 %s · 来源 %s\n' "${_domain}" "${_cert_source}"
-            if [ "${_runtime}" -eq 1 ]; then
-                _affected=$(_cert_preview "${_module}" "${_domain}") || continue 2
-                if [ -n "${_affected}" ]; then
-                    printf '  可能受影响的已启用入站\n'
-                    for _id in ${_affected}; do printf '  · %s\n' "$(module_label "${_id}")"; done
-                    printf '  Xray 可能重新加载。若已停止，重启可能将它启动。\n'
-                fi
-            fi
-            prompt '确认提交证书配置？(y/N): ' _confirm || return 0
-            [ "${_confirm,,}" = y ] || continue 2
-            [ "${_runtime}" -eq 1 ] || break
-            _rc=0
-            _cert_submit_draft "${_module}" "${_affected}" || _rc=$?
-            case "${_rc}" in
-                0) break ;;
-                75) : ;;
-                *) _pause; continue 2 ;;
-            esac
-        done
-        if [ "${_runtime}" -ne 1 ]; then
-            st_set '.[$id] += $draft' --arg id "${_module}" --argjson draft "${_cert_draft}" || continue
-            # 交给外层工作台保存签发计划。
-            if [ "${_module}" = cforigin ]; then
-                _cert_issue_plan=("${_CFORIGIN_ISSUE[@]}")
-            else
-                _cert_issue_plan=("${_VLQUIC_ISSUE[@]}")
-            fi
-            _cert_plan_saved=1
-            log_ok '证书配置已写入部署计划'
-            return 0
-        fi
-        _cert_draft=''
-        _VLQUIC_ISSUE=(); _CFORIGIN_ISSUE=()
-    done
-}
-
-module_cforigin_update_edge_port() {
-    local _edge _ep
-    _edge=$(st_get '.cforigin.edge_port')
-    prompt "新 Edge 入口端口（Cloudflare 支持端口，回车保持 ${_edge}）: " _ep || return 1
-    [ -n "${_ep:-}" ] || return 0
-    val_port "${_ep}" >/dev/null && _edge_single_port_valid cforigin "${_ep}" || return 1
-    _module_update_state_transaction "更新 Edge 入口端口" _module_save_state_field \
-        '.cforigin.edge_port = ($p|tonumber)' --arg p "${_ep}" || return 1
-    log_ok "Edge 入口端口已更新: ${_ep}"; config_print_nodes cforigin; cforigin_print_cloudflare_hint
-}
-
-_module_save_state_field() {
-    st_set "$@" && st_persist
-}
-
 module_cforigin_toggle_edge_h3() {
     _module_update_state_transaction "切换 CF Origin Edge H3" _module_cforigin_toggle_edge_h3_inner
 }
@@ -6350,7 +5955,6 @@ _module_cforigin_toggle_edge_h3_inner() {
     config_print_nodes cforigin; cforigin_print_cloudflare_hint
 }
 
-# ==============================================================================
 # ACME certificate automation for VLESS-XHTTP-H3
 # ==============================================================================
 acme_install() {
@@ -6376,6 +5980,7 @@ acme_update_account_email() {
     "${HOME}/.acme.sh/acme.sh" --update-account --accountemail "${_email}" >/dev/null 2>&1 || true
     if [ -f "${_account_conf}" ]; then
         local _tmp
+        _ensure_tmp_dir || return 0
         _tmp=$(tmp_file "acme_account_XXXXXX") || return 0
         grep -v '^ACCOUNT_EMAIL=' "${_account_conf}" > "${_tmp}" 2>/dev/null || true
         printf "ACCOUNT_EMAIL='%s'\n" "${_email}" >> "${_tmp}"
@@ -6479,7 +6084,7 @@ acme_cf_find_zone() {
 
     _name="${_domain}"
     while [ -n "${_name:-}" ] && [ "${_name#*.}" != "${_name}" ]; do
-        _resp=$(curl -fsS -H "Authorization: Bearer ${_token}" \
+        _resp=$(curl -fsS -H @- <<< "Authorization: Bearer ${_token}" \
             --get "https://api.cloudflare.com/client/v4/zones" \
             --data-urlencode "name=${_name}" \
             --data-urlencode "status=active" \
@@ -6723,6 +6328,8 @@ acme_issue_http01_to_state() {
     acme_install_cert_to_state "${_prefix}" "${_domain}" "http01"
 }
 
+# Protocol-specific certificate setup and readiness
+# ==============================================================================
 _cert_prompt_email() {
     local _email_input
     while prompt "$1（0 返回）: " _email_input; do
@@ -6845,9 +6452,8 @@ _tls_cert_config() {
 cforigin_config_cert() { _tls_cert_config cforigin; }
 
 _cforigin_check_ready() {
-    case "$(st_get '.cforigin.protocol')" in ws|httpupgrade|xhttp) : ;; *) log_error "CF Origin 协议非法"; return 1 ;; esac
+    case "$(st_get '.cforigin.protocol')" in ws|xhttp) : ;; *) log_error "CF Origin 协议非法"; return 1 ;; esac
     val_path "$(st_get '.cforigin.path')" >/dev/null || return 1
-    cf_edge_port_valid "$(st_get '.cforigin.edge_port')" || return 1
     val_port "$(port_of cforigin)" >/dev/null || return 1
     val_listen_addr "$(st_get '.cforigin.listen')" >/dev/null || return 1
     local _domain
@@ -6918,6 +6524,259 @@ _vlquic_apply_cert() {
 }
 
 # ==============================================================================
+# Certificate draft, apply and runtime management
+# ==============================================================================
+module_vlquic_update_cert() { _module_update_certificate vlquic; }
+
+_cert_runtime_fingerprint() {
+    local _module="$1" _field _file _tls
+    if [ "$_module" = cforigin ]; then
+        _tls=$(st_get '.cforigin.origin_tls') || return 1
+        [ "$_tls" = true ] || return 0
+    fi
+    st_get '.[$id].domain' --arg id "${_module}" || return 1
+    for _field in cert key; do
+        _file=$(st_get '.[$id][$field]' --arg id "${_module}" --arg field "${_field}") || return 1
+        printf '%q\n' "${_file}"
+        if [ -f "${_file}" ]; then
+            sha256sum < "${_file}" || { log_error "${_module} 证书或私钥内容无法读取"; return 1; }
+        else
+            printf 'missing\n'
+        fi
+    done
+}
+
+_cert_resolve_path() {
+    local _rest="$1" _resolved='' _part _link _hops=0
+    [[ "${_rest}" = /* ]] || _rest="${PWD}/${_rest}"
+    # Resolve symlinks even if issuance will create some of the directories.
+    while [ -n "${_rest}" ]; do
+        _part=${_rest%%/*}
+        if [[ "${_rest}" = */* ]]; then _rest=${_rest#*/}; else _rest=''; fi
+        case "${_part}" in
+            ''|.) continue ;;
+            ..) _resolved=${_resolved%/*}; continue ;;
+        esac
+        if [ -L "${_resolved}/${_part}" ]; then
+            _hops=$((_hops + 1))
+            [ "${_hops}" -le 40 ] || return 1
+            _link=$(readlink -- "${_resolved}/${_part}" && printf '.') || return 1
+            _link=${_link%$'\n.'}
+            if [[ "${_link}" = /* ]]; then _resolved=''; fi
+            _rest="${_link}/${_rest}"
+        else
+            _resolved+="/${_part}"
+        fi
+    done
+    printf '%s\n' "${_resolved:-/}"
+}
+
+_cert_affected_inbounds() {
+    local _target="$1" _enabled_only="$2" _id _field _file _canonical _dest _canonical_dest
+    for _id in vlquic cforigin; do
+        if [ "${_enabled_only}" -eq 1 ] && [ "$(st_get '.[$id].enabled' --arg id "${_id}")" != true ]; then
+            continue
+        fi
+        if [ "${_id}" = "${_target}" ]; then
+            printf '%s\n' "${_id}"
+            continue
+        fi
+        [ "${#_cert_artifacts[@]}" -gt 0 ] || continue
+        if [ "${_id}" = cforigin ] && [ "$(st_get '.cforigin.origin_tls')" != true ]; then continue; fi
+        for _field in cert key; do
+            _file=$(st_get '.[$id][$field]' --arg id "${_id}" --arg field "${_field}") || return 1
+            [ -n "${_file}" ] || continue
+            _canonical=$(_cert_resolve_path "${_file}") || _canonical="${_file}"
+            for _dest in "${_cert_artifacts[@]}"; do
+                _canonical_dest=$(_cert_resolve_path "${_dest}") || _canonical_dest="${_dest}"
+                if [[ "${_canonical}" = "${_canonical_dest}" || "${_file}" -ef "${_dest}" ]]; then
+                    printf '%s\n' "${_id}"
+                    continue 3
+                fi
+            done
+        done
+    done
+    return 0
+}
+
+_cert_write_paths() {
+    _cert_artifacts=()
+    if [ "${_cert_target}" = cforigin ]; then
+        [ "${#_CFORIGIN_ISSUE[@]}" -gt 0 ] || return 0
+    else
+        [ "${#_VLQUIC_ISSUE[@]}" -gt 0 ] || return 0
+    fi
+    _cert_artifacts=("${_CERT_DIR}/${_cert_domain}/fullchain.pem" "${_CERT_DIR}/${_cert_domain}/privkey.pem")
+}
+
+_cert_check_destination() {
+    local _dest="$1" _path _links
+    if [ -L "${_dest}" ] || { [ -e "${_dest}" ] && [ ! -f "${_dest}" ]; }; then
+        log_error '签发目的地必须是普通文件，无法安全覆盖此路径'
+        return 1
+    fi
+    [ -e "${_dest}" ] || return 0
+    _links=$(stat -c '%h' -- "${_dest}") || return 1
+    [ "${_links}" -eq 1 ] || { log_error '签发目的地有硬链接，无法安全回滚'; return 1; }
+    _path=$(_cert_resolve_path "${_dest}") || return 1
+    # mountinfo escapes whitespace and backslashes in mount point paths.
+    _path=${_path//\\/\\134}
+    _path=${_path// /\\040}
+    _path=${_path//$'\t'/\\011}
+    _path=${_path//$'\n'/\\012}
+    if ! X2G_CERT_MOUNT_PATH="${_path}" awk '$5 == ENVIRON["X2G_CERT_MOUNT_PATH"] { found=1 } END { exit found }' /proc/self/mountinfo; then
+        log_error '无法确认签发目的地可安全恢复，请使用普通文件路径'
+        return 1
+    fi
+}
+
+_cert_check_impact() {
+    local _id _dest _enabled _saved_refs _draft_refs
+    if [ -n "${_cert_domain:-}" ] && [ "$(st_get '.web.domain')" = "$_cert_domain" ]; then
+        log_error "此域名已用于托管网站，请选择独立域名"; return 1
+    fi
+    _cert_affected=$(_cert_affected_inbounds "${_cert_target}" 0) || return 1
+    if [ "${_cert_approved}" != '*' ]; then
+        for _id in ${_cert_affected}; do
+            _enabled=$(st_get '.[$id].enabled' --arg id "${_id}")
+            if [ "${_enabled}" = true ] && [[ $'\n'${_cert_approved}$'\n' != *$'\n'"${_id}"$'\n'* ]]; then
+                log_warn '可能受影响的入站已增加，请重新确认'
+                return 75
+            fi
+        done
+    fi
+    if [ "$(jq -r '.acme_method' <<< "${_cert_draft}")" = manual_existing ]; then
+        _saved_refs=$(jq -c '.cforigin | {cert, key}' <<< "${_G_STATE}") || return 1
+        _draft_refs=$(jq -c '{cert, key}' <<< "${_cert_draft}") || return 1
+        if [ "${_saved_refs}" != "${_draft_refs}" ]; then
+            if [ "${_cert_approved}" = '*' ]; then
+                log_error '已配置的证书文件由其他会话更新，请重新选择证书来源'
+                return 1
+            fi
+            _cert_draft=$(jq -c --argjson refs "${_saved_refs}" '. + $refs' <<< "${_cert_draft}") || return 1
+            log_warn '已配置的证书文件由其他会话更新，请确认沿用最新保存的文件'
+            return 75
+        fi
+    fi
+    for _dest in "${_cert_artifacts[@]}"; do
+        # ACME may follow links or truncate a shared inode. The file snapshot
+        # can restore a managed path, but cannot undo writes through these aliases.
+        _cert_check_destination "${_dest}" || return 1
+    done
+}
+
+_cert_apply_draft() {
+    local _id _enabled _after _reload=''
+    local -a _issue=()
+    local -A _before=()
+    for _id in ${_cert_affected}; do
+        _before["${_id}"]=$(_cert_runtime_fingerprint "${_id}") || return 1
+    done
+    _enabled=$(st_get '.[$id].enabled' --arg id "${_cert_target}") || return 1
+    st_set '.[$id] += $draft' --arg id "${_cert_target}" --argjson draft "${_cert_draft}" || return 1
+    if [ "${_cert_target}" = cforigin ]; then
+        _issue=("${_CFORIGIN_ISSUE[@]}")
+    else
+        _issue=("${_VLQUIC_ISSUE[@]}")
+        _vlquic_check_ready plan || return 1
+    fi
+    if [ "${#_issue[@]}" -gt 0 ]; then
+        _cert_stage='签发证书'
+        "${_issue[@]}" || return 1
+    fi
+    _cert_stage='校验证书'
+    if [ "${_cert_target}" = vlquic ]; then
+        _vlquic_check_ready || return 1
+    elif [ "${_enabled}" = true ]; then
+        _cforigin_check_ready || return 1
+    else
+        _cforigin_check_origin_tls "${_cert_domain}" || return 1
+    fi
+    for _id in ${_cert_affected}; do
+        _after=$(_cert_runtime_fingerprint "${_id}") || return 1
+        [ "${_after}" != "${_before[${_id}]}" ] || continue
+        if [ "${_id}" != "${_cert_target}" ]; then
+            if [ "${_id}" = vlquic ]; then
+                _vlquic_check_ready || return 1
+            else
+                _cforigin_check_origin_tls "$(st_get '.cforigin.domain')" || return 1
+            fi
+        fi
+        if [ "$(st_get '.[$id].enabled' --arg id "${_id}")" = true ]; then _reload=force; fi
+    done
+    if [ "${_enabled}" = true ] || [ -n "${_reload}" ]; then
+        _cert_stage='验证并重新加载 Xray'
+        config_apply tls "${_reload}" || return 1
+    fi
+    if [ "${_cert_target}" = vlquic ] && [ "${_enabled}" = true ]; then
+        _cert_stage='保存配置及防火墙'
+        _commit_state_and_firewall
+    else
+        _cert_stage='保存配置'
+        st_persist || { log_error 'state.json 写入失败'; return 1; }
+    fi
+}
+
+module_cforigin_update_cert() { _module_update_certificate cforigin; }
+
+_cert_read_draft() {
+    local _G_STATE="${_G_STATE}"
+    "$1_config_cert" || return 1
+    _cert_draft=$(jq -c --arg id "$1" '.[$id] | {domain, cert, key, acme_method} +
+        if $id == "cforigin" then {origin_tls} else {} end' <<< "${_G_STATE}")
+}
+
+_cert_preview() {
+    local _cert_target="$1" _cert_domain="$2"
+    local -a _cert_artifacts=()
+    _cert_write_paths
+    _cert_affected_inbounds "${_cert_target}" 1
+}
+
+_cert_submit_draft() {
+    local _cert_target="$1" _cert_approved="${2-*}" _cert_domain _cert_affected='' _rc=0
+    local _cert_stage='读取或保存证书配置' _cert_recovery='未应用变更'
+    local -a _cert_artifacts=()
+    _cert_domain=$(jq -er '.domain' <<< "${_cert_draft}") || return 1
+    _cert_write_paths
+    _transaction_run "更新 $(module_label "${_cert_target}") 证书" --check _cert_check_impact _cert_apply_draft || _rc=$?
+    case "${_rc}" in
+        75) return 75 ;;
+        0) log_ok "${_cert_domain} 的证书配置已更新" ;;
+        *) log_error "证书更新失败（${_cert_stage}）：${_cert_recovery}"; return 1 ;;
+    esac
+}
+
+_module_update_certificate() {
+    local _cert_draft
+    local -a _VLQUIC_ISSUE=() _CFORIGIN_ISSUE=()
+    _cert_read_draft "$1" && _cert_submit_draft "$1"
+}
+
+_cert_schedule_status() {
+    local _tool _jobs _acme="${HOME}/.acme.sh/acme.sh"
+    case "$1" in
+        http01|dns_cf_token|dns_cf_key) ;;
+        *) printf '  手动证书 · 由用户管理续期\n'; return 0 ;;
+    esac
+    if [ ! -x "$_acme" ]; then
+        printf '  自动续期未确认 · acme.sh 不可用\n'
+        return 0
+    fi
+    for _tool in crontab fcrontab; do
+        _jobs=$("$_tool" -l 2>/dev/null) || continue
+        if awk -v acme="$_acme" '
+            /^[[:space:]]*#/ {next}
+            { i = ($1 ~ /^@/ ? 2 : 6); gsub(/[\042\047]/,"",$i)
+              if ($i == acme && $(i+1) == "--cron") found=1 }
+            END {exit !found}' <<< "$_jobs"; then
+            printf '  已发现 acme.sh 续期任务 · 执行结果未确认\n'
+            return 0
+        fi
+    done
+    printf '  自动续期未确认 · 未检测到可读的 acme.sh 定时任务\n'
+}
+
 # Argo tunnel integration
 # ==============================================================================
 # 核心设计：
@@ -6965,62 +6824,18 @@ _argo_gen_yml_token() {
     log_ok "token 模式已配置：token 保存于 ${_ARGO_ENV_FILE}；请在 Cloudflare Zero Trust 远端将 Public Hostname 服务指向 http://localhost:${_port}"
 }
 
-argo_apply_fixed_tunnel() {
-    log_info "固定隧道 — 协议: $(st_get '.argo.protocol')  回源端口: $(port_of argo)"
-    local _domain _auth
-    prompt "请输入 Argo 域名: " _domain || return 1
-    case "${_domain:-}" in ''|*' '*|*'/'*|*$'\t'*)
-        log_error "域名格式不合法"; return 1;; esac
-    printf '%s' "${_domain}" | grep -qE '^[a-zA-Z0-9]([a-zA-Z0-9._-]*[a-zA-Z0-9])?$' \
-        || { log_error "域名格式不合法"; return 1; }
-
-    prompt_secret "请输入 Argo 密钥 (token 或 JSON 内容): " _auth || return 1
-    [ -z "${_auth:-}" ] && { log_error "密钥不能为空"; return 1; }
-
-    if printf '%s' "${_auth}" | grep -q "TunnelSecret"; then
-        printf '%s' "${_auth}" | jq . >/dev/null 2>&1 \
-            || { log_error "JSON 凭证格式不合法"; return 1; }
-        local _tid
-        _tid=$(printf '%s' "${_auth}" | jq -r '
-            if (.TunnelID? // "") != "" then .TunnelID
-            elif (.AccountTag? // "") != "" then .AccountTag
-            else empty end' 2>/dev/null)
-        [ -z "${_tid:-}" ] && { log_error "无法提取 TunnelID/AccountTag"; return 1; }
-        case "${_tid}" in *$'\n'*|*'"'*|*"'"*|*':'*)
-            log_error "TunnelID 含非法字符"; return 1;; esac
-        local _cred="${WORK_DIR}/tunnel.json"
-        atomic_write_secret "${_cred}" "${_auth}" || { log_error "凭证写入失败"; return 1; }
-        # 凭证文件含敏感字段，严格限制权限
-        chmod 600 "${_cred}" 2>/dev/null || true
-        _argo_gen_yml_cred "${_domain}" "${_tid}" "${_cred}" || return 1
-        st_set '.argo.token = null | .argo.domain = $d | .argo.mode = "fixed"' \
-            --arg d "${_domain}" || return 1
-    elif printf '%s' "${_auth}" | grep -qE '^[A-Za-z0-9=_-]{120,250}$'; then
-        st_set '.argo.token = $t | .argo.domain = $d | .argo.mode = "fixed"' \
-            --arg t "${_auth}" --arg d "${_domain}" || return 1
-        rm -f "${WORK_DIR}/tunnel.json" 2>/dev/null || true
-        _argo_gen_yml_token "${_domain}" "${_auth}" || return 1
-    else
-        log_error "密钥格式无法识别"
-        return 1
-    fi
-
-    _argo_temporary || _svc_write_argo_env || return 1
-    svc_apply_tunnel || return 1
-    svc_reload_daemon || return 1
-    svc_exec_mut enable "${_SVC_TUNNEL}" 2>/dev/null || true
-    config_apply  || return 1
-    st_persist    || { log_error "state.json 写入失败"; return 1; }
-    # tunnel restart 通过服务互斥接口执行
-    svc_exec_mut restart "${_SVC_TUNNEL}" || { log_error "tunnel 重启失败"; return 1; }
-    log_ok "固定隧道已配置 (domain=${_domain})"
-    argo_check_health || true
+_argo_publish_local_origin() {
+    local _domain=$1 _cred=$2 _tid
+    jq . < "${_cred}" >/dev/null 2>&1 || { log_error "tunnel.json 格式不合法"; return 1; }
+    _tid=$(jq -r 'if (.TunnelID? // "") != "" then .TunnelID elif (.AccountTag? // "") != "" then .AccountTag else empty end' "${_cred}" 2>/dev/null)
+    [ -n "${_tid:-}" ] || { log_error "tunnel.json 缺少 TunnelID/AccountTag"; return 1; }
+    case "${_tid}" in *$'\n'*|*'"'*|*"'"*|*':'*) log_error "TunnelID 含非法字符"; return 1;; esac
+    _argo_gen_yml_cred "${_domain}" "${_tid}" "${_cred}" || return 1
 }
-
 
 _argo_prepare_fixed_tunnel_from_state() {
     if _argo_temporary; then _argo_quick_log_safe; return; fi
-    local _domain _token _cred _tid _cred_b64
+    local _domain _token _cred _cred_b64
     _domain=$(st_get '.argo.domain')
     case "${_domain:-}" in ''|null|*' '*|*'/'*|*$'\t'*)
         log_error "Argo 域名未配置或格式不合法"
@@ -7047,11 +6862,7 @@ _argo_prepare_fixed_tunnel_from_state() {
     fi
 
     if [ -f "${_cred}" ]; then
-        jq . < "${_cred}" >/dev/null 2>&1 || { log_error "tunnel.json 格式不合法"; return 1; }
-        _tid=$(jq -r 'if (.TunnelID? // "") != "" then .TunnelID elif (.AccountTag? // "") != "" then .AccountTag else empty end' "${_cred}" 2>/dev/null)
-        [ -n "${_tid:-}" ] || { log_error "tunnel.json 缺少 TunnelID/AccountTag"; return 1; }
-        case "${_tid}" in *$'\n'*|*'"'*|*"'"*|*':'*) log_error "TunnelID 含非法字符"; return 1;; esac
-        _argo_gen_yml_cred "${_domain}" "${_tid}" "${_cred}" || return 1
+        _argo_publish_local_origin "$_domain" "$_cred" || return 1
         st_set '.argo.token = null | .argo.mode = "fixed"' || return 1
     else
         log_error "Argo token 或 JSON 凭证缺失"
@@ -7162,12 +6973,205 @@ _module_argo_update_port_inner() {
 }
 
 # ==============================================================================
-# Downloads and verification
+
+_argo_read_transport() {
+    local _current="$1" _output="$2" _option _transport
+    echo ""
+    printf "  ${C_GRN}1.${C_RST} WS
+"
+    printf "  ${C_GRN}2.${C_RST} XHTTP
+"
+    prompt "协议 (回车维持 ${_current}): " _option || return 1
+    case "${_option:-}" in
+        '') _transport="${_current}" ;;
+        1) _transport=ws ;;
+        2)
+            if [ "$(st_get '.argo.auth_protocol')" = trojan ]; then
+                log_error "当前入站认证为 Trojan，仅支持 WS；请先将入站认证改回 VLESS"
+                return 1
+            fi
+            _transport=xhttp ;;
+        *) log_error "无效选项，请按提示输入"; return 1 ;;
+    esac
+    printf -v "${_output}" '%s' "${_transport}"
+}
+
+_module_argo_update_protocol_impl() {
+    local _old _new
+    [ "$(st_get '.argo.enabled')" = true ] || { log_warn "请先选项 1 启用 Argo"; return 1; }
+    _old=$(st_get '.argo.protocol')
+    _argo_read_transport "${_old}" _new || return 1
+    if [ "${_new}" = "${_old}" ]; then
+        _argo_update_changed=0
+        return 0
+    fi
+    st_set '.argo.protocol = $v' --arg v "${_new}" || return 1
+    argo_apply_fixed_tunnel_from_state || return 1
+    config_print_nodes argo || true
+}
+
+_module_argo_update_auth_protocol_impl() {
+    _argo_update_credential install_plan_argo_update_auth_protocol
+}
+
+_argo_update_credential() {
+    local _before="${_G_STATE}"
+    [ "$(st_get '.argo.enabled')" = true ] || { log_warn "请先启用 Argo"; return 1; }
+    "$@" || return 1
+    if [ "${_G_STATE}" = "${_before}" ]; then
+        _argo_update_changed=0
+        return 0
+    fi
+    argo_apply_fixed_tunnel_from_state || return 1
+    config_print_nodes argo || true
+}
+
+_module_argo_update_trojan_password_impl() {
+    _argo_update_credential install_plan_argo_update_trojan_password
+}
+
+_argo_version() {
+    [ -f "$1" ] && [ -x "$1" ] || return 1
+    "$1" --version 2>/dev/null | awk 'NR==1 && $1=="cloudflared" && $2=="version" && $3~/^[0-9]+\.[0-9]+\.[0-9]+$/ {print $3; ok=1} END {exit !ok}'
+}
+
+_argo_sync_apply() {
+    local _src _temp _version
+    if [ "${1:-}" = official ]; then
+        platform_detect_arch || return 1
+        _src=""
+    else
+        _src=$(type -P cloudflared) && _version=$(_argo_version "$_src") || return 1
+    fi
+    [ "$_TXN_PRE_TUNNEL_ACTIVE" != 2 ] && [ ! -L "$ARGO_BIN" ] || return 1
+    if [ "$_TXN_PRE_TUNNEL_ACTIVE" = 1 ]; then _uninstall_service_is_managed "$_SVC_TUNNEL" || return 1; fi
+    if [ -z "$_src" ]; then
+        local _rc=0
+        _alpine_download_cloudflared update || _rc=$?
+        [ "$_rc" != 3 ] || return 0
+        [ "$_rc" = 0 ] || return 1
+    else
+        if [ -x "$ARGO_BIN" ] && cmp -s "$_src" "$ARGO_BIN"; then return 0; fi
+        _transaction_snapshot_argo_binary || return 1
+        _temp=$(mktemp "$WORK_DIR/.argo.XXXXXX") || return 1
+        cp -- "$_src" "$_temp" && chmod 755 "$_temp" && cmp -s "$_src" "$_temp" &&
+            [ "$(_argo_version "$_temp")" = "$_version" ] && mv -fT -- "$_temp" "$ARGO_BIN" || {
+            rm -f -- "$_temp"; return 1
+        }
+    fi
+    if [ "$_TXN_PRE_TUNNEL_ACTIVE" = 1 ]; then _argo_activate_tunnel restart; fi
+}
+
+# Cloudflared downloads and verification
+# ==============================================================================
+_alpine_download_cloudflared() {
+    local _asset="cloudflared-linux-$_G_ARCH_CF" _release _tag _digest _tmp _actual
+    command -v sha256sum >/dev/null || { log_error '缺少 sha256sum，无法校验 cloudflared'; return 1; }
+    log_step "正在获取 Cloudflare 官方稳定版 $_asset ..."
+    _release=$(curl -q -fsSL --proto '=https' --connect-timeout 10 --max-time 30 \
+        https://api.github.com/repos/cloudflare/cloudflared/releases/latest |
+        jq -er --arg asset "$_asset" 'select(.draft==false and .prerelease==false) |
+            [.tag_name, (.assets[] | select(.name==$asset) | .digest)] | @tsv') || {
+        log_error '无法获取 cloudflared 官方发布信息，请检查 GitHub 访问或预装 cloudflared'; return 1
+    }
+    read -r _tag _digest <<< "$_release"
+    if [[ ! $_tag =~ ^[0-9]+\.[0-9]+\.[0-9]+$ || ! $_digest =~ ^sha256:[a-f0-9]{64}$ ]]; then
+        log_error "官方发布缺少可验证的 $_asset，请预装 cloudflared 或关闭 Argo"; return 1
+    fi
+    if [ "${1:-}" = update ]; then
+        _actual=$(sha256sum "$ARGO_BIN") || return 1
+        if [ "${_actual%% *}" = "${_digest#sha256:}" ]; then
+            log_info "cloudflared 已是官方版本 $_tag"; return 3
+        fi
+        _transaction_snapshot_argo_binary || return 1
+    fi
+    (
+        _tmp=$(mktemp "$WORK_DIR/.cloudflared.XXXXXX") || return 1
+        trap 'rm -f -- "$_tmp"' EXIT
+        curl -q -fsSL --proto '=https' --connect-timeout 15 --max-time 120 -o "$_tmp" \
+            "https://github.com/cloudflare/cloudflared/releases/download/$_tag/$_asset" || {
+            log_error 'cloudflared 下载失败，请检查 GitHub 访问后重试'; return 1
+        }
+        _actual=$(sha256sum "$_tmp") || return 1
+        if [ "${_actual%% *}" != "${_digest#sha256:}" ]; then
+            log_error 'cloudflared SHA256 校验失败'; return 1
+        fi
+        chmod 755 "$_tmp" && [ "$(_argo_version "$_tmp")" = "$_tag" ] || {
+            log_error 'cloudflared 无法运行或版本不匹配'; return 1
+        }
+        mv -fT -- "$_tmp" "$ARGO_BIN" || return 1
+        log_ok "已安装 cloudflared $_tag 到 $ARGO_BIN"
+    )
+}
+
+download_cloudflared() {
+    platform_detect_arch
+    if [ -f "${ARGO_BIN}" ] && [ -x "${ARGO_BIN}" ]; then
+        log_info "cloudflared 已存在，跳过下载"; return 0
+    fi
+    local _existing_cf; _existing_cf=$(command -v cloudflared 2>/dev/null || true)
+    if [ -n "${_existing_cf:-}" ]; then
+        cp -f "${_existing_cf}" "${ARGO_BIN}" || { log_error "复制 cloudflared 到 ${ARGO_BIN} 失败"; return 1; }
+        chmod +x "${ARGO_BIN}"
+        "${ARGO_BIN}" --version >/dev/null 2>&1 || { log_error "cloudflared --version 验证失败"; return 1; }
+        log_ok "使用系统已安装的 cloudflared: ${_existing_cf}"
+        return 0
+    fi
+    if is_standalone || command -v apk >/dev/null 2>&1; then
+        platform_pkg_require curl || return 1
+        _alpine_download_cloudflared
+        return $?
+    fi
+    rm -f "${ARGO_BIN}" 2>/dev/null || true
+
+    # 官方最佳实践优先：使用 Cloudflare 软件仓库/系统包管理器安装 cloudflared，避免脚本自管裸二进制校验链。
+    log_step "通过系统包管理器安装 cloudflared..."
+    if command -v apt-get >/dev/null 2>&1; then
+        platform_pkg_require curl curl || return 1
+        mkdir -p /usr/share/keyrings
+        curl -fsSL https://pkg.cloudflare.com/cloudflare-main.gpg \
+            -o /usr/share/keyrings/cloudflare-main.gpg \
+            || { log_error "Cloudflare GPG key 下载失败"; return 1; }
+        printf 'deb [signed-by=/usr/share/keyrings/cloudflare-main.gpg] https://pkg.cloudflare.com/cloudflared any main\n' \
+            > /etc/apt/sources.list.d/cloudflared.list
+        DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null 2>&1 \
+            || { log_error "cloudflared 官方仓库 apt update 失败"; return 1; }
+        DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends cloudflared >/dev/null 2>&1 \
+            || { log_error "cloudflared 包安装失败"; return 1; }
+    elif command -v dnf >/dev/null 2>&1 || command -v yum >/dev/null 2>&1; then
+        local _pm; command -v dnf >/dev/null 2>&1 && _pm="dnf" || _pm="yum"
+        cat > /etc/yum.repos.d/cloudflared.repo <<'EOF'
+[cloudflared]
+name=cloudflared
+baseurl=https://pkg.cloudflare.com/cloudflared/rpm
+enabled=1
+gpgcheck=1
+gpgkey=https://pkg.cloudflare.com/cloudflare-main.gpg
+EOF
+        local -a _opts=()
+        if [ "$_pm" = dnf ]; then _opts+=(--setopt=install_weak_deps=False); fi
+        "${_pm}" install -y "${_opts[@]}" cloudflared >/dev/null 2>&1 \
+            || { log_error "cloudflared 包安装失败"; return 1; }
+    else
+        log_error "当前系统无 Cloudflare 官方包仓库自动安装路径；请先按 Cloudflare 官方文档安装 cloudflared 后重试，或先在菜单中关闭 Argo"
+        return 1
+    fi
+
+    local _cf_bin; _cf_bin=$(command -v cloudflared 2>/dev/null || true)
+    [ -n "${_cf_bin:-}" ] || { log_error "cloudflared 安装后不可用"; return 1; }
+    cp -f "${_cf_bin}" "${ARGO_BIN}" || { log_error "复制 cloudflared 到 ${ARGO_BIN} 失败"; return 1; }
+    chmod +x "${ARGO_BIN}"
+    "${ARGO_BIN}" --version >/dev/null 2>&1 || { log_error "cloudflared --version 验证失败"; return 1; }
+    log_ok "cloudflared 已通过官方包仓库安装"
+}
+
+# Xray core upgrade workflow and rollback orchestration
 # ==============================================================================
 _xray_health_check() {
     local _bin="${1:-${XRAY_BIN}}"
     [ -f "${_bin}" ] && [ -x "${_bin}" ] || return 1
     "${_bin}" version >/dev/null 2>&1 || return 1
+    _ensure_tmp_dir || return 1
     local _tc; _tc=$(tmp_file "xray_hc_XXXXXX.json") || return 1
     printf '{"log":{"loglevel":"none"},"inbounds":[],"outbounds":[{"protocol":"freedom"}]}\n' \
         > "${_tc}"
@@ -7518,7 +7522,7 @@ module_xray_upgrade() {
     fi
     prompt "确认安装目标内核？运行中的 Xray 将短暂重启 (y/N): " _answer || return 1
     [[ "${_answer:-}" == [yY] ]] || return 0
-    _ensure_tmp_dir
+    _ensure_tmp_dir || return 1
     platform_pkg_require unzip || return 1
     _control=$(mktemp -d "${_G_TMP_DIR}/core-handoff.XXXXXX") || return 1
     _hup_trap=$(trap -p HUP)
@@ -7540,156 +7544,7 @@ module_xray_upgrade() {
     return "${_rc}"
 }
 
-_argo_version() {
-    [ -f "$1" ] && [ -x "$1" ] || return 1
-    "$1" --version 2>/dev/null | awk 'NR==1 && $1=="cloudflared" && $2=="version" && $3~/^[0-9]+\.[0-9]+\.[0-9]+$/ {print $3; ok=1} END {exit !ok}'
-}
-
-_argo_sync_apply() {
-    local _src _temp _version
-    if [ "${1:-}" = official ]; then
-        platform_detect_arch || return 1
-        _src=""
-    else
-        _src=$(type -P cloudflared) && _version=$(_argo_version "$_src") || return 1
-    fi
-    [ "$_TXN_PRE_TUNNEL_ACTIVE" != 2 ] && [ ! -L "$ARGO_BIN" ] || return 1
-    if [ "$_TXN_PRE_TUNNEL_ACTIVE" = 1 ]; then _uninstall_service_is_managed "$_SVC_TUNNEL" || return 1; fi
-    if [ -z "$_src" ]; then
-        local _rc=0
-        _alpine_download_cloudflared update || _rc=$?
-        [ "$_rc" != 3 ] || return 0
-        [ "$_rc" = 0 ] || return 1
-    else
-        if [ -x "$ARGO_BIN" ] && cmp -s "$_src" "$ARGO_BIN"; then return 0; fi
-        _transaction_snapshot_argo_binary || return 1
-        _temp=$(mktemp "$WORK_DIR/.argo.XXXXXX") || return 1
-        cp -- "$_src" "$_temp" && chmod 755 "$_temp" && cmp -s "$_src" "$_temp" &&
-            [ "$(_argo_version "$_temp")" = "$_version" ] && mv -fT -- "$_temp" "$ARGO_BIN" || {
-            rm -f -- "$_temp"; return 1
-        }
-    fi
-    if [ "$_TXN_PRE_TUNNEL_ACTIVE" = 1 ]; then _argo_activate_tunnel restart; fi
-}
-
-_menu_argo_sync() {
-    local _system _copy
-    _system=$(_argo_version "$(type -P cloudflared)") || _system=不可用
-    _copy=$(_argo_version "$ARGO_BIN") || _copy=不可用
-    echo "cloudflared 系统版 $_system，托管副本 $_copy"
-    if [ "$_system" = 不可用 ]; then
-        command -v apk >/dev/null && [ -x "$ARGO_BIN" ] || return 1
-        _menu_confirm_interrupt '从 Cloudflare 官方更新 Alpine 托管副本' || return 0
-        platform_pkg_require curl || return 1
-        _transaction_run '更新 cloudflared' _argo_sync_apply official || return 1
-        return 0
-    fi
-    _menu_confirm_interrupt '同步系统 cloudflared 到托管副本' || return 0
-    _transaction_run '同步 cloudflared' _argo_sync_apply || { log_error '同步失败'; return 1; }
-    log_ok '已同步 cloudflared'
-}
-
-_alpine_download_cloudflared() {
-    local _asset="cloudflared-linux-$_G_ARCH_CF" _release _tag _digest _tmp _actual
-    command -v sha256sum >/dev/null || { log_error '缺少 sha256sum，无法校验 cloudflared'; return 1; }
-    log_step "正在获取 Cloudflare 官方稳定版 $_asset ..."
-    _release=$(curl -q -fsSL --proto '=https' --connect-timeout 10 --max-time 30 \
-        https://api.github.com/repos/cloudflare/cloudflared/releases/latest |
-        jq -er --arg asset "$_asset" 'select(.draft==false and .prerelease==false) |
-            [.tag_name, (.assets[] | select(.name==$asset) | .digest)] | @tsv') || {
-        log_error '无法获取 cloudflared 官方发布信息，请检查 GitHub 访问或预装 cloudflared'; return 1
-    }
-    read -r _tag _digest <<< "$_release"
-    if [[ ! $_tag =~ ^[0-9]+\.[0-9]+\.[0-9]+$ || ! $_digest =~ ^sha256:[a-f0-9]{64}$ ]]; then
-        log_error "官方发布缺少可验证的 $_asset，请预装 cloudflared 或关闭 Argo"; return 1
-    fi
-    if [ "${1:-}" = update ]; then
-        _actual=$(sha256sum "$ARGO_BIN") || return 1
-        if [ "${_actual%% *}" = "${_digest#sha256:}" ]; then
-            log_info "cloudflared 已是官方版本 $_tag"; return 3
-        fi
-        _transaction_snapshot_argo_binary || return 1
-    fi
-    (
-        _tmp=$(mktemp "$WORK_DIR/.cloudflared.XXXXXX") || return 1
-        trap 'rm -f -- "$_tmp"' EXIT
-        curl -q -fsSL --proto '=https' --connect-timeout 15 --max-time 120 -o "$_tmp" \
-            "https://github.com/cloudflare/cloudflared/releases/download/$_tag/$_asset" || {
-            log_error 'cloudflared 下载失败，请检查 GitHub 访问后重试'; return 1
-        }
-        _actual=$(sha256sum "$_tmp") || return 1
-        if [ "${_actual%% *}" != "${_digest#sha256:}" ]; then
-            log_error 'cloudflared SHA256 校验失败'; return 1
-        fi
-        chmod 755 "$_tmp" && [ "$(_argo_version "$_tmp")" = "$_tag" ] || {
-            log_error 'cloudflared 无法运行或版本不匹配'; return 1
-        }
-        mv -fT -- "$_tmp" "$ARGO_BIN" || return 1
-        log_ok "已安装 cloudflared $_tag 到 $ARGO_BIN"
-    )
-}
-
-download_cloudflared() {
-    platform_detect_arch
-    if [ -f "${ARGO_BIN}" ] && [ -x "${ARGO_BIN}" ]; then
-        log_info "cloudflared 已存在，跳过下载"; return 0
-    fi
-    local _existing_cf; _existing_cf=$(command -v cloudflared 2>/dev/null || true)
-    if [ -n "${_existing_cf:-}" ]; then
-        cp -f "${_existing_cf}" "${ARGO_BIN}" || { log_error "复制 cloudflared 到 ${ARGO_BIN} 失败"; return 1; }
-        chmod +x "${ARGO_BIN}"
-        "${ARGO_BIN}" --version >/dev/null 2>&1 || { log_error "cloudflared --version 验证失败"; return 1; }
-        log_ok "使用系统已安装的 cloudflared: ${_existing_cf}"
-        return 0
-    fi
-    if is_standalone || command -v apk >/dev/null 2>&1; then
-        platform_pkg_require curl || return 1
-        _alpine_download_cloudflared
-        return $?
-    fi
-    rm -f "${ARGO_BIN}" 2>/dev/null || true
-
-    # 官方最佳实践优先：使用 Cloudflare 软件仓库/系统包管理器安装 cloudflared，避免脚本自管裸二进制校验链。
-    log_step "通过系统包管理器安装 cloudflared..."
-    if command -v apt-get >/dev/null 2>&1; then
-        platform_pkg_require curl curl || return 1
-        mkdir -p /usr/share/keyrings
-        curl -fsSL https://pkg.cloudflare.com/cloudflare-main.gpg \
-            -o /usr/share/keyrings/cloudflare-main.gpg \
-            || { log_error "Cloudflare GPG key 下载失败"; return 1; }
-        printf 'deb [signed-by=/usr/share/keyrings/cloudflare-main.gpg] https://pkg.cloudflare.com/cloudflared any main\n' \
-            > /etc/apt/sources.list.d/cloudflared.list
-        DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null 2>&1 \
-            || { log_error "cloudflared 官方仓库 apt update 失败"; return 1; }
-        DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends cloudflared >/dev/null 2>&1 \
-            || { log_error "cloudflared 包安装失败"; return 1; }
-    elif command -v dnf >/dev/null 2>&1 || command -v yum >/dev/null 2>&1; then
-        local _pm; command -v dnf >/dev/null 2>&1 && _pm="dnf" || _pm="yum"
-        cat > /etc/yum.repos.d/cloudflared.repo <<'EOF'
-[cloudflared]
-name=cloudflared
-baseurl=https://pkg.cloudflare.com/cloudflared/rpm
-enabled=1
-gpgcheck=1
-gpgkey=https://pkg.cloudflare.com/cloudflare-main.gpg
-EOF
-        local -a _opts=()
-        if [ "$_pm" = dnf ]; then _opts+=(--setopt=install_weak_deps=False); fi
-        "${_pm}" install -y "${_opts[@]}" cloudflared >/dev/null 2>&1 \
-            || { log_error "cloudflared 包安装失败"; return 1; }
-    else
-        log_error "当前系统无 Cloudflare 官方包仓库自动安装路径；请先按 Cloudflare 官方文档安装 cloudflared 后重试，或先在菜单中关闭 Argo"
-        return 1
-    fi
-
-    local _cf_bin; _cf_bin=$(command -v cloudflared 2>/dev/null || true)
-    [ -n "${_cf_bin:-}" ] || { log_error "cloudflared 安装后不可用"; return 1; }
-    cp -f "${_cf_bin}" "${ARGO_BIN}" || { log_error "复制 cloudflared 到 ${ARGO_BIN} 失败"; return 1; }
-    chmod +x "${ARGO_BIN}"
-    "${ARGO_BIN}" --version >/dev/null 2>&1 || { log_error "cloudflared --version 验证失败"; return 1; }
-    log_ok "cloudflared 已通过官方包仓库安装"
-}
-
+# Managed Xray install, uninstall and ownership lifecycle
 # ==============================================================================
 # Install and uninstall
 # ==============================================================================
@@ -7733,6 +7588,7 @@ _install_check_port_conflicts() {
     while IFS= read -r _rule; do
         [ -n "${_rule:-}" ] || continue
         _port=${_rule%/*}; _proto=${_rule#*/}
+        _port_check_reserved "$_port" || return 1
         if [ "${_display}" = preview ]; then
             printf '    %s\n' "${_rule}"
         fi
@@ -7754,7 +7610,8 @@ EOF
 
 module_xray_install_core() {
     clear; log_title "══════════ 安装 Xray-2go ══════════"
-    mkdir -p "${WORK_DIR}" && chmod 750 "${WORK_DIR}"
+    [ ! -L "$WORK_DIR" ] && mkdir -p -m 750 "$WORK_DIR" &&
+        chmod u+rwx,g-w,o-rwx "$WORK_DIR" || return 1
     # 确保现有敏感文件权限正确
     [ -f "${STATE_FILE}" ]    && chmod 600 "${STATE_FILE}"    2>/dev/null || true
     [ -f "${_ARGO_ENV_FILE}" ] && chmod 600 "${_ARGO_ENV_FILE}" 2>/dev/null || true
@@ -7815,19 +7672,12 @@ module_xray_install_core() {
 
     st_persist || { log_error "state.json 写入失败"; return 1; }
     if is_openrc; then
-        lifecycle_apply_sysctl
         if [ ! -e "${_HOSTS_BAK}" ]; then
             _install_hosts_pending=1
-            lifecycle_apply_hosts_patch
+            lifecycle_apply_hosts_patch || { log_error 'localhost hosts 配置失败'; return 1; }
         fi
     fi
     return 0
-}
-
-shortcut_is_managed() {
-    local _target
-    _target=$(readlink -- "${SHORTCUT}") || return 1
-    [ "${_target}" = xray2go ] || [ "${_target}" = "${SELF_DEST}" ]
 }
 
 module_xray_uninstall() {
@@ -7835,7 +7685,10 @@ module_xray_uninstall() {
     case "${_a:-n}" in y|Y) :;; *) log_info "已取消"; return 0;; esac
     command -v flock >/dev/null 2>&1 || { log_error "卸载需要 flock，以保护并发操作"; return 1; }
     case "${_G_INIT_SYS}" in systemd|openrc|standalone) ;; *) platform_detect_init || return 1 ;; esac
-    with_lock _module_xray_uninstall_locked
+    with_lock _module_xray_uninstall_locked || return $?
+    # 锁内可能在子进程执行。只在确认卸载成功后结束调用方的旧菜单。
+    _uninstall_complete=1
+    log_info '本次会话已结束。如需重装，请重新运行原安装入口。'
 }
 
 _uninstall_certificate_domains() {
@@ -8051,9 +7904,9 @@ _module_xray_uninstall_locked() {
     local -a _managed_services=()
     mkdir -p "${WORK_DIR}" || return 1
     [ ! -f "${_UNINSTALL_PENDING}" ] || _resume=1
+    _domains=$(_uninstall_certificate_domains) || return 1
     _uninstall_write_pending || return 1
     log_step "卸载中..."
-    _domains=$(_uninstall_certificate_domains) || return 1
     for _s in "${_SVC_XRAY}" "${_SVC_TUNNEL}"; do
         _ownership=0
         _uninstall_service_is_managed "${_s}" "${_resume}" || _ownership=$?
@@ -8070,13 +7923,13 @@ _module_xray_uninstall_locked() {
     [ "${_service_failed}" -eq 0 ] || return 1
     for _s in "${_managed_services[@]}"; do
         if ! _svc_stop_and_disable "${_s}"; then
-            log_error "卸载未完成，请处理服务后再次执行 u"
+            log_error "卸载未完成，请处理服务后重新无参数启动脚本，选择 1 继续卸载"
             _service_failed=1
         fi
     done
     [ "${_service_failed}" -eq 0 ] || return 1
     if ! fw_force_cleanup; then
-        log_error "卸载未完成。请恢复防火墙后端后再次执行 u"
+        log_error "卸载未完成。请恢复防火墙后端后重新无参数启动脚本，选择 1 继续卸载"
         return 1
     fi
 
@@ -8123,6 +7976,14 @@ _module_xray_uninstall_locked() {
     log_ok "xray2go 卸载完成" || true
 }
 
+# Script installation handoff and managed shortcut updates
+# ==============================================================================
+shortcut_is_managed() {
+    local _target
+    _target=$(readlink -- "${SHORTCUT}") || return 1
+    [ "${_target}" = xray2go ] || [ "${_target}" = "${SELF_DEST}" ]
+}
+
 # XRAY2GO_UPDATE_HANDSHAKE=2
 # XRAY2GO_HOME_LAYOUT=1
 _script_candidate_compatible() {
@@ -8148,7 +8009,7 @@ _script_handoff_candidate_gate() {
     trap 'exit 129' HUP
     _xray_upgrade_task flock -x "${_gate_fd}" || _rc=$?
     exec {_gate_fd}>&-
-    trap - HUP
+    trap '_trap_int HUP' HUP
     [ "${_rc}" -eq 0 ] || { log_error "新版无法通过部署锁交接"; return "${_rc}"; }
     return 0
 }
@@ -8340,7 +8201,7 @@ _install_main_script() {
 module_config_update_shortcut() {
     platform_pkg_require curl || return 1
     local _rc=0 _control _launch_signal='' _stop_old_menu=0 _hup_trap _parent="${BASHPID}"
-    _ensure_tmp_dir
+    _ensure_tmp_dir || return 1
     _control=$(mktemp -d "${_G_TMP_DIR}/script-handoff.XXXXXX") || return 1
     _hup_trap=$(trap -p HUP)
     trap '_trap_int HUP' HUP
@@ -8372,6 +8233,7 @@ _module_config_save_uuid() {
 
 module_config_update_uuid() {
     [ -f "${CONFIG_FILE}" ] || { log_warn "请先安装 Xray-2go"; return 1; }
+    log_warn "更新 UUID 后，旧客户端需要重新导入节点。"
     local _v; prompt "新 UUID（回车自动生成）: " _v || return 1
     if [ -z "${_v:-}" ]; then
         _v=$(crypto_gen_uuid) || { log_error "UUID 生成失败"; return 1; }
@@ -8383,842 +8245,407 @@ module_config_update_uuid() {
     log_ok "UUID 已更新"; config_print_nodes
 }
 
+# Menu module actions and protocol updates
 # ==============================================================================
-# Interactive menus
-# ==============================================================================
-
-# ── 安装向导（历史兼容层已收敛到统一闭环工作台） ─────────────────────────────
-
-# ── 单文件模块注册表 / 管理子菜单辅助 ─────────────────────────────────────────
-
-# 集中维护模块 ID 与公共动作处理器；专用字段动作仍在 module_dispatch 中显式列出。
-
-declare -A _MODULE_LABELS=(
-    [argo]="Argo"
-    [ff]="FreeFlow"
-    [reality]="Reality"
-    [vltcp]="VLESS-TCP"
-    [vlquic]="VLESS-XHTTP-H3"
-    [cforigin]="CF Origin"
-    [socks]="SOCKS5"
-    [http]="HTTP 代理"
-    [ss2022]="Shadowsocks 2022"
-)
-# 通用动作按命名约定绑定；只有非标准名称或处理目标需要单独声明。
-declare -A _MODULE_MENU_FN=([ff]=unified_menu_freeflow) _MODULE_RESTART_TARGET=([argo]=argo)
-declare -A _MODULE_ENABLE_FN=() _MODULE_DISABLE_FN=() _MODULE_UNINSTALL_FN=()
-declare -A _MODULE_UPDATE_PORT_FN=() _MODULE_UPDATE_LISTEN_FN=()
-_module_register_actions() {
-    local _id
-    for _id in "${_BUILTIN_PLUGINS[@]}"; do
-        : "${_MODULE_MENU_FN[$_id]:=unified_menu_$_id}" "${_MODULE_RESTART_TARGET[$_id]:=xray}"
-        _MODULE_ENABLE_FN[$_id]="module_${_id}_enable"
-        _MODULE_DISABLE_FN[$_id]="module_${_id}_disable"
-        _MODULE_UNINSTALL_FN[$_id]="module_${_id}_uninstall"
-        _MODULE_UPDATE_PORT_FN[$_id]="module_${_id}_update_port"
-        if declare -F "module_${_id}_update_listen" >/dev/null; then
-            _MODULE_UPDATE_LISTEN_FN[$_id]="module_${_id}_update_listen"
-        fi
-    done
-}
-
-module_registry_has() {
-    local _id="${1:-}"
-    [ -n "${_id}" ] || return 1
-    [ -n "${_MODULE_LABELS[${_id}]-}" ]
-}
-
-module_label() {
-    local _id="${1:-unknown}" _label
-    _label="${_MODULE_LABELS[${_id}]-}"
-    [ -n "${_label}" ] && printf '%s' "${_label}" || printf '%s' "${_id}"
-}
-
-module_summary() {
-    local _mod="$1"
-    case "${_mod}" in
-        argo)
-            local _as _dom
-            _as=$(check_argo); _dom=$(st_get '.argo.domain')
-            if [ "$(st_get '.argo.enabled')" = "true" ]; then
-                [ -n "${_dom:-}" ] && [ "${_dom}" != "null" ] \
-                    && printf '%s' "${_as} [$(st_get '.argo.protocol'), ${_dom}, port=$(port_of argo)]" \
-                    || printf '%s' "${_as} [未配置域名]"
-            else
-                printf '未启用'
-            fi ;;
-        ff)
-            local _fp _fpa _ffhost
-            _fp=$(st_get '.ff.protocol'); _fpa=$(st_get '.ff.path'); _ffhost=$(st_get '.ff.host')
-            if [ "$(st_get '.ff.enabled')" = "true" ] && [ "${_fp}" != "none" ]; then
-                [ "${_fp}" = "tcphttp" ] \
-                    && printf '%s' "${_fp} (host=${_ffhost}, port=$(port_of ff))" \
-                    || printf '%s' "${_fp} (path=${_fpa}, port=$(port_of ff))"
-            else
-                printf '未启用'
-            fi ;;
-        reality)
-            [ "$(st_get '.reality.enabled')" = "true" ] \
-                && printf '%s' "已启用 (port=$(port_of reality), $(st_get '.reality.network'), sni=$(st_get '.reality.sni'))" \
-                || printf '未启用' ;;
-        vltcp)
-            [ "$(st_get '.vltcp.enabled')" = "true" ] \
-                && printf '%s' "已启用 (port=$(port_of vltcp), listen=$(st_get '.vltcp.listen'))" \
-                || printf '未启用' ;;
-        vlquic)
-            [ "$(st_get '.vlquic.enabled')" = "true" ] \
-                && printf '%s' "已启用 (udp=$(port_of vlquic), domain=$(st_get '.vlquic.domain'))" \
-                || printf '未启用' ;;
-        cforigin)
-            [ "$(st_get '.cforigin.enabled')" = "true" ] \
-                && printf '%s' "已启用 ($(st_get '.cforigin.protocol'), edge=$(st_get '.cforigin.edge_port'), h3=$(st_get '.cforigin.edge_h3'), origin=$(port_of cforigin), domain=$(st_get '.cforigin.domain'))" \
-                || printf '未启用' ;;
-        socks)
-            [ "$(st_get '.socks.enabled')" = "true" ] \
-                && printf '%s' "已启用 (port=$(port_of socks), listen=$(st_get '.socks.listen'), user=$(st_get '.socks.user'))" \
-                || printf '未启用' ;;
-        http)
-            [ "$(st_get '.http.enabled')" = "true" ] \
-                && printf '%s' "已启用 (port=$(port_of http), listen=$(st_get '.http.listen'), user=$(st_get '.http.user'))" \
-                || printf '未启用' ;;
-        ss2022)
-            [ "$(st_get '.ss2022.enabled')" = "true" ] \
-                && printf '%s' "已启用 (port=$(port_of ss2022), listen=$(st_get '.ss2022.listen'), method=$(st_get '.ss2022.method'))" \
-                || printf '未启用' ;;
+module_update_port_action() {
+    local _proto="${1:-}" _net="${2:-tcp}" _label_suffix="${3:-}"
+    case "${_proto}" in
+        ff|reality|vltcp|vlquic|socks|http|ss2022)
+            _menu_update_port "${_proto}" "${_net}" "${_label_suffix}"
+            ;;
         *)
-            printf 'unknown' ;;
+            log_error "不支持统一端口更新的模块: ${_proto}"
+            return 1
+            ;;
     esac
 }
 
-module_show_action() {
-    local _mod="${1:-}"
-    if [ "${_mod}" = "all" ]; then
-        config_print_nodes
-    elif module_registry_has "${_mod}"; then
-        config_print_nodes "${_mod}"
-        if [ "${_mod}" = "cforigin" ]; then
-            cforigin_print_cloudflare_hint
-        fi
-    else
-        log_error "不支持节点展示的模块: ${_mod}"
-        return 1
+_menu_read_listen() {
+    local _input
+    prompt "$1" _input || return 1
+    if [ -n "${_input:-}" ]; then
+        _input=$(val_listen_addr "${_input}") || return 1
     fi
+    printf -v "$2" '%s' "${_input:-}"
+}
+
+_menu_warn_http_listen() {
+    case "$1:$2" in
+        http:0.0.0.0|http:::) log_warn "HTTP 代理为明文协议，请确认防火墙与网络边界" ;;
+    esac
+}
+
+module_update_listen_action() {
+    local _proto="${1:-}" _l _label
+    case "${_proto}" in
+        socks)  _label="SOCKS5" ;;
+        http)   _label="HTTP 代理" ;;
+        vltcp)  _label="VLESS-TCP" ;;
+        vlquic) _label="VLESS-XHTTP-H3" ;;
+        ss2022) _label="Shadowsocks 2022" ;;
+        *)
+            log_error "不支持统一监听地址更新的模块: ${_proto}"
+            return 1
+            ;;
+    esac
+    _menu_read_listen "新监听地址（0.0.0.0=所有，127.0.0.1=仅本地，回车保持）: " _l || return 1
+    [ -n "${_l}" ] || return 0
+    _module_update_listen_transaction "${_proto}" "${_l}" || return 1
+    _menu_warn_http_listen "${_proto}" "${_l}"
+    log_ok "${_label} 监听地址已更新: ${_l}"
+    [ "$(st_get ".${_proto}.enabled")" = true ] && { config_print_nodes "${_proto}" || true; }
     return 0
 }
 
-module_show_nodes() {
-    module_show_action all
+module_reality_update_port() {
+    module_update_port_action reality tcp
 }
 
-module_cforigin_show() {
-    module_show_action cforigin
+module_vltcp_update_port() {
+    module_update_port_action vltcp tcp
 }
 
-module_nodes_show() {
-    if [ "${_MENU_CX:-1}" -eq 0 ] 2>/dev/null || check_xray >/dev/null 2>&1; then
-        config_print_nodes
-        cforigin_print_cloudflare_hint
-        return 0
-    fi
-    log_warn "Xray-2go 未安装或未运行"
-    return 1
+module_ff_enable() {
+    _module_enable_transaction ff _module_ff_enable_prepare
 }
 
-_module_argo_restart_inner() {
-    _argo_activate_tunnel restart || return 1
-    log_ok "${_SVC_TUNNEL} 已重启"
+module_ff_disable() {
+    _module_disable_transaction FreeFlow st_set '.ff.enabled = false | .ff.protocol = "none"' || return 1
+    log_ok "FreeFlow 已禁用"
 }
 
-module_restart_action() {
-    local _target="${1:-}"
-    case "${_target}" in
-        xray)
-            _transaction_run "Xray 重启" svc_restart_xray
+module_reality_enable() {
+    [ -x "${XRAY_BIN}" ] || { log_error "xray 未就绪"; return 1; }
+    _module_enable_transaction reality _module_reality_enable_prepare
+}
+
+module_reality_disable() {
+    _module_disable_transaction Reality st_set '.reality.enabled = false' || return 1
+    log_ok "Reality 已禁用"
+}
+
+module_vltcp_enable() {
+    _module_enable_with_state '.vltcp.enabled = true' vltcp
+}
+
+module_vltcp_disable() {
+    _module_disable_transaction VLESS-TCP st_set '.vltcp.enabled = false' || return 1
+    log_ok "VLESS-TCP 已禁用"
+}
+
+
+module_socks_action() {
+    local _action="${1:-}"
+    case "${_action}" in
+        enable)
+            _module_enable_with_state '.socks.enabled = true' socks || return 1
             ;;
-        argo)
-            _transaction_run "Argo 重启" _module_argo_restart_inner
+        disable)
+            _module_disable_transaction SOCKS5 st_set '.socks.enabled = false' || return 1
+            log_ok "SOCKS5 已禁用"
             ;;
         *)
-            log_error "不支持的重启目标: ${_target}"
+            log_error "SOCKS5 不支持动作: ${_action}"
             return 1
             ;;
     esac
 }
 
-module_xray_restart() {
-    module_restart_action xray
+module_socks_enable() {
+    module_socks_action enable
 }
 
-module_argo_restart() {
-    module_restart_action argo
+module_socks_disable() {
+    module_socks_action disable
 }
 
-module_status_action() {
-    local _target="${1:-}"
-    case "${_target}" in
-        xray)
-            case "$(_deployment_state)" in
-                running)     printf 'running'; return 0 ;;
-                failed)      printf 'failed'; return 1 ;;
-                stopped)     printf 'stopped'; return 1 ;;
-                uninstalled) printf 'not installed'; return 2 ;;
-                *)           printf 'unknown'; return 4 ;;
+module_ss2022_enable() {
+    _module_enable_transaction ss2022 _module_ss2022_enable_prepare
+}
+
+module_ss2022_disable() {
+    _module_disable_transaction "Shadowsocks 2022" _ss2022_disable_state || return 1
+    log_ok "Shadowsocks 2022 已禁用"
+}
+
+module_ss2022_uninstall() {
+    _module_disable_transaction "Shadowsocks 2022" st_set '.ss2022.enabled = false | .ss2022.listen = "0.0.0.0" | .ss2022.method = "2022-blake3-aes-256-gcm" | .ss2022.key_mode = "single" | .ss2022.server_key = "" | .ss2022.user_key = "" | .ports.ss2022 = 8388' || return 1
+    log_ok "Shadowsocks 2022 已卸载"
+}
+
+module_ss2022_update_port() {
+    module_update_port_action ss2022 both "TCP/UDP"
+}
+
+module_ss2022_update_listen() {
+    module_update_listen_action ss2022
+}
+
+module_ss2022_update_method() {
+    _ss2022_select_method runtime
+}
+
+module_ss2022_regenerate_keys() {
+    _module_ss2022_apply_credentials
+}
+
+module_http_action() {
+    local _action="${1:-}"
+    case "${_action}" in
+        enable)
+            case "$(st_get '.http.listen')" in
+                0.0.0.0|::) log_warn "HTTP 代理为明文协议，当前监听所有接口，请确认防火墙与网络边界" ;;
             esac
+            _module_enable_with_state '.http.enabled = true' http || return 1
             ;;
-        argo)
-            [ "$(st_get '.argo.enabled')" = "true" ] || { printf 'disabled'; return 3; }
-            [ -f "${ARGO_BIN}" ] || { printf 'not installed'; return 2; }
-            svc_exec status "${_SVC_TUNNEL}" \
-                && { printf 'running'; return 0; } \
-                || { printf 'stopped'; return 1; }
+        disable)
+            _module_disable_transaction "HTTP 代理" st_set '.http.enabled = false' || return 1
+            log_ok "HTTP 代理已禁用"
             ;;
         *)
-            printf 'unknown'
+            log_error "HTTP 代理不支持动作: ${_action}"
             return 1
             ;;
     esac
 }
 
-module_registry_dispatch_common() {
-    local _mod="${1}" _action="${2}" _fn _target
-    case "${_action}" in
-        menu)
-            _fn="${_MODULE_MENU_FN[${_mod}]-}"
-            [ -n "${_fn}" ] || { log_error "模块 ${_mod} 未注册菜单处理器"; return 1; }
-            "${_fn}" runtime || return $?
-            _menu_return_to_parent
-            ;;
-        restart)
-            _target="${_MODULE_RESTART_TARGET[${_mod}]-}"
-            [ -n "${_target}" ] || { log_error "模块 ${_mod} 未注册重启目标"; return 1; }
-            module_restart_action "${_target}"
-            ;;
-        show)
-            module_show_action "${_mod}"
-            ;;
-        enable|disable|uninstall)
-            if [ "${_action}" = "enable" ]; then
-                _fn="${_MODULE_ENABLE_FN[${_mod}]-}"
-            elif [ "${_action}" = "disable" ]; then
-                _fn="${_MODULE_DISABLE_FN[${_mod}]-}"
-            else
-                _fn="${_MODULE_UNINSTALL_FN[${_mod}]-}"
-            fi
-            [ -n "${_fn}" ] || { log_error "模块 ${_mod} 未注册 ${_action} 处理器"; return 1; }
-            "${_fn}"
-            ;;
-        update_port)
-            _fn="${_MODULE_UPDATE_PORT_FN[${_mod}]-}"
-            [ -n "${_fn}" ] || { log_error "模块 ${_mod} 未注册端口处理器"; return 1; }
-            "${_fn}"
-            ;;
-        update_listen)
-            _fn="${_MODULE_UPDATE_LISTEN_FN[${_mod}]-}"
-            [ -n "${_fn}" ] || { log_error "模块 ${_mod} 未注册监听地址处理器"; return 1; }
-            "${_fn}"
-            ;;
-        *)
-            return 2
-            ;;
-    esac
+module_http_enable() {
+    module_http_action enable
 }
 
-module_dispatch() {
-    local _mod="${1:-}" _action="${2:-menu}"
-    case "${_action}" in
-        menu|restart|show|enable|disable|uninstall|update_port|update_listen)
-            if module_registry_has "${_mod}"; then
-                module_registry_dispatch_common "${_mod}" "${_action}"
-                return $?
-            fi
-            ;;
-    esac
-    case "${_mod}:${_action}" in
-        # core/global actions
-        xray:restart) module_xray_restart ;;
-        xray:install) module_xray_install ;;
-        xray:upgrade) module_xray_upgrade ;;
-        xray:uninstall) module_xray_uninstall ;;
-        nodes:show) module_nodes_show ;;
-        config:update_uuid) module_config_update_uuid ;;
-        config:update_shortcut) module_config_update_shortcut ;;
-
-        # Common module actions are dispatched from the registry above.
-
-        # field/config update actions
-        argo:update_protocol) module_argo_update_action protocol ;;
-        argo:update_auth_protocol) module_argo_update_action auth_protocol ;;
-        argo:update_trojan_password) module_argo_update_action trojan_password ;;
-        argo:update_domain) module_argo_update_action domain ;;
-        argo:update_auth) module_argo_update_action auth ;;
-        ff:update_mode) module_ff_update_mode ;;
-        ff:update_host_or_path) module_ff_update_host_or_path ;;
-        reality:update_transport) module_reality_update_transport ;;
-        cforigin:update_protocol) module_cforigin_update_protocol ;;
-        cforigin:update_domain) module_cforigin_update_domain ;;
-        cforigin:update_path) module_cforigin_update_path ;;
-        socks:update_auth) module_socks_update_auth ;;
-        socks:update_user) module_socks_update_user ;;
-        socks:update_pass) module_socks_update_pass ;;
-        http:update_auth) module_http_update_auth ;;
-        http:update_user) module_http_update_user ;;
-        http:update_pass) module_http_update_pass ;;
-        ss2022:update_method) module_ss2022_update_method ;;
-        ss2022:regenerate_keys) module_ss2022_regenerate_keys ;;
-
-        # key/toggle actions
-        reality:update_sni) module_reality_update_sni ;;
-        reality:regenerate_keys) module_reality_regenerate_keys ;;
-
-        # complex/specialized actions
-        vlquic:update_cert) module_vlquic_update_cert ;;
-        cforigin:update_cert) module_cforigin_update_cert ;;
-        cforigin:update_edge_port) module_cforigin_update_edge_port ;;
-        cforigin:toggle_edge_h3) module_cforigin_toggle_edge_h3 ;;
-        *) log_error "未知模块动作: ${_mod}:${_action}"; return 1 ;;
-    esac
+module_http_disable() {
+    module_http_action disable
 }
 
-# 交互输入端口并写入 .ports.<proto>
-# 交互选择端口并校验，只输出端口。可传入提示、回车保留值和占用处理（confirm / warn）。
-_menu_select_port() {
-    local _proto="${1:-tcp}" _outvar="${2:-}" _port_input _proto_label
-    _proto_label="${_proto^^}"
-    while true; do
-        prompt "${3:-新端口（回车随机，0 返回）: }" _port_input || return 1
-        [ "${_port_input}" != 0 ] || return 1
-        if [ -z "${_port_input}" ]; then
-            _port_input="${4:-}"
-            [ -n "${_port_input}" ] || _port_input=$(port_mgr_random_proto "${_proto}") || return 1
-        fi
-        val_port "${_port_input}" >/dev/null && break
-    done
-    [ "${_proto}" != both ] || _proto_label="TCP/UDP"
-    if _port_mgr_in_use_proto "${_proto}" "${_port_input}"; then
-        if [ "${5:-confirm}" = confirm ]; then
-            log_warn "${_proto_label}/${_port_input} 已被占用"
-            local _a; prompt "仍然继续？(y/N): " _a || return 1
-            case "${_a:-n}" in y|Y) :;; *) return 1;; esac
-        else
-            log_warn "${_proto_label}/${_port_input} 已被占用；当前不会自动更换，请手动确认端口"
-        fi
-    elif [ "$?" != 1 ]; then
-        log_error "无法确认 ${_proto_label}/${_port_input} 是否空闲"
-        return 1
-    fi
-    if [ -n "${_outvar:-}" ]; then
-        printf '%s' "${_outvar}" | grep -qE '^[A-Za-z_][A-Za-z0-9_]*$' \
-            || { log_error "内部错误：非法输出变量名 ${_outvar}"; return 1; }
-        printf -v "${_outvar}" '%s' "${_port_input}"
-    else
-        printf '%s' "${_port_input}"
-    fi
+module_cforigin_enable() {
+    _module_enable_transaction cforigin _module_cforigin_enable_prepare || return 1
+    cforigin_print_cloudflare_hint
 }
 
-_menu_input_port_proto() {
-    local _jq_path="$1" _proto="${2:-tcp}" _outvar="${3:-}" _np
-    _menu_select_port "${_proto}" _np || return 1
-    st_set "${_jq_path} = (\$p|tonumber)" --arg p "${_np}" || return 1
-    if [ -n "${_outvar:-}" ]; then
-        printf -v "${_outvar}" '%s' "${_np}"
-    else
-        printf '%s' "${_np}"
-    fi
+module_cforigin_disable() {
+    _module_disable_transaction "CF Origin" st_set '.cforigin.enabled = false' || return 1
+    log_ok "CF Origin 已禁用"
 }
 
-_menu_input_port() {
-    _menu_input_port_proto "$1" tcp "${2:-}"
+module_ff_uninstall() {
+    _module_disable_transaction FreeFlow st_set '.ff.enabled = false | .ff.protocol = "none" | .ff.path = "/" | del(.ff.heartbeat,.ff.xhttp,.ff.enc)' || return 1
+    log_ok "FreeFlow 已卸载"
 }
 
-_menu_update_port() {
-    local _proto="$1" _net="${2:-tcp}" _label_suffix="${3:-}" _np
-    _menu_select_port "${_net}" _np || return 1
-    _commit_port_change "${_proto}" "${_np}" "${_label_suffix}"
+module_reality_uninstall() {
+    local _default_sni
+    _default_sni=$(jq -r '.reality.sni' <<< "$_STATE_DEFAULT") || return 1
+    _module_disable_transaction Reality _reality_uninstall_prepare "$_default_sni" || return 1
+    log_ok "Reality 已卸载"
 }
 
-_menu_confirm_uninstall() {
-    local _name="$1" _a
-    prompt "确定要卸载 ${_name}？(y/N): " _a || return 1
-    case "${_a:-n}" in y|Y) return 0;; *) return 1;; esac
+module_vltcp_uninstall() {
+    _module_disable_transaction VLESS-TCP _module_vltcp_uninstall_prepare || return 1
+    log_ok "VLESS-TCP 已卸载"
 }
 
-_menu_toggle_xpad() {
-    local _target="$1" _label="$2"
-    _transaction_run "切换 xPadding" _module_toggle_xpad_inner "${_target}" || return 1
-    log_ok "${_label} xPadding: $(xpad_of "${_target}")"
-    config_print_nodes "${_target}" || true
+
+module_socks_uninstall() {
+    _module_disable_transaction SOCKS5 st_set '.socks.enabled = false | .socks.listen = "0.0.0.0" | .socks.user = "xray2go" | .socks.pass = "xray2go" | .ports.socks = 1080' || return 1
+    log_ok "SOCKS5 已卸载"
 }
 
-_set_xpad_toggle() {
-    local _target="$1" _next=true
-    case "${_target}" in
-        argo|ff|reality) : ;;
-        *) log_error "未知 xPadding 目标: ${_target}"; return 1 ;;
-    esac
-    if [ "$(xpad_of "${_target}")" = true ]; then _next=false; fi
-    st_set '.xpad[$id] = $value' --arg id "${_target}" --argjson value "${_next}"
+module_socks_update_port() {
+    module_update_port_action socks tcp
 }
 
-_module_toggle_xpad_inner() {
-    _set_xpad_toggle "$1" && config_apply && st_persist
+module_socks_update_listen() {
+    module_update_listen_action socks
 }
 
-_xray_runtime_status() {
-    module_status_action xray || :
+module_socks_update_auth() {
+    local _en _user _pass _du
+    _en=$(st_get '.socks.enabled')
+    _du=$(st_get '.socks.user')
+    prompt "新用户名（回车保持 ${_du}）: " _user || return 1
+    prompt_secret "新密码（回车保持当前）: " _pass || return 1
+    [ -n "${_user:-}${_pass:-}" ] || return 0
+    _module_save_fields socks '
+        (if $u == "" then . else .socks.user = $u end) |
+        (if $p == "" then . else .socks.pass = $p end)
+    ' --arg u "${_user:-}" --arg p "${_pass:-}" || return 1
+    _user=$(st_get '.socks.user')
+    log_ok "SOCKS5 账号已更新: ${_user}"
+    if [ "${_en}" = "true" ]; then config_print_nodes socks || true; fi
 }
 
-_menu_print_module_status() {
-    local _enabled="$1" _svc_status="$2"
-    [ "${_enabled}" = "true" ] \
-        && printf "  模块: ${C_GRN}已启用${C_RST}  服务: ${C_GRN}%s${C_RST}\n" "${_svc_status}" \
-        || printf "  模块: ${C_YLW}未启用${C_RST}\n"
+
+module_socks_update_user() {
+    local _en _du _user
+    _en=$(st_get '.socks.enabled')
+    _du=$(st_get '.socks.user')
+    prompt "新用户名（回车保持 ${_du}）: " _user || return 1
+    _user="${_user:-${_du}}"
+    _module_save_fields socks '.socks.user = $u' --arg u "${_user}" || return 1
+    log_ok "SOCKS5 用户名已更新: ${_user}"
+    if [ "${_en}" = "true" ]; then config_print_nodes socks || true; fi
 }
 
-_menu_print_action() {
-    local _key="$1" _label="$2" _color="${3:-${C_GRN}}"
-    printf "  ${_color}%s.${C_RST} %s\n" "${_key}" "${_label}"
+module_socks_update_pass() {
+    local _en _pass
+    _en=$(st_get '.socks.enabled')
+    prompt_secret "新密码（回车保持当前）: " _pass || return 1
+    [ -n "${_pass:-}" ] || return 0
+    _module_save_fields socks '.socks.pass = $p' --arg p "${_pass}" || return 1
+    log_ok "SOCKS5 密码已更新"
+    if [ "${_en}" = "true" ]; then config_print_nodes socks || true; fi
 }
 
-_menu_print_back() {
-    _menu_print_action 0 "返回上一级" "${C_PUR}"
+module_http_uninstall() {
+    _module_disable_transaction "HTTP 代理" st_set '.http.enabled = false | .http.listen = "0.0.0.0" | .http.user = "xray2go" | .http.pass = "xray2go" | .ports.http = 1081' || return 1
+    log_ok "HTTP 代理已卸载"
 }
 
-_module_apply_persist_print() {
-    local _message="$1" _print_nodes="${2:-yes}"
-    config_apply || return 1
-    st_persist || { log_error "state.json 写入失败"; return 1; }
-    [ -n "${_message:-}" ] && log_ok "${_message}"
-    [ "${_print_nodes}" = "yes" ] && config_print_nodes
+module_http_update_port() {
+    module_update_port_action http tcp
 }
 
-check_xray_install() {
-    [ -f "${CONFIG_FILE}" ] && return 0
-    if is_systemd; then
-        systemctl cat "${_SVC_XRAY}" >/dev/null 2>&1 && return 0
-    else
-        [ -f "${_SVC_OPENRC_DIR}/${_SVC_XRAY}" ] && return 0
-    fi
-    return 1
+module_http_update_listen() {
+    module_update_listen_action http
 }
 
-check_xray() {
-    module_status_action xray
+module_http_update_auth() {
+    local _en _user _pass _du
+    _en=$(st_get '.http.enabled')
+    _du=$(st_get '.http.user')
+    prompt "新用户名（回车保持 ${_du}）: " _user || return 1
+    prompt_secret "新密码（回车保持当前）: " _pass || return 1
+    [ -n "${_user:-}${_pass:-}" ] || return 0
+    _module_save_fields http '
+        (if $u == "" then . else .http.user = $u end) |
+        (if $p == "" then . else .http.pass = $p end)
+    ' --arg u "${_user:-}" --arg p "${_pass:-}" || return 1
+    _user=$(st_get '.http.user')
+    log_ok "HTTP 代理账号已更新: ${_user}"
+    if [ "${_en}" = "true" ]; then config_print_nodes http || true; fi
 }
 
-_manage_module_entry_check() {
-    [ -f "${CONFIG_FILE}" ] || { log_warn "请先完成 Xray-2go 安装"; sleep 1; return 1; }
+module_http_update_user() {
+    local _en _du _user
+    _en=$(st_get '.http.enabled')
+    _du=$(st_get '.http.user')
+    prompt "新用户名（回车保持 ${_du}）: " _user || return 1
+    _user="${_user:-${_du}}"
+    _module_save_fields http '.http.user = $u' --arg u "${_user}" || return 1
+    log_ok "HTTP 代理用户名已更新: ${_user}"
+    if [ "${_en}" = "true" ]; then config_print_nodes http || true; fi
 }
 
-check_argo() {
-    module_status_action argo
+module_http_update_pass() {
+    local _en _pass
+    _en=$(st_get '.http.enabled')
+    prompt_secret "新密码（回车保持当前）: " _pass || return 1
+    [ -n "${_pass:-}" ] || return 0
+    _module_save_fields http '.http.pass = $p' --arg p "${_pass}" || return 1
+    log_ok "HTTP 代理密码已更新"
+    if [ "${_en}" = "true" ]; then config_print_nodes http || true; fi
+}
+module_vlquic_uninstall() {
+    _module_disable_transaction VLESS-XHTTP-H3 st_set '.vlquic.enabled = false | .vlquic.listen = "0.0.0.0" | .vlquic.domain = "" | .vlquic.cert = "" | .vlquic.key = "" | .vlquic.acme_method = "manual" | del(.vlquic.xhttp)' || return 1
+    log_ok "VLESS-XHTTP-H3 已卸载"
 }
 
-# ── Argo 管理 ─────────────────────────────────────────────────────────────────
-
-# ── FreeFlow 管理 ─────────────────────────────────────────────────────────────
-
-# ── Reality 管理 ──────────────────────────────────────────────────────────────
-
-# ── VLESS-TCP 管理 ────────────────────────────────────────────────────────────
-
-
-# ── VLESS-XHTTP-H3 管理 ────────────────────────────────────────────────────────
-
-
-
-# ── SOCKS5 管理 ───────────────────────────────────────────────────────────────
-
-# ── Cloudflare Origin 回源管理 ────────────────────────────────────────────────
-
-# ── 主菜单 ────────────────────────────────────────────────────────────────────
-
-_deployment_state() {
-    local _status=0
-    _svc_runtime_state "${_SVC_XRAY}" || _status=$?
-    case "${_status}" in
-        0) printf 'running' ;;
-        4) printf 'failed' ;;
-        1)
-            if ! is_systemd || check_xray_install; then
-                printf 'stopped'
-            else
-                _status=0
-                _svc_systemd_unit_presence "${_SVC_XRAY}" || _status=$?
-                case "${_status}" in
-                    0) printf 'stopped' ;;
-                    3) printf 'uninstalled' ;;
-                    *) printf 'unknown' ;;
-                esac
-            fi
-            ;;
-        3) if check_xray_install; then printf 'stopped'; else printf 'uninstalled'; fi ;;
-        *) printf 'unknown' ;;
-    esac
+module_cforigin_uninstall() {
+    _module_disable_transaction "CF Origin" st_set '.cforigin.enabled = false | .cforigin.domain = "" | .cforigin.protocol = "ws" | .cforigin.path = "/origin" | .cforigin.listen = "::" | .cforigin.edge_port = 443 | .cforigin.edge_h3 = false | .cforigin.xhttp = null | .cforigin.origin_tls = true | .cforigin.cert = "" | .cforigin.key = "" | .cforigin.acme_method = "manual" | .ports.cforigin = 28888 | del(.cforigin.heartbeat,.cforigin.edge_dual,.cforigin.http_port,.cforigin.https_port,.cforigin.enc,.cforigin.edge_tls,.cforigin.edge_address)' || return 1
+    log_ok "CF Origin 已卸载"
 }
 
-_require_first_deploy() {
-    case "$(_deployment_state)" in
-        uninstalled) return 0 ;;
-        unknown) log_error '无法确认 Xray-2go 是否已安装，拒绝首次部署' ;;
-        *) log_error 'Xray-2go 已安装。如需重装，请先用维护菜单卸载' ;;
-    esac
-    return 1
+module_vlquic_update_port() {
+    module_update_port_action vlquic udp udp
 }
 
-_menu_collect_status() {
-    _MENU_STATE=$(_deployment_state)
+module_cforigin_update_port() {
+    local _np
+    _menu_select_port tcp _np "新 Origin 回源端口（需与 Cloudflare Origin Rule 的 Destination Port 一致，回车随机）: " || return 1
+    _commit_port_change cforigin "${_np}" || return 1
+    log_warn "如果 Cloudflare Origin Rule 已手动配置，请同步确认 Destination Port Override = ${_np}"
+    cforigin_print_cloudflare_hint
 }
 
-_menu_render() {
-    local _module _summary
-    printf '\n'
-    log_title "Xray-2go 控制台"
-    case "${_MENU_STATE}" in
-        running) printf '  Xray  %s运行中%s\n' "${C_GRN}" "${C_RST}" ;;
-        failed) printf '  Xray  %s启动失败，可在维护菜单重试%s\n' "$C_YLW" "$C_RST" ;;
-        stopped) printf '  Xray  %s已安装 · 未运行%s\n' "${C_YLW}" "${C_RST}" ;;
-        *) printf '  Xray  %s状态未知%s\n' "${C_YLW}" "${C_RST}" ;;
-    esac
-    for _module in ${_MODULE_IDS}; do
-        _summary=$(module_summary "${_module}")
-        [ "${_summary}" != '未启用' ] || continue
-        printf '  %s  %s\n' "$(module_label "${_module}")" "${_summary}"
-    done
-    printf '\n'
-    _menu_print_action 1 '查看节点'
-    _menu_print_action 2 '管理入站'
-    _menu_print_action 3 '维护'
-    _menu_print_action 0 '退出'
+module_reality_update_transport() {
+    local _en _net _nn
+    _en=$(st_get '.reality.enabled')
+    _net=$(st_get '.reality.network'); _net="${_net:-tcp}"
+    [ "${_net}" = "tcp" ] && _nn="xhttp" || _nn="tcp"
+    _module_save_fields reality '.reality.network = $n' --arg n "${_nn}" || return 1
+    log_ok "传输方式已切换: ${_nn}"
+    if [ "${_en}" = "true" ]; then config_print_nodes reality || true; fi
 }
 
-_menu_return_to_parent() {
-    if [ -n "${_menu_redraw+x}" ]; then _menu_redraw=1; fi
+module_vltcp_update_listen() {
+    module_update_listen_action vltcp
 }
 
-_menu_inbounds() {
-    local _module _summary _choice _index
-    local -a _active_inbounds _inactive_inbounds _details _modules
-    while true; do
-        _active_inbounds=(); _inactive_inbounds=(); _details=()
-        for _module in ${_MODULE_IDS}; do
-            _summary=$(module_summary "${_module}")
-            if [ "${_summary}" = '未启用' ]; then
-                _inactive_inbounds+=("${_module}")
-            else
-                _active_inbounds+=("${_module}")
-                _details+=("${_summary}")
-            fi
-        done
-        _modules=("${_active_inbounds[@]}" "${_inactive_inbounds[@]}")
-        log_title '管理入站'
-        for _index in "${!_modules[@]}"; do
-            _menu_print_action "$((_index + 1))" "$(module_label "${_modules[_index]}") · ${_details[_index]:-未启用}"
-        done
-        _menu_print_back
-        prompt '选择入站: ' _choice || return 0
-        if [ "${_choice}" = 0 ]; then return 0; fi
-        if _menu_index_valid "${_choice}" "${#_modules[@]}"; then
-            module_dispatch "${_modules[_choice-1]}" || _pause
-        else
-            log_error '无效入站编号'
-        fi
-    done
+module_vlquic_update_listen() {
+    module_update_listen_action vlquic
 }
 
-_menu_index_valid() {
-    [[ "$1" =~ ^[1-9][0-9]{0,5}$ ]] && [ "$1" -le "$2" ]
+module_cforigin_update_protocol() {
+    local _en _current _proto
+    _en=$(st_get '.cforigin.enabled')
+    _current=$(st_get '.cforigin.protocol')
+    _cforigin_read_transport "回车保持 ${_current}" _proto || return 1
+    [ -n "${_proto}" ] || return 0
+    _cforigin_save_transport "${_proto}" _module_save_fields cforigin || return 1
+    log_ok "CF Origin 协议已更新: $(st_get '.cforigin.protocol')"
+    if [ "${_en}" = "true" ]; then config_print_nodes cforigin || true; fi
 }
 
-_menu_confirm_interrupt() {
-    local _confirm
-    prompt "$1，将中断相关连接。继续？(y/N): " _confirm || return 1
-    case "${_confirm}" in
-        y|Y) return 0 ;;
-        *) log_info '已取消'; return 1 ;;
-    esac
+
+module_cforigin_update_domain() {
+    local _en _domain
+    _en=$(st_get '.cforigin.enabled')
+    prompt "新域名（回车保持 $(st_get '.cforigin.domain')): " _domain || return 1
+    [ -n "${_domain:-}" ] || return 0
+    _domain=$(val_domain "${_domain}") || return 1
+    _module_update_state_transaction "CF Origin 域名更新" _module_cforigin_save_domain "${_domain}" || return 1
+    log_ok "CF Origin 域名已更新: ${_domain}"
+    if [ "${_en}" = "true" ]; then cforigin_print_cloudflare_hint; fi
+}
+module_cforigin_update_path() {
+    local _en _path _p _vp
+    _en=$(st_get '.cforigin.enabled')
+    _path=$(st_get '.cforigin.path')
+    prompt "新 path（回车保持 ${_path}）: " _p || return 1
+    [ -n "${_p:-}" ] || return 0
+    _vp=$(val_path "${_p}") || return 1
+    _module_save_fields cforigin '.cforigin.path = $p' --arg p "${_vp}" || return 1
+    log_ok "path 已更新: ${_vp}"
+    if [ "${_en}" = "true" ]; then config_print_nodes cforigin || true; fi
 }
 
-readonly _LOCAL_BACKUP="$WORK_DIR/local-backup.json"
-
-_backup_local() {
-    local _ledger=/dev/null _snapshot
-    _st_check_disk_state && [ ! -L "$_LOCAL_BACKUP" ] && [ ! -L "$STATE_FILE" ] || return 1
-    if [ -e "$_FW_PORTS_FILE" ]; then
-        [ -f "$_FW_PORTS_FILE" ] && [ ! -L "$_FW_PORTS_FILE" ] || return 1
-        _ledger=$_FW_PORTS_FILE
-    fi
-    _snapshot=$(jq -ce --rawfile ledger "$_ledger" --arg root "$WORK_DIR" '
-        select(type=="object" and (.ports|type=="object")) |
-        {format:1,root:$root,ledger:$ledger,state:del(.uuid,.reality.pvk,.reality.pbk,.reality.sid,
-         .argo.token,.argo.cred_b64,.argo.trojan_password,.argo.enc,.cforigin.enc,.vltcp.enc,.reality.enc,.ff.enc,.ss2022.server_key,.ss2022.user_key,.http.pass,.socks.pass,
-         ._managed_cert_domains)}' "$STATE_FILE") || return 1
-    atomic_write_secret "$_LOCAL_BACKUP" "$_snapshot"
+module_cforigin_update_listen() {
+    local _l
+    _menu_read_listen "新监听地址（:: / 0.0.0.0 / 127.0.0.1，回车保持）: " _l || return 1
+    [ -n "${_l}" ] || return 0
+    _module_update_listen_transaction cforigin "${_l}" || return 1
+    log_ok "监听地址已更新: ${_l}"
 }
 
-_restore_local_read() {
-    local _next
-    [ -f "$_LOCAL_BACKUP" ] && [ ! -L "$_LOCAL_BACKUP" ] &&
-        [ "$(stat -c '%u:%a:%h' "$_LOCAL_BACKUP")" = "$EUID:600:1" ] || return 1
-    _st_read_object "$_LOCAL_BACKUP" >/dev/null || return 1
-    # 只允许本机恢复。保留当前密钥、Tunnel 身份和归属记录，不导入旧规则所有权。
-    _next=$(jq -ec --arg root "$WORK_DIR" --slurpfile saved "$_LOCAL_BACKUP" '
-        . as $now | $saved[0] | select(.format==1 and .root==$root and (.ledger|type=="string")) |
-        .state | select((.ports|type=="object") and (.ports|keys)==($now.ports|keys) and
-            .web==$now.web and
-            (.web==null or (.web.domain==.reality.sni and .web.port==.reality.site_port)) and
-            (.reality.sni | type=="string" and length>0) and
-            all(.ports[]; type=="number" and floor==. and .>0 and .<=65535) and
-            .argo.domain==$now.argo.domain and .argo.mode==$now.argo.mode and .argo.enabled==$now.argo.enabled and
-            .vlquic.cert==$now.vlquic.cert and .vlquic.key==$now.vlquic.key and
-            .cforigin.cert==$now.cforigin.cert and .cforigin.key==$now.cforigin.key) |
-        del(.uuid,.reality.pvk,.reality.pbk,.reality.sid,.argo.token,.argo.cred_b64,.argo.trojan_password,.argo.enc,.cforigin.enc,.vltcp.enc,.reality.enc,.ff.enc,
-            .ss2022.server_key,.ss2022.user_key,.http.pass,.socks.pass,._managed_cert_domains) |
-        ($now | del(.reality.site_port,.ff.heartbeat) |
-            .argo |= del(.heartbeat,.edge_dual,.http_port,.https_port,.edge_tls,.edge_port,.edge_address) |
-            .cforigin |= (del(.heartbeat,.edge_dual,.http_port,.https_port,.edge_tls,.edge_address) |
-                .edge_port=443)) * .' <<< "$_G_STATE") || return 1
-    ( _G_STATE=$_next; _reality_site_port >/dev/null && _edge_validate ) || return 1
-    _G_STATE=$_next
-}
-
-_restore_local_apply() {
-    [ -x "$XRAY_BIN" ] && [ ! -L "$XRAY_BIN" ] && _restore_local_read || return 1
-    if [ "$(st_get '.reality.enabled')" = true ]; then _reality_site_check || return 1; fi
-    local _id
-    for _id in vlquic cforigin; do
-        [ "$(st_get ".$_id.enabled")" = true ] || continue
-        if [ "$_id" = cforigin ] && [ "$(st_get '.cforigin.origin_tls')" != true ]; then continue; fi
-        _check_tls_certificate "$_id" "$(st_get ".$_id.domain")" "$(st_get ".$_id.cert")" "$(st_get ".$_id.key")" || return 1
-    done
-    _commit_inner
-}
-
-_menu_maintenance() {
-    local _target _choice _MENU_ACTION_PAUSES=1
-    while true; do
-        ! _uninstall_pending || return 0
-        log_title '维护'
-        _menu_print_action 1 '重启 Xray'
-        _menu_print_action 2 '更新脚本'
-        _menu_print_action 3 '更新 Xray 内核'
-        _menu_print_action 4 '更新 UUID'
-        _menu_print_action 5 '卸载整套 Xray-2go' "${C_RED}"
-        _menu_print_action 6 '检查内核更新'
-        _menu_print_action 7 '指定稳定版或重装内核'
-        _menu_print_action 8 '查看和同步 cloudflared 版本'
-
-        _menu_print_action 9 '备份本机配置（覆盖上次备份）'
-        _menu_print_action 10 '恢复本机配置（沿用当前密钥）'
-
-        _menu_print_back
-        prompt '选择维护操作: ' _choice || return 0
-        case "${_choice}" in
-            0) return 0 ;;
-            1) _menu_confirm_interrupt '重启 Xray' || continue
-               module_dispatch xray restart ;;
-            2) module_dispatch config update_shortcut ;;
-            3) module_dispatch xray upgrade ;;
-            4) module_dispatch config update_uuid ;;
-            5) module_dispatch xray uninstall
-               _pause
-               return 0 ;;
-            6) _core_check ;;
-            7) prompt '输入版本 vX.Y.Z 或 reinstall 重装当前版本: ' _target || continue
-               [ -n "$_target" ] || continue
-               module_xray_upgrade "$_target" ;;
-
-            8) _menu_argo_sync ;;
-
-            9) with_lock _backup_local && log_ok "备份已保存到 $_LOCAL_BACKUP" || log_error '备份失败' ;;
-            10) _menu_confirm_interrupt '恢复配置并重新计算防火墙规则' || continue
-                _transaction_run '恢复本机配置' _restore_local_apply && log_ok '已恢复配置' || log_error '恢复失败，请检查备份及本机证书和 Tunnel 设置' ;;
-
-            *) log_error '无效维护编号'; continue ;;
-        esac
-        _pause
-    done
-}
-
-_menu_node_health() {
-    case "${_MENU_STATE:-unknown}" in
-        failed|stopped) printf '  可导出已保存配置，当前服务未运行。\n' ;;
-        unknown) printf '  Xray 状态未知，以下节点根据已保存配置生成。\n' ;;
-    esac
-}
-
-_menu_node_formats() {
-    local _node="$1" _choice _kind _outbound
-    _kind="${_node_kinds[_node]}"
-    _outbound="${_node_outbounds[_node]}"
-    if [ "${_kind}" = link ]; then
-        _pause
-        return 0
-    fi
-    while true; do
-        log_title "${_node_names[_node]}"
-        _menu_node_health
-        _menu_print_action 1 'Xray 出站 JSON'
-        if [ "${_kind}" = split ]; then
-            _menu_print_action 2 'Mihomo provider'
-        else
-            _menu_print_action 2 'Mihomo YAML'
-        fi
-        _menu_print_back
-        prompt '选择格式 (0-2): ' _choice || return 0
-        case "${_choice}" in
-            0) return 0 ;;
-            1) printf '%s\n' "${_outbound}" ;;
-            2) if [ "${_kind}" = split ]; then
-                   _argo_xhttp_mihomo_warn_differences "${_outbound}" || log_warn '无法检查 Mihomo 下行覆盖差异'
-                   _argo_xhttp_export_mihomo "${_outbound}" || log_error '无法生成 Mihomo provider'
-               else
-                   _outbound_to_mihomo "${_node_names[_node]}" "${_outbound}" "${_node_names[_node]}" ||
-                       log_error '无法生成 Mihomo YAML'
-               fi ;;
-            *) log_error '无效格式编号'; continue ;;
-        esac
-        _pause
-    done
-}
-
-_menu_nodes() { _with_export_address _menu_nodes_inner "$@"; }
-
-_menu_nodes_inner() {
-    local _filter="${1:-}" _module _links _link _name _kind _choice _index _count _total _outbound
-    local -a _node_names=() _node_links=() _node_outbounds=() _node_kinds=() _unavailable=() _kinds=()
-    local -a _candidates=()
-    _plugin_candidates || return 1
-    for _module in "${_candidates[@]}"; do
-        [ -z "${_filter}" ] || [ "${_module}" = "${_filter}" ] || continue
-        plugin_call "${_module}" enabled || continue
-        if _edge_nodes_supported "$_module"; then
-            _edge_nodes "$_module" menu || _unavailable+=("$(module_label "$_module")")
-            if [ "$_module" = argo ] && [ "$(st_get '.argo.protocol')" = xhttp ] && _argo_xhttp_split_active; then
-                _name=Argo-XHTTP-Split
-                if _outbound=$(_argo_xhttp_export_json split 2>/dev/null) &&
-                   _link=$(_xhttp_link_from_outbound argo "$_outbound") &&
-                   _link=$(plugin_filter_links argo <<< "$_link") && [ -n "$_link" ]; then
-                    _node_names+=("$_name")
-                    _node_links+=("$_link")
-                    _node_outbounds+=("$_outbound")
-                    _node_kinds+=(split)
-                else
-                    log_warn 'Argo XHTTP 分离节点暂不可导出，请检查域名、Reality 公钥和公网地址'
-                fi
-            fi
-            continue
-        fi
-        _kinds=()
-        case "${_module}" in
-            argo)
-                if [ "$(st_get '.argo.auth_protocol + ":" + .argo.protocol')" = vless:xhttp ]; then
-                    _kinds=(normal)
-                    if _argo_xhttp_split_active; then _kinds+=(split); fi
-                fi ;;
-            ff|cforigin) [ "$(st_get '.[$id].protocol' --arg id "${_module}")" != xhttp ] || _kinds=(direct) ;;
-            reality) [ "$(st_get '.reality.network')" != xhttp ] || _kinds=(direct) ;;
-            vlquic) _kinds=(direct) ;;
-        esac
-        if [ "${#_kinds[@]}" -gt 0 ]; then
-            for _kind in "${_kinds[@]}"; do
-                case "${_kind}" in
-                    normal) _name=Argo-XHTTP ;;
-                    split) _name=Argo-XHTTP-Split ;;
-                    *) _name=$(module_label "${_module}") ;;
-                esac
-                if ! _outbound=$("_${_module}_xhttp_export_json" "${_kind}" 2>/dev/null) ||
-                   ! _link=$(_xhttp_link_from_outbound "${_module}" "${_outbound}") ||
-                   ! _link=$(plugin_filter_links "${_module}" <<< "${_link}") || [ -z "${_link}" ]; then
-                    if [ "${_kind}" = split ]; then
-                        log_warn 'Argo XHTTP 分离节点暂不可导出，请检查域名、Reality 公钥和公网地址'
-                    else
-                        _unavailable+=("${_name}")
-                    fi
-                    continue
-                fi
-                _node_names+=("${_name}")
-                _node_links+=("${_link}")
-                _node_outbounds+=("${_outbound}")
-                _node_kinds+=("${_kind}")
-            done
-            continue
-        fi
-        _outbound=''
-        if _plugin_has_capability "$_module" encryption && _enc_enabled "$_module"; then
-            if ! _outbound=$(_enc_outbound "$_module") ||
-                ! _links=$(_enc_link_from_outbound "$_module" "$_outbound" | plugin_filter_links "$_module") ||
-                [ -z "$_links" ]; then
-                _unavailable+=("$(module_label "$_module")")
-                continue
-            fi
-        elif ! _links=$(plugin_collect_links "${_module}" 2>/dev/null) || [ -z "${_links}" ]; then
-            _unavailable+=("$(module_label "${_module}")")
-            continue
-        fi
-        _count=0
-        while IFS= read -r _link; do
-            _count=$((_count + 1))
-            _name="$(module_label "${_module}")"
-            [ "${_count}" -eq 1 ] || _name+=" · ${_count}"
-            _node_names+=("${_name}")
-            _node_links+=("${_link}")
-            if [ -n "$_outbound" ]; then
-                _node_outbounds+=("$_outbound")
-                _node_kinds+=(direct)
-            else
-                _node_outbounds+=("")
-                _node_kinds+=(link)
-            fi
-        done <<< "${_links}"
-    done
-    _total=${#_node_links[@]}
-    if [ "${#_unavailable[@]}" -gt 0 ]; then
-        log_warn "无法生成节点，请检查必填配置和服务器地址：${_unavailable[*]}"
-    fi
-    if [ "${_total}" -eq 0 ]; then
-        _menu_node_health
-        [ "${#_unavailable[@]}" -ne 0 ] || log_info '没有已启用的入站'
-        _pause
-        return 0
-    fi
-    log_title '节点链接'
-    _menu_node_health
-    for _link in "${_node_links[@]}"; do _print_link "${_link}"; done
-    if [ "${_total}" -eq 1 ]; then _menu_node_formats 0; return; fi
-    while true; do
-        log_title '节点高级格式'
-        _menu_node_health
-        for _index in "${!_node_names[@]}"; do
-            _menu_print_action "$((_index + 1))" "${_node_names[_index]} · ${_node_links[_index]%%://*} · 已启用"
-        done
-        _menu_print_back
-        prompt '选择节点 (0 返回): ' _choice || return 0
-        if [ "${_choice}" = 0 ]; then return 0
-        elif _menu_index_valid "${_choice}" "${_total}"; then
-            _menu_node_formats "$((_choice - 1))"
-        else
-            log_error '无效节点编号'
-        fi
-    done
-}
-
+# Installation plan and wizard orchestration
+# ==============================================================================
 install_plan_reset_defaults() {
-    _CFORIGIN_ISSUE=()
-    _VLQUIC_ISSUE=()
-    local _uuid _reset
-    _uuid=$(st_get '.uuid')
+    local _uuid _reset _old=$_G_STATE
+    _uuid=$(st_get '.uuid') || return 1
     if ! val_uuid "$_uuid" >/dev/null 2>&1; then
         _uuid=$(crypto_gen_uuid) || return 1
     fi
     # 重置内置方案，只保留身份、扩展插件的状态和端口。
-    _reset=$(jq -c --argjson defaults "$_STATE_DEFAULT" --arg uuid "$_uuid" '
+    _reset=$(jq -c --argjson defaults "$_STATE_DEFAULT" --rawfile uuid <(printf '%s' "$_uuid") '
         def extras($known): with_entries(select(.key as $k | $known | has($k) | not));
         ((.ports // {}) | extras($defaults.ports)) as $ports
         | $defaults + extras($defaults) | .ports += $ports
         | .uuid = $uuid | .argo.enabled = false
     ' <<< "$_G_STATE") || return 1
     _G_STATE="$_reset"
-    _st_track_managed_certificates
+    _st_track_managed_certificates || { _G_STATE=$_old; return 1; }
+    _CFORIGIN_ISSUE=()
+    _VLQUIC_ISSUE=()
 }
 
 reality_pick_default_tcp_port() {
@@ -9236,15 +8663,21 @@ reality_pick_default_tcp_port() {
 }
 
 preset_apply_reality_tcp_default() {
-    local _port _explicit_port="${1:-}"
-    install_plan_reset_defaults || return 1
+    local _port _explicit_port=${1:-} _before=$_G_STATE _rc=0
+    local -a _old_cf=("${_CFORIGIN_ISSUE[@]}") _old_vl=("${_VLQUIC_ISSUE[@]}")
+    if install_plan_reset_defaults; then :; else _rc=$?; fi
     if [ -n "${_explicit_port:-}" ]; then
-        val_port "${_explicit_port}" >/dev/null || return 1
-        _port="${_explicit_port}"
+        if val_port "$_explicit_port" >/dev/null; then _port=$_explicit_port; else _rc=$?; fi
     else
-        _port=$(reality_pick_default_tcp_port) || return 1
+        _port=$(reality_pick_default_tcp_port) || _rc=$?
     fi
-    st_set '
+    if [ "$_rc" != 0 ]; then
+        _G_STATE=$_before
+        _CFORIGIN_ISSUE=("${_old_cf[@]}")
+        _VLQUIC_ISSUE=("${_old_vl[@]}")
+        return "$_rc"
+    fi
+    if st_set '
         .reality.enabled = true |
         .reality.network = "tcp" |
         .reality.sni = "addons.mozilla.org" |
@@ -9257,20 +8690,36 @@ preset_apply_reality_tcp_default() {
         .http.enabled = false |
         .vlquic.enabled = false |
         .cforigin.enabled = false
-    ' --arg p "${_port}" || return 1
-    log_info "已应用预设: VLESS + Reality (TCP, port=${_port})"
+    ' --arg p "${_port}" ; then
+        :
+    else
+        _rc=$?
+        _G_STATE=$_before
+        _CFORIGIN_ISSUE=("${_old_cf[@]}")
+        _VLQUIC_ISSUE=("${_old_vl[@]}")
+        return "$_rc"
+    fi
+    if log_info "Reality 预设 · TCP ${_port}"; then
+        return 0
+    else
+        _rc=$?
+        _G_STATE=$_before
+        _CFORIGIN_ISSUE=("${_old_cf[@]}")
+        _VLQUIC_ISSUE=("${_old_vl[@]}")
+        return "$_rc"
+    fi
 }
 
 install_plan_has_enabled_module() {
     local _name
     for _name in "${_PLUGIN_REGISTRY[@]}"; do
-        plugin_call "${_name}" enabled && return 0
+        plugin_call "${_name}" enabled >/dev/null && return 0
     done
     return 1
 }
 
 _install_plan_rows() {
-    jq --arg view "$1" '
+    jq --arg view "$1" "$_EDGE_PROFILES"'
         . as $root | [
         (["1","argo","Argo"],["2","ff","FreeFlow"],["3","reality","Reality"],
          ["4","vltcp","VLESS-TCP"],["5","socks","SOCKS5"],["6","vlquic","XHTTP-H3"],
@@ -9282,14 +8731,15 @@ _install_plan_rows() {
                 [$v.protocol // $v.network, "端口 \($root.ports[$m])",
                  (if $m=="argo" and $v.mode=="temporary" then "临时隧道" else $v.domain // $v.sni // $v.listen end),
                  (if $v.enc.enabled then "ENC" else null end),
-                 (if $v.edge_dual then "HTTP \($v.http_port // 80) / HTTPS \($v.https_port // 443)" else null end)]
+                 (if ($m=="argo" or $m=="cforigin") then
+                    ($root | edge_profiles($m) | edge_profile_text) else null end)]
                 | map(select(.!=null and .!="")) | join(" · ")
             else "未启用" end]
         ]' <<< "$_G_STATE" | _workpage_ui_table
 }
 
 install_plan_render_summary() {
-    clear
+    if [ -n "$C_RST" ]; then clear; fi
     log_title "自定义安装计划"
     echo '  按编号配置入站，完成后选 11 预览'
     _install_plan_rows edit
@@ -9300,17 +8750,6 @@ install_plan_render_summary() {
     _menu_print_action 11 "预览并确认安装" "${C_GRN}"
     _menu_print_action 0 "取消安装并返回主菜单" "${C_PUR}"
     _hr
-}
-
-install_plan_argo_toggle() {
-    if [ "$(st_get '.argo.enabled')" = "true" ]; then
-        st_set '.argo.enabled = false | .argo.domain = null | .argo.token = null | .argo.cred_b64 = null | .argo.mode = "fixed" | .argo.protocol = "ws" | .argo.auth_protocol = "vless" | .argo.trojan_password = ""' || return 1
-        log_ok "Argo 已禁用"
-    else
-        st_set '.argo.enabled = true' || return 1
-        [ -n "$(st_get '.argo.protocol')" ] || st_set '.argo.protocol = "ws"' || return 1
-        log_ok "Argo 已启用"
-    fi
 }
 
 install_plan_argo_update_auth_protocol() {
@@ -9331,17 +8770,6 @@ install_plan_argo_update_auth_protocol() {
             st_set '.argo.auth_protocol = "vless"' || return 1
             log_ok "Argo 入站认证已设置为 VLESS" ;;
     esac
-}
-
-# 切换到 Trojan 时补齐独立密码，避免状态字段长期为空、被动回退到 UUID
-argo_seed_trojan_password() {
-    local _cur _pw
-    _cur=$(st_get '.argo.trojan_password')
-    trojan_password_is_valid "${_cur:-}" && return 0
-    _pw=$(crypto_gen_trojan_password) || { log_error "Trojan 密码生成失败"; return 1; }
-    val_trojan_password "${_pw}" >/dev/null || return 1
-    st_set '.argo.trojan_password = $p' --arg p "${_pw}" || return 1
-    log_info "已生成独立 Trojan 密码（可在 Argo 工作台的“Trojan 密码”中重设）"
 }
 
 install_plan_argo_update_trojan_password() {
@@ -9425,40 +8853,18 @@ install_plan_argo_toggle_xpad() {
     log_ok "Argo 安装计划 xPadding: $(xpad_of argo)"
 }
 
-install_plan_ff_toggle() {
-    if [ "$(st_get '.ff.enabled')" = "true" ] && [ "$(st_get '.ff.protocol')" != "none" ]; then
-        st_set '.ff.enabled = false | .ff.protocol = "none"' || return 1
-        log_ok "FreeFlow 已禁用"
-    else
-        st_set '.ff.enabled = true' || return 1
-        [ "$(st_get '.ff.protocol')" = "none" ] && st_set '.ff.protocol = "ws"' || return 1
-        log_ok "FreeFlow 已启用"
-    fi
-}
-
 install_plan_ff_update_mode() {
     echo ""
     log_title "FreeFlow 传输协议"
     printf "  ${C_GRN}1.${C_RST} VLESS + WS
 "
-    printf "  ${C_GRN}2.${C_RST} VLESS + HTTPUpgrade
+    printf "  ${C_GRN}2.${C_RST} VLESS + XHTTP (auto)
 "
-    printf "  ${C_GRN}3.${C_RST} VLESS + XHTTP (auto)
-"
-    printf "  ${C_GRN}4.${C_RST} VLESS + TCP + HTTP 伪装（免流）
-"
-    local _c _host
-    prompt "请选择 (1-4，回车默认1): " _c || return 1
+    local _c
+    prompt "请选择 (1-2，回车默认1): " _c || return 1
     case "${_c:-1}" in
         1) st_set '.ff.enabled = true | .ff.protocol = "ws"' || return 1 ;;
-        2) st_set '.ff.enabled = true | .ff.protocol = "httpupgrade"' || return 1 ;;
-        3) st_set '.ff.enabled = true | .ff.protocol = "xhttp"' || return 1 ;;
-        4)
-            prompt "免流 Host（如 realname.1888.com.mo）: " _host || return 1
-            [ -n "${_host:-}" ] || { log_error "Host 不能为空"; return 1; }
-            st_set '.ff.enabled = true | .ff.protocol = "tcphttp" | .ff.host = $h' --arg h "${_host}" || return 1
-            log_info "已选: TCP + HTTP 伪装（host=${_host}）"
-            return 0 ;;
+        2) st_set '.ff.enabled = true | .ff.protocol = "xhttp"' || return 1 ;;
         *) log_error "无效选项，请按提示输入"; return 1 ;;
     esac
     log_ok "FreeFlow 协议已设置为: $(st_get '.ff.protocol')"
@@ -9466,37 +8872,23 @@ install_plan_ff_update_mode() {
 
 install_plan_ff_update_port() { _install_plan_update_port ff tcp warn; }
 
-install_plan_ff_update_host_or_path() {
-    local _proto _host _path _h _p _vp2
-    _proto=$(st_get '.ff.protocol')
-    _host=$(st_get '.ff.host')
+install_plan_ff_update_path() {
+    local _path _p _vp2
     _path=$(st_get '.ff.path')
-    if [ "${_proto}" = "tcphttp" ]; then
-        prompt "FreeFlow 免流 Host（回车保持 ${_host}）: " _h || return 1
-        [ -n "${_h:-}" ] || { log_info "保持 Host: ${_host}"; return 0; }
-        st_set '.ff.host = $h' --arg h "${_h}" || return 1
-        log_ok "FreeFlow Host 已设置为: $(st_get '.ff.host')"
-    else
-        prompt "FreeFlow path（回车保持 ${_path}）: " _p || return 1
-        [ -n "${_p:-}" ] || { log_info "保持 path: ${_path}"; return 0; }
-        case "${_p}" in /*) :;; *) _p="/${_p}";; esac
-        if ! _vp2=$(val_path "${_p}" 2>/dev/null); then
-            log_error "path 格式不合法"; return 1
-        fi
-        st_set '.ff.path = $p' --arg p "${_vp2}" || return 1
-        log_ok "FreeFlow path 已设置为: $(st_get '.ff.path')"
+    prompt "FreeFlow path（回车保持 ${_path}）: " _p || return 1
+    [ -n "${_p:-}" ] || { log_info "保持 path: ${_path}"; return 0; }
+    case "${_p}" in /*) :;; *) _p="/${_p}";; esac
+    if ! _vp2=$(val_path "${_p}" 2>/dev/null); then
+        log_error "path 格式不合法"; return 1
     fi
+    st_set '.ff.path = $p' --arg p "${_vp2}" || return 1
+    log_ok "FreeFlow path 已设置为: $(st_get '.ff.path')"
 }
 
 install_plan_ff_toggle_xpad() {
     [ "$(st_get '.ff.protocol')" = "xhttp" ] || { log_warn "FreeFlow 当前不是 XHTTP，xPadding 不适用"; return 0; }
     _set_xpad_toggle ff || return 1
     log_ok "FreeFlow 安装计划 xPadding: $(xpad_of ff)"
-}
-
-install_plan_reality_toggle() {
-    [ "$(st_get '.reality.enabled')" = "true" ]         && st_set '.reality.enabled = false'         || st_set '.reality.enabled = true' || return 1
-    log_ok "Reality 已$( [ "$(st_get '.reality.enabled')" = "true" ] && printf '启用' || printf '禁用' )"
 }
 
 install_plan_reality_update_port() { _install_plan_update_port reality tcp warn; }
@@ -9532,11 +8924,6 @@ install_plan_reality_toggle_xpad() {
     log_ok "Reality 安装计划 xPadding: $(xpad_of reality)"
 }
 
-install_plan_vltcp_toggle() {
-    [ "$(st_get '.vltcp.enabled')" = "true" ]         && st_set '.vltcp.enabled = false'         || st_set '.vltcp.enabled = true' || return 1
-    log_ok "VLESS-TCP 已$( [ "$(st_get '.vltcp.enabled')" = "true" ] && printf '启用' || printf '禁用' )"
-}
-
 install_plan_vltcp_update_port() { _install_plan_update_port vltcp tcp warn; }
 
 _install_plan_update_listen() {
@@ -9551,11 +8938,6 @@ _install_plan_update_listen() {
 }
 
 install_plan_vltcp_update_listen() { _install_plan_update_listen vltcp; }
-
-install_plan_socks_toggle() {
-    [ "$(st_get '.socks.enabled')" = "true" ]         && st_set '.socks.enabled = false'         || st_set '.socks.enabled = true' || return 1
-    log_ok "SOCKS5 已$( [ "$(st_get '.socks.enabled')" = "true" ] && printf '启用' || printf '禁用' )"
-}
 
 install_plan_socks_update_port() { _install_plan_update_port socks tcp warn; }
 
@@ -9578,15 +8960,6 @@ install_plan_socks_update_pass() {
     log_ok "SOCKS5 密码已更新"
 }
 
-install_plan_http_toggle() {
-    [ "$(st_get '.http.enabled')" = "true" ] \
-        && st_set '.http.enabled = false' \
-        || st_set '.http.enabled = true' || return 1
-    [ "$(st_get '.http.enabled')" = "true" ] && \
-        log_warn "HTTP 代理为明文 TCP 代理，公开监听前请确认网络边界与防火墙策略"
-    log_ok "HTTP 代理已$( [ "$(st_get '.http.enabled')" = "true" ] && printf '启用' || printf '禁用' )"
-}
-
 install_plan_http_update_port() { _install_plan_update_port http tcp warn; }
 
 install_plan_http_update_listen() { _install_plan_update_listen http; }
@@ -9606,11 +8979,6 @@ install_plan_http_update_pass() {
     [ -n "${_pass:-}" ] || { log_info "保持当前 HTTP 代理密码"; return 0; }
     st_set '.http.pass = $p' --arg p "${_pass}" || return 1
     log_ok "HTTP 代理密码已更新"
-}
-
-install_plan_cforigin_toggle() {
-    [ "$(st_get '.cforigin.enabled')" = "true" ]         && st_set '.cforigin.enabled = false'         || st_set '.cforigin.enabled = true' || return 1
-    log_ok "CF Origin 已$( [ "$(st_get '.cforigin.enabled')" = "true" ] && printf '启用' || printf '禁用' )"
 }
 
 install_plan_cforigin_update_protocol() {
@@ -9640,16 +9008,6 @@ install_plan_cforigin_update_path() {
     log_ok "CF Origin path 已设置为: $(st_get '.cforigin.path')"
 }
 
-install_plan_cforigin_update_edge_port() {
-    local _edge _ep
-    _edge=$(st_get '.cforigin.edge_port')
-    prompt "CF Origin Edge 入口端口（回车保持 ${_edge}）: " _ep || return 1
-    [ -n "${_ep:-}" ] || { log_info "保持 Edge 入口端口: ${_edge}"; return 0; }
-    val_port "${_ep}" >/dev/null && _edge_single_port_valid cforigin "${_ep}" || return 1
-    st_set '.cforigin.edge_port = ($p|tonumber)' --arg p "${_ep}" || return 1
-    log_ok "CF Origin Edge 入口端口已设置为: $(st_get '.cforigin.edge_port')"
-}
-
 install_plan_cforigin_update_origin_port() {
     _install_plan_update_port cforigin tcp warn || return 1
     log_warn "如果 Cloudflare Origin Rule 已手动配置，请同步确认 Destination Port Override = $(port_of cforigin)"
@@ -9666,11 +9024,6 @@ install_plan_cforigin_toggle_edge_h3() {
 install_plan_cforigin_update_cert() {
     cforigin_config_cert || return 1
     log_ok "CF Origin 域名/证书计划已更新"
-}
-
-install_plan_vlquic_toggle() {
-    [ "$(st_get '.vlquic.enabled')" = "true" ]         && st_set '.vlquic.enabled = false'         || st_set '.vlquic.enabled = true' || return 1
-    log_ok "VLESS-XHTTP-H3 已$( [ "$(st_get '.vlquic.enabled')" = "true" ] && printf '启用' || printf '禁用' )"
 }
 
 install_plan_vlquic_update_port() { _install_plan_update_port vlquic udp warn; }
@@ -9718,27 +9071,30 @@ install_plan_configure_uuid() {
 }
 
 install_plan_validate() {
+    local _enabled
+    _enabled=$(st_get '[to_entries[] | select(.value|type=="object") |
+        select((.value.enabled|tostring)=="true") | .key | select(test("^[a-z0-9_]+$"))] | join(" ")') || return 1
     install_plan_has_enabled_module || { log_error "安装计划无效：至少启用一个入站模块"; return 1; }
 
-    if [ "$(st_get '.argo.enabled')" = "true" ]; then
+    if [[ " $_enabled " == *" argo "* ]]; then
         if ! _argo_temporary; then
             local _argo_domain
-            _argo_domain=$(st_get '.argo.domain')
+            _argo_domain=$(st_get '.argo.domain') || return 1
             val_domain "${_argo_domain}" >/dev/null || {
                 log_error "Argo 域名未配置或格式不合法"; return 1;
             }
             val_argo_auth_state || return 1
         fi
         local _argo_auth
-        _argo_auth=$(st_get '.argo.auth_protocol')
+        _argo_auth=$(st_get '.argo.auth_protocol') || return 1
         case "${_argo_auth}" in
             vless) : ;;
             trojan)
                 [ "$(st_get '.argo.protocol')" = "ws" ] || {
                     log_error "Trojan Argo 当前仅支持 WS 传输"; return 1; }
                 local _trojan_password
-                _trojan_password=$(st_get '.argo.trojan_password')
-                [ -n "${_trojan_password:-}" ] || _trojan_password=$(st_get '.uuid')
+                _trojan_password=$(st_get '.argo.trojan_password') || return 1
+                [ -n "${_trojan_password:-}" ] || _trojan_password=$(st_get '.uuid') || return 1
                 val_trojan_password "${_trojan_password}" >/dev/null || return 1 ;;
             *) log_error "Argo 入站认证协议非法"; return 1 ;;
         esac
@@ -9746,82 +9102,254 @@ install_plan_validate() {
         val_port "$(port_of argo)" >/dev/null || return 1
     fi
 
-    if [ "$(st_get '.ff.enabled')" = "true" ]; then
-        case "$(st_get '.ff.protocol')" in ws|httpupgrade|xhttp|tcphttp) : ;; *) log_error "FreeFlow 协议非法"; return 1 ;; esac
+    if [[ " $_enabled " == *" ff "* ]]; then
+        case "$(st_get '.ff.protocol')" in ws|xhttp) : ;; *) log_error "FreeFlow 协议非法"; return 1 ;; esac
         val_port "$(port_of ff)" >/dev/null || return 1
-        if [ "$(st_get '.ff.protocol')" = "tcphttp" ]; then
-            [ -n "$(st_get '.ff.host')" ] || { log_error "FreeFlow Host 不能为空"; return 1; }
-        else
-            val_path "$(st_get '.ff.path')" >/dev/null || return 1
-        fi
+        val_path "$(st_get '.ff.path')" >/dev/null || return 1
     fi
 
-    if [ "$(st_get '.reality.enabled')" = "true" ]; then
+    if [[ " $_enabled " == *" reality "* ]]; then
         case "$(st_get '.reality.network')" in tcp|xhttp) : ;; *) log_error "Reality 传输方式非法"; return 1 ;; esac
         val_port "$(port_of reality)" >/dev/null || return 1
         val_domain "$(st_get '.reality.sni')" >/dev/null || return 1
         _reality_site_check || return 1
     fi
 
-    if [ "$(st_get '.vltcp.enabled')" = "true" ]; then
+    if [[ " $_enabled " == *" vltcp "* ]]; then
         val_port "$(port_of vltcp)" >/dev/null || return 1
         val_listen_addr "$(st_get '.vltcp.listen')" >/dev/null || return 1
     fi
 
-    if [ "$(st_get '.socks.enabled')" = "true" ]; then
+    if [[ " $_enabled " == *" socks "* ]]; then
         val_port "$(port_of socks)" >/dev/null || return 1
         val_listen_addr "$(st_get '.socks.listen')" >/dev/null || return 1
         [ -n "$(st_get '.socks.user')" ] || { log_error "SOCKS5 用户名不能为空"; return 1; }
     fi
 
-    if [ "$(st_get '.ss2022.enabled')" = "true" ]; then
+    if [[ " $_enabled " == *" ss2022 "* ]]; then
         val_port "$(port_of ss2022)" >/dev/null || return 1
         val_listen_addr "$(st_get '.ss2022.listen')" >/dev/null || return 1
         _ss2022_validate_credentials "$(st_get '.ss2022.method')" "$(st_get '.ss2022.key_mode')" \
             "$(st_get '.ss2022.server_key')" "$(st_get '.ss2022.user_key')" || return 1
     fi
 
-    if [ "$(st_get '.http.enabled')" = "true" ]; then
+    if [[ " $_enabled " == *" http "* ]]; then
         val_port "$(port_of http)" >/dev/null || return 1
         val_listen_addr "$(st_get '.http.listen')" >/dev/null || return 1
         [ -n "$(st_get '.http.user')" ] || { log_error "HTTP 代理用户名不能为空"; return 1; }
         [ -n "$(st_get '.http.pass')" ] || { log_error "HTTP 代理密码不能为空"; return 1; }
     fi
 
-    if [ "$(st_get '.vlquic.enabled')" = "true" ]; then
+    if [[ " $_enabled " == *" vlquic "* ]]; then
         val_port "$(port_of vlquic)" >/dev/null || return 1
         val_listen_addr "$(st_get '.vlquic.listen')" >/dev/null || return 1
         _vlquic_check_ready plan || return 1
     fi
 
-    if [ "$(st_get '.cforigin.enabled')" = "true" ]; then
+    if [[ " $_enabled " == *" cforigin "* ]]; then
         _cforigin_check_ready plan || return 1
     fi
 
+    if is_standalone && [ -n "${SERVER_PORT:-}" ]; then
+        local _rules _rule
+        _rules=$(fw_desired_rules preview) || return 1
+        while IFS= read -r _rule; do
+            _port_check_reserved "${_rule%/*}" || return 1
+        done <<< "$_rules"
+    fi
     log_ok "安装计划校验通过"
 }
 
 _install_issue_certs_and_start() {
-    if [ "$(st_get '.cforigin.enabled')" = true ] && [ "${#_CFORIGIN_ISSUE[@]}" -gt 0 ]; then
+    local _origin _quic
+    _origin=$(st_get '.cforigin.enabled') || return 1
+    _quic=$(st_get '.vlquic.enabled') || return 1
+    if [ "$_origin" = true ] && [ "${#_CFORIGIN_ISSUE[@]}" -gt 0 ]; then
         "${_CFORIGIN_ISSUE[@]}" || return 1
     fi
-    if [ "$(st_get '.vlquic.enabled')" = true ]; then
+    if [ "$_quic" = true ]; then
         _vlquic_apply_cert || return 1
     fi
     # H3 签发可能替换共用的 PEM，最后再检查 CF Origin。
-    if [ "$(st_get '.cforigin.enabled')" = true ]; then
+    if [ "$_origin" = true ]; then
         _cforigin_check_ready || return 1
     fi
     module_xray_install_core
 }
 
+install_wizard_render() {
+    log_title 'Xray-2go · 首次部署'
+    _menu_print_action 1 '快速部署 Reality（VLESS TCP）'
+    _menu_print_action 2 'VLESS Encryption（TCP + Vision）'
+    _menu_print_action 3 'CDN 回源（WS / XHTTP + 加密）'
+    _menu_print_action 4 '快速部署 Argo（临时 / 固定）'
+    _menu_print_action 5 '自定义部署'
+    _menu_print_action 0 '退出'
+}
+install_wizard_confirm() {
+    local _preview_stamp='' _preview_rules=''
+    local _c
+    if [ -n "$C_RST" ]; then clear; fi; echo ""
+    log_title "══ 确认部署 ══"
+    _install_plan_rows confirm
+    if [ "$(st_get '.cforigin.enabled')" = true ] && [ "${#_CFORIGIN_ISSUE[@]}" -gt 0 ]; then
+        printf '  CF-Origin 证书将在确认部署后签发。\n'
+    fi
+    if [ "$(st_get '.vlquic.enabled')" = true ] && [ "${#_VLQUIC_ISSUE[@]}" -gt 0 ]; then
+        printf '  XHTTP-H3 证书将在确认部署后签发。\n'
+    fi
+    _hr
+    printf "  ${C_YLW}安装前会再次执行完整校验；确认后才开始安装。${C_RST}\n"
+    _install_check_port_conflicts preview || return 1
+    prompt "确认开始部署？(y/N): " _c || return 1
+    case "${_c:-}" in
+        y|Y|yes|YES) install_execute_current_plan menu ;;
+        *) log_info "已取消本次部署"; return 2 ;;
+    esac
+}
+
+install_wizard_require_argo_domain() {
+    local _domain
+    while true; do
+        _domain=$(st_get '.argo.domain')
+        [ -n "${_domain}" ] && [ "${_domain}" != "null" ] && return 0
+        install_plan_argo_update_domain || return 1
+        _domain=$(st_get '.argo.domain')
+        [ -n "${_domain}" ] && [ "${_domain}" != "null" ] && return 0
+        log_error "Argo 域名是必填项，请重新输入"
+    done
+}
+
+install_wizard_require_argo_auth() {
+    local _token _cred
+    while true; do
+        _token=$(st_get '.argo.token')
+        _cred=$(st_get '.argo.cred_b64')
+        { [ -n "${_token}" ] && [ "${_token}" != "null" ]; } || { [ -n "${_cred}" ] && [ "${_cred}" != "null" ]; } && return 0
+        install_plan_argo_update_auth || return 1
+        _token=$(st_get '.argo.token')
+        _cred=$(st_get '.argo.cred_b64')
+        { [ -n "${_token}" ] && [ "${_token}" != "null" ]; } || { [ -n "${_cred}" ] && [ "${_cred}" != "null" ]; } && return 0
+        log_error "Argo 凭证是必填项，请重新输入"
+    done
+}
+
+_quick_deploy() {
+    local _id=$1 _before=$_G_STATE _rc=0 _path _port=443
+    local -a _old_cf=("${_CFORIGIN_ISSUE[@]}") _old_vl=("${_VLQUIC_ISSUE[@]}")
+    if is_standalone && [ -n "${SERVER_PORT:-}" ] && [ "$_id" != argo ]; then
+        prompt "平台分配给 $(module_label "$_id") 的 TCP 端口（不要填写 SSH 端口）: " _port || return 1
+        val_port "$_port" >/dev/null && _port_check_reserved "$_port" || return 1
+        _port_mgr_probe tcp "$_port" || _rc=$?
+        [ "$_rc" = 1 ] || return 1
+        _rc=0
+    elif [ "$_id" = cforigin ]; then _port=80; fi
+    if [ "$_id" = reality ]; then
+        if is_standalone && [ -n "${SERVER_PORT:-}" ]; then
+            preset_apply_reality_tcp_default "$_port" || return 1
+        else
+            preset_apply_reality_tcp_default || return 1
+        fi
+    else
+        _path=$(_crypto_random_hex 12) || return 1
+        install_plan_reset_defaults || return 1
+        st_set '.[$m].enabled=true |
+            .[$m].enc=(if $m=="argo" or $m=="cforigin" then
+                {enabled:true,auth:"x25519",mode:"random",vision:false} else {enabled:true} end) |
+            if $m=="argo" then
+                .argo.mode="temporary"|.argo.path=$p|.argo.edge_tls=true|.argo.edge_dual=true|
+                .argo.http_port=80|.argo.https_port=443|.cfip=null
+            else .ports[$m]=($port|tonumber) |
+                if $m=="cforigin" then
+                    .cforigin += {origin_tls:false,edge_tls:false,edge_dual:true,http_port:80,https_port:443,edge_port:80,path:$p}
+                else . end end' --arg m "$_id" --arg p "/$_path" --arg port "$_port" || return 1
+    fi
+    _workpage "$_id" quick || _rc=$?
+    if [ "$_rc" != 0 ]; then
+        _G_STATE=$_before
+        _CFORIGIN_ISSUE=("${_old_cf[@]}")
+        _VLQUIC_ISSUE=("${_old_vl[@]}")
+    fi
+    return "$_rc"
+}
+
+install_wizard_menu() {
+    local _c _menu_redraw _result _MENU_ACTION_PAUSES=1 _custom_started=0 _initial=$_G_STATE
+    while true; do
+        install_wizard_render
+        _menu_redraw=0
+        _result=0
+        prompt "请选择部署方案 (0-5，回车选 1): " _c || { _menu_return_to_parent; return 0; }
+        case "${_c:-1}" in
+            1) _quick_deploy reality || _result=$? ;;
+            2) _quick_deploy vltcp || _result=$? ;;
+            3) _quick_deploy cforigin || _result=$? ;;
+            4) _quick_deploy argo || _result=$? ;;
+            5) if [ "$_custom_started" = 0 ]; then
+                   install_plan_reset_defaults || return 1
+                   _custom_started=1
+               fi
+               install_plan_menu || _result=$?
+               [ "${_menu_redraw}" -eq 0 ] || continue ;;
+            0) if [ "$_custom_started" = 1 ] && [ "$_G_STATE" != "$_initial" ]; then
+                   prompt '放弃自定义安装计划？(y/N): ' _c || { log_warn '输入已结束，安装计划未保存'; return 0; }
+                   [[ $_c = [yY] ]] || continue
+                   _G_STATE=$_initial
+                   _CFORIGIN_ISSUE=()
+                   _VLQUIC_ISSUE=()
+               fi
+               return 0 ;;
+            *) log_error "无效选项，请输入 0-5"; continue ;;
+        esac
+        if [ "${_result}" -ne 2 ]; then _pause; fi
+        [ "${_result}" -ne 0 ] || return 0
+    done
+}
+
+install_plan_menu() {
+    local _result
+    while true; do
+        install_plan_render_summary
+        local _c
+        prompt "请选择操作 (0-13): " _c || { _menu_return_to_parent; return 0; }
+        _result=0
+        case "${_c:-}" in
+            1) _workpage argo install && continue ;;
+            2) _workpage ff install && continue ;;
+            3) _workpage reality install && continue ;;
+            4) _workpage vltcp install && continue ;;
+            5) _workpage socks install && continue ;;
+            6) _workpage vlquic install && continue ;;
+            7) _workpage cforigin install && continue ;;
+            8) install_plan_configure_uuid || true ;;
+            9) if install_plan_reset_defaults; then log_info "安装计划已重置为初始状态"
+               else log_error "重置失败，已保留安装计划"; fi ;;
+            10) install_plan_validate || true ;;
+            11) install_wizard_confirm && return 0
+                _result=$? ;;
+            12) _workpage http install && continue ;;
+            13) _workpage ss2022 install && continue ;;
+            0) _menu_return_to_parent; return 0 ;;
+            *) log_error "无效选项，请输入 0-13" ;;
+        esac
+        if [ "${_result}" -ne 2 ]; then _pause; fi
+    done
+}
+
+module_xray_install() {
+    _require_first_deploy || return 1
+    install_wizard_menu
+}
+
 install_execute_current_plan() {
-    local _verify_client="${1:-}" _result _install_rc=0
+    local _completion="${1:-cli}" _result _install_rc=0
     local _install_transaction=1 _install_hosts_pending=0
     command -v flock >/dev/null 2>&1 || { log_error "首次部署需要 flock，以保护并发操作"; return 1; }
     install_plan_validate || return 1
     local -a _cert_artifacts=()
-    if [ "$(st_get '.cforigin.enabled')" = true ] && [ "${#_CFORIGIN_ISSUE[@]}" -gt 0 ]; then
+    local _origin_enabled
+    _origin_enabled=$(st_get '.cforigin.enabled') || return 1
+    if [ "${_origin_enabled}" = true ] && [ "${#_CFORIGIN_ISSUE[@]}" -gt 0 ]; then
         local _domain="${_CFORIGIN_ISSUE[2]}"
         _cert_artifacts=("${_CERT_DIR}/${_domain}/fullchain.pem" "${_CERT_DIR}/${_domain}/privkey.pem")
     fi
@@ -9838,7 +9366,7 @@ install_execute_current_plan() {
 
     log_ok "══ 安装完成，服务已启动 ══"
     if is_standalone; then log_info "沙盒重启后请重新运行脚本，从维护菜单启动服务。"; fi
-    if [ "${_MENU_HIDE_LINKS:-0}" -eq 1 ]; then
+    if [ "$_completion" = menu ]; then
         log_info '在首页选择「查看节点」获取客户端配置。'
         cforigin_print_cloudflare_hint
         return 0
@@ -9850,7 +9378,7 @@ install_execute_current_plan() {
     fi
     cforigin_print_cloudflare_hint
     log_info "请在自己的设备上启用该节点并访问一个网页，验证从客户端到服务器的连接。"
-    if [ "${_verify_client}" = interactive ]; then
+    if [ "$_completion" = interactive ]; then
         if prompt "已在客户端成功访问网页？(y/N): " _result && [[ "${_result:-}" == [yY] ]]; then
             log_ok "客户端连接已由你确认"
             return 0
@@ -9859,6 +9387,301 @@ install_execute_current_plan() {
     log_info "客户端连接待确认，可在主菜单 1 重新查看节点和连接提示。"
 }
 
+# Local state backup and restore operations
+# ==============================================================================
+readonly _LOCAL_BACKUP="$WORK_DIR/local-backup.json"
+_backup_local() {
+    local _ledger=/dev/null _snapshot _inbounds
+    _st_check_disk_state && [ ! -L "$_LOCAL_BACKUP" ] && [ ! -L "$STATE_FILE" ] || return 1
+    if [ -e "$_FW_PORTS_FILE" ]; then
+        [ -f "$_FW_PORTS_FILE" ] && [ ! -L "$_FW_PORTS_FILE" ] || return 1
+        _ledger=$_FW_PORTS_FILE
+    fi
+    local _G_STATE
+    _G_STATE=$(_st_read_object "$STATE_FILE") && _st_normalize_schema || return 1
+    _snapshot=$(jq -ce --rawfile ledger "$_ledger" --arg root "$WORK_DIR" '
+        select(type=="object" and (.ports|type=="object")) |
+        {format:1,root:$root,ledger:$ledger,state:del(.uuid,.reality.pvk,.reality.pbk,.reality.sid,
+         .argo.token,.argo.cred_b64,.argo.trojan_password,.argo.enc,.cforigin.enc,.vltcp.enc,.reality.enc,.ff.enc,.ss2022.server_key,.ss2022.user_key,.http.pass,.socks.pass,
+         ._managed_cert_domains)}' <<< "$_G_STATE") || return 1
+    _restore_local_merge "$_snapshot" || { log_error '当前配置无法生成可恢复的本机备份，已保留原备份'; return 1; }
+    plugin_refresh_runtime >/dev/null || { log_error '无法检查当前插件入站，已保留原备份'; return 1; }
+    local _validation_state=$_G_STATE
+    _G_STATE=$(jq 'del(.argo.enc,.cforigin.enc,.vltcp.enc,.reality.enc,.ff.enc)' <<< "$_G_STATE") || return 1
+    if _inbounds=$(config_build_inbounds); then
+        :
+    else
+        local _rc=$?
+        _G_STATE=$_validation_state
+        log_error '无法生成当前插件入站，已保留原备份'
+        return "$_rc"
+    fi
+    _G_STATE=$_validation_state
+    _config_inbounds_valid "$_inbounds" || {
+        log_error '当前配置没有可恢复的入站，已保留原备份'
+        return 1
+    }
+    atomic_write_secret "$_LOCAL_BACKUP" "$_snapshot"
+}
+
+_restore_local_read() {
+    local _saved
+    [ -e "$_LOCAL_BACKUP" ] || { log_error '未找到本机配置备份，请先在维护菜单选择 9 备份'; return 1; }
+    [ -f "$_LOCAL_BACKUP" ] && [ ! -L "$_LOCAL_BACKUP" ] &&
+        [ "$(stat -c '%u:%a:%h' "$_LOCAL_BACKUP")" = "$EUID:600:1" ] || { log_error '备份的归属、权限或链接不安全'; return 1; }
+    _saved=$(_st_read_object "$_LOCAL_BACKUP") || { log_error '本机备份无法读取或结构损坏'; return 1; }
+    _restore_local_merge "$_saved" || { log_error '备份与本机状态、端口或身份不兼容'; return 1; }
+}
+
+_restore_local_merge() {
+    local _next
+    # 只允许本机恢复。保留当前密钥、Tunnel 身份和归属记录，不导入旧规则所有权。
+    _next=$(jq -ec --arg root "$WORK_DIR" -s '
+        .[0] as $now | .[1] | select(.format==1 and .root==$root and (.ledger|type=="string")) |
+        .state | select((.ports|type=="object") and (.ports|keys)==($now.ports|keys) and
+            .web==$now.web and
+            (.web==null or (.web.domain==.reality.sni and .web.port==.reality.site_port)) and
+            (.reality.sni | type=="string" and length>0) and
+            all(.ports[]; type=="number" and floor==. and .>0 and .<=65535) and
+            .argo.domain==$now.argo.domain and .argo.mode==$now.argo.mode and .argo.enabled==$now.argo.enabled and
+            .vlquic.cert==$now.vlquic.cert and .vlquic.key==$now.vlquic.key and
+            .cforigin.cert==$now.cforigin.cert and .cforigin.key==$now.cforigin.key) |
+        del(.uuid,.reality.pvk,.reality.pbk,.reality.sid,.argo.token,.argo.cred_b64,.argo.trojan_password,.argo.enc,.cforigin.enc,.vltcp.enc,.reality.enc,.ff.enc,
+            .ss2022.server_key,.ss2022.user_key,.http.pass,.socks.pass,._managed_cert_domains) |
+        ($now | del(.reality.site_port,.ff.heartbeat) |
+            .argo |= del(.heartbeat,.edge_dual,.http_port,.https_port,.edge_tls,.edge_port,.edge_address) |
+            .cforigin |= (del(.heartbeat,.edge_dual,.http_port,.https_port,.edge_tls,.edge_address) |
+                .edge_port=443)) * .' <<< "$_G_STATE
+$1") || return 1
+    ( _G_STATE=$_next; _reality_site_port >/dev/null && _edge_validate ) || return 1
+    _G_STATE=$_next
+}
+
+_restore_local_apply() {
+    local _before=$_G_STATE _origin _domain _token _cred="$WORK_DIR/tunnel.json"
+    [ -x "$XRAY_BIN" ] && [ ! -L "$XRAY_BIN" ] && _restore_local_read || return 1
+    if [ "$(st_get '.reality.enabled')" = true ]; then _reality_site_check || return 1; fi
+    local _id
+    for _id in vlquic cforigin; do
+        [ "$(st_get ".$_id.enabled")" = true ] || continue
+        if [ "$_id" = cforigin ] && [ "$(st_get '.cforigin.origin_tls')" != true ]; then continue; fi
+        _check_tls_certificate "$_id" "$(st_get ".$_id.domain")" "$(st_get ".$_id.cert")" "$(st_get ".$_id.key")" || return 1
+    done
+    _origin=$(jq -er -s 'if .[1].argo.enabled and .[0].ports.argo != .[1].ports.argo
+        then .[1].argo.mode else "unchanged" end' <<< "$_before
+$_G_STATE") || return 1
+    if [ "$_origin" = unchanged ]; then _commit_inner; return; fi
+
+    # 临时隧道的旧端口属于服务模板。必须用恢复前的状态核对归属。
+    case "$_TXN_PRE_TUNNEL_ACTIVE" in 0|1) ;; *) log_error '请先确认 Tunnel 服务状态'; return 1 ;; esac
+    ( _G_STATE=$_before; _uninstall_service_is_managed "$_SVC_TUNNEL" ) ||
+        { log_error '无法确认原 Tunnel 服务归属，取消恢复'; return 1; }
+    case "$_origin" in
+        temporary)
+            _argo_quick_log_safe && svc_apply_tunnel && svc_reload_daemon || return 1 ;;
+        fixed)
+            _token=$(st_get '.argo.token') || return 1
+            [ -z "$_token" ] || { log_error '远端管理的 Tunnel 无法在本机同步回源端口，请先核对 Cloudflare 配置'; return 1; }
+            _domain=$(st_get '.argo.domain') || return 1
+            [ -f "$_cred" ] && [ ! -L "$_cred" ] && [ ! -L "$WORK_DIR/tunnel.yml" ] &&
+                _argo_publish_local_origin "$_domain" "$_cred" || return 1 ;;
+        *) return 1 ;;
+    esac
+    config_apply || return 1
+    if [ "$_TXN_PRE_TUNNEL_ACTIVE" = 1 ]; then _argo_activate_tunnel restart || return 1; fi
+    _commit_state_and_firewall
+}
+
+# Node catalog interaction and format export
+# ==============================================================================
+module_show_nodes() {
+    module_show_action all
+}
+
+module_nodes_show() {
+    if check_xray >/dev/null 2>&1; then
+        config_print_nodes
+        cforigin_print_cloudflare_hint
+        return 0
+    fi
+    log_warn "Xray-2go 未安装或未运行"
+    return 1
+}
+
+_menu_node_health() {
+    case "${_MENU_STATE:-unknown}" in
+        failed|stopped) printf '  可导出已保存配置，当前服务未运行。\n' ;;
+        unknown) printf '  Xray 状态未知，以下节点根据已保存配置生成。\n' ;;
+    esac
+}
+
+_argo_xhttp_mihomo_warn_differences() {
+    local _outbound="${1:-}" _warnings
+    [ -n "$_outbound" ] || _outbound=$(_argo_xhttp_export_json split) || return 1
+    _warnings=$(jq -r "$_CLIENT_INPUT"'
+        client_input | .stream as $stream |
+        $stream.xhttpSettings.extra.downloadSettings as $down |
+        [if $down.xhttpSettings.extra.xPaddingBytes != null and
+             $down.xhttpSettings.extra.xPaddingBytes != $stream.xhttpSettings.extra.xPaddingBytes
+         then "Mihomo 下行没有独立 Padding，会继承上行值" else empty end,
+         if ([$down | .. | objects | select(has("sockopt"))] | length) > 0 then
+             "Mihomo 下行没有独立 sockopt，拨号设置由上下行共享"
+         else empty end,
+         if ($down.xhttpSettings.extra.xmux | type) == "object" and
+            ($stream.xhttpSettings.extra.xmux | type) != "object"
+         then "Mihomo 1.19.34 下行复用设置需要上行同时提供 reuse-settings 才会启用管理器"
+         else empty end] | .[]
+    ' <<< "${_outbound}") || return 1
+    [ -n "${_warnings}" ] || return 0
+    while IFS= read -r _warning; do [ -z "${_warning}" ] || log_warn "${_warning}"; done <<< "${_warnings}"
+}
+
+_argo_xhttp_export_mihomo() {
+    local _outbound="${1:-}"
+    [ -n "${_outbound}" ] || _outbound=$(_argo_xhttp_export_json split) || return 1
+    _render_split_mihomo "$_outbound"
+}
+
+_menu_node_formats() {
+    local _node="$1" _choice _kind _input
+    _kind="${_node_kinds[_node]}"
+    _input="${_node_inputs[_node]}"
+    if [ "${_kind}" = link ]; then
+        log_title "${_node_names[_node]} · 分享链接"
+        printf '%s\n' "${_node_links[_node]}"
+        case ${_node_links[_node]} in
+            *@127.*|*@\[::1\]:*) log_info '回环地址仅供本机使用，远程连接需要另行映射' ;;
+        esac
+        _pause
+        return 0
+    fi
+    while true; do
+        log_title "${_node_names[_node]}"
+        _menu_node_health
+        _menu_print_action 1 'Xray 出站 JSON'
+        if [ "${_kind}" = split ]; then
+            _menu_print_action 2 'Mihomo provider'
+        else
+            _menu_print_action 2 'Mihomo YAML'
+        fi
+        _menu_print_back
+        prompt '选择格式 (0-2): ' _choice || return 0
+        case "${_choice}" in
+            0) return 0 ;;
+            1) _render_xray "$_input" || log_error '无法生成 Xray 出站' ;;
+            2) if [ "${_kind}" = split ]; then
+                   _argo_xhttp_mihomo_warn_differences "${_input}" || log_warn '无法检查 Mihomo 下行覆盖差异'
+                   _render_split_mihomo "${_input}" || log_error '无法生成 Mihomo provider'
+               else
+                   _outbound_to_mihomo "${_node_names[_node]}" "${_input}" ||
+                       log_error '无法生成 Mihomo YAML'
+               fi ;;
+            *) log_error '无效格式编号'; continue ;;
+        esac
+        _pause
+    done
+}
+
+_menu_nodes() { _with_export_address _menu_nodes_inner "$@"; }
+
+# 菜单独占这四个数组。按名称、URI、客户端输入、格式类型成组追加。
+_menu_nodes_append() {
+    (( $# > 0 && $# % 4 == 0 )) || return 1
+    while (( $# )); do
+        _node_names+=("$1")
+        _node_links+=("$2")
+        _node_inputs+=("$3")
+        _node_kinds+=("$4")
+        shift 4
+    done
+}
+
+_menu_nodes_inner() {
+    local _filter="${1:-}" _module _links _link _name _direct _choice _index _count _total _outbound
+    local -a _node_names=() _node_links=() _node_inputs=() _node_kinds=() _unavailable=()
+    local -a _candidates=()
+    _plugin_candidates || return 1
+    for _module in "${_candidates[@]}"; do
+        [ -z "${_filter}" ] || [ "${_module}" = "${_filter}" ] || continue
+        plugin_call "${_module}" enabled >/dev/null || continue
+        if _edge_nodes_supported "$_module"; then
+            _edge_nodes "$_module" menu _menu_nodes_append || _unavailable+=("$(module_label "$_module")")
+            continue
+        fi
+        _direct=false
+        case "${_module}" in
+            ff) [ "$(st_get '.ff.protocol')" != xhttp ] || _direct=true ;;
+            reality) [ "$(st_get '.reality.network')" != xhttp ] || _direct=true ;;
+            vlquic) _direct=true ;;
+        esac
+        if [ "$_direct" = true ]; then
+            _name=$(module_label "${_module}")
+            if ! _outbound=$("_${_module}_xhttp_export_json" direct 2>/dev/null) ||
+               ! _link=$(_xhttp_link_from_outbound "${_module}" "${_outbound}") ||
+               ! _link=$(plugin_filter_links "${_module}" <<< "${_link}") || [ -z "${_link}" ]; then
+                _unavailable+=("${_name}")
+                continue
+            fi
+            _menu_nodes_append "$_name" "$_link" "$_outbound" direct || return 1
+            continue
+        fi
+        _outbound=''
+        if _plugin_has_capability "$_module" encryption && _enc_enabled "$_module"; then
+            if ! _outbound=$(_enc_outbound "$_module") ||
+                ! _links=$(_enc_link_from_outbound "$_module" "$_outbound" | plugin_filter_links "$_module") ||
+                [ -z "$_links" ]; then
+                _unavailable+=("$(module_label "$_module")")
+                continue
+            fi
+        elif ! _links=$(plugin_collect_links "${_module}" 2>/dev/null) || [ -z "${_links}" ]; then
+            _unavailable+=("$(module_label "${_module}")")
+            continue
+        fi
+        _count=0
+        while IFS= read -r _link; do
+            _count=$((_count + 1))
+            _name="$(module_label "${_module}")"
+            [ "${_count}" -eq 1 ] || _name+=" · ${_count}"
+            if [ -n "$_outbound" ]; then
+                _menu_nodes_append "$_name" "$_link" "$_outbound" direct || return 1
+            else
+                _menu_nodes_append "$_name" "$_link" "" link || return 1
+            fi
+        done <<< "${_links}"
+    done
+    _total=${#_node_links[@]}
+    if [ "${#_unavailable[@]}" -gt 0 ]; then
+        log_warn "无法生成节点，请检查必填配置和服务器地址：${_unavailable[*]}"
+    fi
+    if [ "${_total}" -eq 0 ]; then
+        _menu_node_health
+        [ "${#_unavailable[@]}" -ne 0 ] || log_info '没有已启用的入站'
+        _pause
+        return 0
+    fi
+    log_title '节点链接'
+    _menu_node_health
+    for _link in "${_node_links[@]}"; do _print_link "${_link}"; done
+    if [ "${_total}" -eq 1 ]; then _menu_node_formats 0; return; fi
+    while true; do
+        log_title '节点高级格式'
+        _menu_node_health
+        for _index in "${!_node_names[@]}"; do
+            _menu_print_action "$((_index + 1))" "${_node_names[_index]} · ${_node_links[_index]%%://*} · 已启用"
+        done
+        _menu_print_back
+        prompt '选择节点 (0 返回): ' _choice || return 0
+        if [ "${_choice}" = 0 ]; then return 0
+        elif _menu_index_valid "${_choice}" "${_total}"; then
+            _menu_node_formats "$((_choice - 1))"
+        else
+            log_error '无效节点编号'
+        fi
+    done
+}
+
+# XHTTP profiles, advanced settings and protocol workbench
+# ==============================================================================
 _unified_runtime_fn_or_plan() {
     local _runtime="$1" _plan_fn="$2"
     shift 2
@@ -9940,7 +9763,7 @@ _xhttp_store_profile() {
         if jq -e '(.split | type) == "object" and .split.mode == null' <<< "${_profile}" >/dev/null; then
             _old_split=$(st_get '.argo.xhttp.split') || return 1
             _old_split=${_old_split:-null}
-            _profile=$(jq -c --argjson old "${_old_split}" '
+            _profile=$(jq -c --rawfile old <(printf '%s' "${_old_split}") '($old | fromjson) as $old |
                 .split.mode = (if ($old | type) == "object" then ($old.mode // "packet-up") else "auto" end)
             ' <<< "${_profile}") || return 1
         fi
@@ -10014,83 +9837,8 @@ _xhttp_set_profile() {
 
 _argo_xhttp_set_profile() { _xhttp_set_profile argo "$@"; }
 
-_xhttp_export_vless_outbound() {
-    jq -e --arg m "${4:-}" --arg address "$1" --argjson port "$2" --argjson raw "$3" "$_ENC_CHECK"'
-        .uuid as $uuid | .[$m] as $v |
-        (if $m!="" and $v.enc.enabled==true then
-            $v.enc | select(valid_pair) as $pair |
-            {encryption:$pair.encryption,vision:($pair.vision!=false)}
-         else {encryption:"none",vision:false} end) as $enc |
-        ($raw | if $enc.encryption!="none" and $v.edge_tls==false and $m!="reality"
-            then .security="none"|del(.tlsSettings) else . end) as $stream |
-        {protocol:"vless",settings:{vnext:[{address:$address,port:$port,users:[({id:$uuid,encryption:$enc.encryption} + if $enc.encryption=="none" or $enc.vision==false then {} else {flow:"xtls-rprx-vision"} end)]}]},
-         streamSettings:$stream}' <<< "$_G_STATE"
-}
-
-_argo_xhttp_export_json() {
-    local _stream _address _port
-    _stream=$(_argo_xhttp_client_stream "$1") || return 1
-    if [ "$1" = split ]; then
-        _address=$(platform_get_realip) || return 1
-        _port=$(st_get '.argo.xhttp.split.port') || return 1
-    else
-        _address=$(st_get '.argo.edge_address // .cfip') || return 1
-        if _argo_temporary && [ -z "$(st_get '.argo.edge_address')" ]; then
-            _address=$(jq -r '.xhttpSettings.host' <<< "$_stream") || return 1
-        fi
-        _port=$(_edge_port argo) || return 1
-    fi
-    _address="${_address#[}"
-    [ -n "${_address%]}" ] || return 1
-    _xhttp_export_vless_outbound "${_address%]}" "${_port}" "${_stream}" argo
-}
-
-_argo_xhttp_mihomo_warn_differences() {
-    local _outbound="${1:-}" _warnings
-    [ -n "${_outbound}" ] || _outbound=$(_argo_xhttp_export_json split) || return 1
-    _warnings=$(jq -r '
-        .streamSettings as $stream |
-        $stream.xhttpSettings.extra.downloadSettings as $down |
-        [if $down.xhttpSettings.extra.xPaddingBytes != null and
-             $down.xhttpSettings.extra.xPaddingBytes != $stream.xhttpSettings.extra.xPaddingBytes
-         then "Mihomo 下行没有独立 Padding，会继承上行值" else empty end,
-         if ([$down | .. | objects | select(has("sockopt"))] | length) > 0 then
-             "Mihomo 下行没有独立 sockopt，拨号设置由上下行共享"
-         else empty end,
-         if ($down.xhttpSettings.extra.xmux | type) == "object" and
-            ($stream.xhttpSettings.extra.xmux | type) != "object"
-         then "Mihomo 1.19.34 下行复用设置需要上行同时提供 reuse-settings 才会启用管理器"
-         else empty end] | .[]
-    ' <<< "${_outbound}") || return 1
-    [ -n "${_warnings}" ] || return 0
-    while IFS= read -r _warning; do [ -z "${_warning}" ] || log_warn "${_warning}"; done <<< "${_warnings}"
-}
-
-_argo_xhttp_export_mihomo() {
-    local _outbound="${1:-}"
-    [ -n "${_outbound}" ] || _outbound=$(_argo_xhttp_export_json split) || return 1
-    jq "$_MIHOMO_XHTTP"'
-        .settings.vnext[0] as $peer | .streamSettings as $stream |
-        $stream.xhttpSettings.extra.downloadSettings as $down |
-        ($down.xhttpSettings | {path,host,headers:(.headers // .extra.headers),
-                               "reuse-settings":(.extra.xmux | reuse_settings)}) +
-        {server:$down.address, port:$down.port, tls:true, servername:$down.tlsSettings.serverName,
-         "client-fingerprint":$down.tlsSettings.fingerprint,
-         alpn:$down.tlsSettings.alpn, "skip-cert-verify":$down.tlsSettings.allowInsecure,
-         "reality-opts":{"public-key":""}} | omit_null | . as $download |
-        {proxies: [{name:"Argo-XHTTP-Split", type:"vless", server:$peer.address,
-                    port:$peer.port, uuid:$peer.users[0].id, udp:true, tls:true, network:"xhttp",
-                    servername:$stream.realitySettings.serverName,
-                    "client-fingerprint":$stream.realitySettings.fingerprint,
-                    "reality-opts":{"public-key":$stream.realitySettings.password,
-                                    "short-id":$stream.realitySettings.shortId,
-                                    "support-x25519mlkem768":true},
-                    "xhttp-opts": ($stream.xhttpSettings | xhttp_opts | . + {"download-settings":$download})}]}
-    ' <<< "${_outbound}"
-}
-
 _argo_xhttp_render_status() {
-    jq -r --argjson server "$(_xhttp_server_extra argo)" --arg legacy "$(xpad_of argo)" '
+    jq -r --rawfile server <(printf '%s' "$(_xhttp_server_extra argo)") --arg legacy "$(xpad_of argo)" '($server | fromjson) as $server |
         ((.client // {}) | .xmux // {}) as $xmux |
         "模式 \(.mode // "auto") · Padding \(
             if .server == null and $legacy == "true" then "旧版设置"
@@ -10115,22 +9863,11 @@ _xhttp_edit_advanced() {
     done
 }
 
-# 读取已保存的 XHTTP 配置时，将旧版占位值和 Argo 的旧下行安全层视为缺省。
-_xhttp_saved_profile() {
-    st_get '.[$id].xhttp | (if type == "object" then
-        with_entries(select(((.key | IN("server", "client", "mode")) and (.value == false)) | not)) |
-        if $id == "argo" and (.split.download | type == "object") then
-            del(.split.download.realitySettings) |
-            if (.split.download.security | IN("reality", "none")) then del(.split.download.security) else . end
-        else . end
-        else null end) | tojson' --arg id "$1"
-}
-
 _xhttp_edit_field() {
     local _module="$1" _runtime="$2" _field="$3" _label="$4" _raw _profile _server
     _server=$(_xhttp_server_extra "${_module}") || return 1
     while prompt "${_label}（空行返回）: " _raw '' && [ -n "${_raw}" ]; do
-        _profile=$(_xhttp_saved_profile "${_module}" | jq -c '
+        _profile=$(_xhttp_saved_profile "${_module}" | jq -c '($server | fromjson) as $server |
             ($path | split(".")) as $field | (. // {}) |
             if $field[0] == "server" then .server //= $server
             elif $field[0] == "client" then .client //= {} | .client.xmux //= {}
@@ -10138,7 +9875,7 @@ _xhttp_edit_field() {
             if $value == "-" and $path == "mode" and $inbound_id != "argo" then .mode = "auto"
             elif $value == "-" and $path != "split.port" then delpaths([$field])
             else setpath($field; if ($value | test("^[0-9]+$")) then $value | tonumber else $value end) end
-        ' --arg inbound_id "${_module}" --arg path "${_field}" --arg value "${_raw}" --argjson server "${_server}")
+        ' --arg inbound_id "${_module}" --arg path "${_field}" --rawfile value <(printf '%s' "${_raw}") --rawfile server <(printf '%s' "${_server}"))
         if "_${_module}_xhttp_set_profile" "${_runtime}" "${_profile}"; then
             return 0
         fi
@@ -10288,15 +10025,6 @@ _vlquic_xhttp_set_profile() { _xhttp_set_profile vlquic "$@"; }
 
 _ff_xhttp_render_status() { _xhttp_render_status_with_legacy_padding ff; }
 
-_ff_xhttp_export_json() {
-    local _ip _stream
-    _ip=$(platform_get_realip)
-    [ -n "${_ip}" ] || { log_warn "无法获取服务器 IP，FreeFlow 节点已跳过"; return 1; }
-    _stream=$(_ff_xhttp_client_stream "${_ip}") || return 1
-    _ip="${_ip#[}"; _ip="${_ip%]}"
-    _xhttp_export_vless_outbound "${_ip}" "$(port_of ff)" "${_stream}" ff
-}
-
 _vlquic_xhttp_render_status() {
     jq -r '
         "  当前模式 \(.mode // "auto") · Padding \(.server.xPaddingBytes // "Xray 默认")",
@@ -10304,20 +10032,12 @@ _vlquic_xhttp_render_status() {
     ' <<< "$(st_get '.vlquic.xhttp // {}')"
 }
 
-_vlquic_xhttp_export_json() {
-    local _domain _stream
-    _domain=$(st_get '.vlquic.domain')
-    [ -n "${_domain}" ] || { log_warn "请先配置 VLESS-XHTTP-H3 域名，再导出出站 JSON"; return 1; }
-    _stream=$(_vlquic_xhttp_client_stream "${_domain}") || return 1
-    _xhttp_export_vless_outbound "${_domain}" "$(port_of vlquic)" "${_stream}"
-}
-
 _reality_xhttp_render_status() { _xhttp_render_status_with_legacy_padding reality; }
 
 _xhttp_render_status_with_legacy_padding() {
     local _module="$1" _server
     _server=$(_xhttp_server_extra "${_module}") || return 1
-    jq -r --argjson server "${_server}" --arg legacy "$(xpad_of "${_module}")" '
+    jq -r --rawfile server <(printf '%s' "${_server}") --arg legacy "$(xpad_of "${_module}")" '($server | fromjson) as $server |
         "  当前模式 \(.mode // "auto") · Padding \(
             if .server == null and $legacy == "true" then "旧版设置"
             else $server.xPaddingBytes // "Xray 默认" end)",
@@ -10325,24 +10045,7 @@ _xhttp_render_status_with_legacy_padding() {
     ' <<< "$(st_get '.[$id].xhttp // {}' --arg id "${_module}")"
 }
 
-_reality_xhttp_export_json() {
-    local _address _stream
-    _stream=$(_reality_xhttp_client_stream) || return 1
-    _address=$(platform_get_realip)
-    _address="${_address#[}"; _address="${_address%]}"
-    [ -n "${_address}" ] || { log_warn "无法获取服务器 IP，Reality 节点已跳过"; return 1; }
-    _xhttp_export_vless_outbound "${_address}" "$(port_of reality)" "${_stream}" reality
-}
-
 _cforigin_xhttp_set_profile() { _xhttp_set_profile cforigin "$@"; }
-
-_cforigin_xhttp_export_json() {
-    local _domain _stream
-    _domain=$(st_get '.cforigin.domain') || return 1
-    [ -n "${_domain}" ] || { log_warn "请先配置 CF Origin 域名，再导出出站 JSON"; return 1; }
-    _stream=$(_cforigin_xhttp_client_stream) || return 1
-    _xhttp_export_vless_outbound "$(st_get '.cforigin.edge_address // .cforigin.domain')" "$(_edge_port cforigin)" "${_stream}" cforigin
-}
 
 _cforigin_xhttp_render_status() {
     jq -r --arg edge_h3 "$(st_get '.cforigin.edge_h3')" '
@@ -10351,8 +10054,6 @@ _cforigin_xhttp_render_status() {
         "  Edge HTTP/3 \(if $edge_h3 == "true" then "已启用（实验性）" else "已关闭" end)"
     ' <<< "$(st_get '.cforigin.xhttp // {}')"
 }
-
-
 
 _direct_xhttp_menu() {
     local _module="$1" _runtime="$2" _transport="$3" _choice _mode _profile _input _label
@@ -10424,63 +10125,8 @@ unified_menu_http() {
     _workpage http "${1:-install}"
 }
 
-install_wizard_render() {
-    log_title 'Xray-2go · 首次部署'
-    _menu_print_action 1 '快速部署 Reality（VLESS + Reality TCP）'
-    _menu_print_action 2 'VLESS Encryption（TCP + Vision）'
-    _menu_print_action 3 'CDN 回源（WebSocket / XHTTP + 加密）'
-    _menu_print_action 4 '快速部署 Argo（临时 / 固定隧道）'
-    _menu_print_action 5 '自定义部署'
-    _menu_print_action 0 '退出'
-}
-install_wizard_confirm() {
-    local _preview_stamp='' _preview_rules=''
-    local _c
-    clear; echo ""
-    log_title "══ 确认部署 ══"
-    _install_plan_rows confirm
-    if [ "$(st_get '.cforigin.enabled')" = true ] && [ "${#_CFORIGIN_ISSUE[@]}" -gt 0 ]; then
-        printf '  CF-Origin 证书将在确认部署后签发。\n'
-    fi
-    if [ "$(st_get '.vlquic.enabled')" = true ] && [ "${#_VLQUIC_ISSUE[@]}" -gt 0 ]; then
-        printf '  XHTTP-H3 证书将在确认部署后签发。\n'
-    fi
-    _hr
-    printf "  ${C_YLW}安装前会再次执行完整校验；确认后才开始安装。${C_RST}\n"
-    _install_check_port_conflicts preview || return 1
-    prompt "确认开始部署？(y/N): " _c || return 1
-    case "${_c:-}" in
-        y|Y|yes|YES) install_execute_current_plan interactive ;;
-        *) log_info "已取消本次部署"; return 2 ;;
-    esac
-}
-
-install_wizard_require_argo_domain() {
-    local _domain
-    while true; do
-        _domain=$(st_get '.argo.domain')
-        [ -n "${_domain}" ] && [ "${_domain}" != "null" ] && return 0
-        install_plan_argo_update_domain || return 1
-        _domain=$(st_get '.argo.domain')
-        [ -n "${_domain}" ] && [ "${_domain}" != "null" ] && return 0
-        log_error "Argo 域名是必填项，请重新输入"
-    done
-}
-
-install_wizard_require_argo_auth() {
-    local _token _cred
-    while true; do
-        _token=$(st_get '.argo.token')
-        _cred=$(st_get '.argo.cred_b64')
-        { [ -n "${_token}" ] && [ "${_token}" != "null" ]; } || { [ -n "${_cred}" ] && [ "${_cred}" != "null" ]; } && return 0
-        install_plan_argo_update_auth || return 1
-        _token=$(st_get '.argo.token')
-        _cred=$(st_get '.argo.cred_b64')
-        { [ -n "${_token}" ] && [ "${_token}" != "null" ]; } || { [ -n "${_cred}" ] && [ "${_cred}" != "null" ]; } && return 0
-        log_error "Argo 凭证是必填项，请重新输入"
-    done
-}
-
+# Module workbench editing and snapshot-based actions
+# ==============================================================================
 # 仅忽略明确属于客户端的字段，其他变更仍走完整服务端校验。
 _workpage_scope() {
     jq -ers --arg m "$1" '
@@ -10598,11 +10244,12 @@ _workpage_ui_table() {
 _workpage_rows() {
     local _id=${1:-} _mode=${2:-} _dirty=${3:-} _notice=${4:-}
     jq --arg m "$_id" --arg mode "$_mode" --arg dirty "$_dirty" \
-        --arg heading "$(module_label "$_id")" --arg notice "$_notice" "$_EDGE_PORT"'
+        --arg heading "$(module_label "$_id")" --arg notice "$_notice" "$_EDGE_PROFILES"'
         def yn: if . then "开" else "关" end;
         def shown($fallback): if .==null or .=="" then $fallback else tostring end;
         . as $root | .[$m] as $v | .ports[$m] as $p |
-        ($m=="cforigin" or ($m=="argo" and $v.auth_protocol=="vless")) as $fixed_edge |
+        (if $m=="argo" or $m=="cforigin" then edge_profiles($m) else null end) as $edge |
+        ($edge.mode=="fixed-dual") as $fixed_edge |
         ($v.enc.enabled | yn) as $e |
         (if $v.protocol=="ws" then "WebSocket" elif $v.protocol=="xhttp" then "XHTTP"
          else $v.protocol end) as $transport |
@@ -10617,7 +10264,7 @@ _workpage_rows() {
             ["warn","HTTP 明文入口暴露 Host 和路径，请检查 HTTPS 重定向"],
             (if $v.enc.enabled then empty else
                 ["warn","未启用 VLESS 加密，HTTP 节点是明文 VLESS，需确认后生成"] end)
-         elif $m=="argo" and $v.edge_tls==false then
+         elif $m=="argo" and $v.auth_protocol=="trojan" and $edge.profiles[0].tls==false then
             ["warn","明文入口暴露 Host 和路径，请检查 HTTPS 重定向"]
          else empty end),
         (if $m=="argo" and $v.mode=="temporary" then
@@ -10644,9 +10291,11 @@ _workpage_rows() {
              else ["row","4","用户名",$v.user], ["row","5","密码","隐藏 · 选择此项修改"] end)
          end),
         (if $m=="argo" or $m=="cforigin" then
-            (if $fixed_edge then ["row","-","节点入口","HTTP 80 · HTTPS 443"]
-             else ["row","4","客户端 TLS",($v.edge_tls!=false|yn)],
-                  ["row","6","入口端口",edge_port($m)] end),
+            (if $fixed_edge then ["row","-","节点入口",($edge | edge_profile_text)]
+             elif $m=="argo" and $v.auth_protocol=="trojan" then
+                ["row","4","客户端 TLS",($edge.profiles[0].tls|yn)],
+                ["row","6","入口端口",$edge.profiles[0].port]
+             else empty end),
             (if $m=="cforigin" then ["row","3","回源端口",$p], ["row","5","VLESS 加密",$e]
              elif $v.auth_protocol=="vless" then ["row","3","VLESS 加密",$e] else empty end)
          else empty end),
@@ -10672,10 +10321,10 @@ _workpage_rows() {
             ["row","7","入口地址",($v.edge_address|shown("随域名"))],
             ["row","8","路径",$v.path], ["row","9","回源证书",("TLS "+($v.origin_tls|yn))],
             ["row","l","监听",$v.listen],
-            (if $v.protocol=="xhttp" and ($v.edge_tls!=false or $v.edge_dual==true) then
+            (if $v.protocol=="xhttp" and any($edge.profiles[]; .tls) then
                 ["row","h","H3",($v.edge_h3|yn)] else empty end)
          elif $m=="reality" then ["row","5","目标网站","编辑目标网站"]
-         elif $m=="ff" then ["row","3","Host / 路径",(($v.host|shown("随地址"))+" · "+($v.path // "/"))]
+         elif $m=="ff" then ["row","3","路径",($v.path // "/")]
          else
             ["row","3","监听",$v.listen],
             (if $m=="ss2022" then
@@ -10731,10 +10380,8 @@ _workpage_edit() {
             fi
             st_set '.[$m].enabled |= not' --arg m "$_id" ;;
         cforigin:1|argo:2)
-            local _extra=''
-            if [ "$_id" = cforigin ] && ! _enc_enabled cforigin; then _extra='3 HTTPUpgrade   '; fi
-            prompt "1 WebSocket   2 XHTTP   ${_extra}0 返回: " _value || return 1
-            case "$_value" in 1) _value=ws ;; 2) _value=xhttp ;; 3) [ -n "$_extra" ] || return 1; _value=httpupgrade ;; *) return 1 ;; esac
+            prompt "1 WebSocket   2 XHTTP   0 返回: " _value || return 1
+            case "$_value" in 1) _value=ws ;; 2) _value=xhttp ;; *) return 1 ;; esac
             st_set '.[$m].protocol=$n' --arg m "$_id" --arg n "$_value" ;;
         cforigin:2) install_plan_cforigin_update_domain ;;
         cforigin:3) install_plan_cforigin_update_origin_port ;;
@@ -10821,7 +10468,7 @@ _workpage_edit() {
         reality:3) install_plan_reality_update_sni ;;
         reality:5) _reality_site_menu 0 ;;
         ff:1) install_plan_ff_update_mode ;;
-        ff:3) install_plan_ff_update_host_or_path ;;
+        ff:3) install_plan_ff_update_path ;;
         ss2022:4) install_plan_ss2022_update_method ;;
         ss2022:r)
             prompt '保存后旧客户端将失效，确认重置密钥？(y/N): ' _value || return 1
@@ -10853,9 +10500,7 @@ _workpage_edit() {
 _workpage_ready() {
     local _id=$1
     [ "$(st_get '.[$m].enabled' --arg m "$_id")" = true ] || return 0
-    if is_standalone && [ "$(port_of "$_id")" = "${SERVER_PORT:-}" ]; then
-        log_error '不能使用 SSH 端口'; return 1
-    fi
+    _port_check_reserved "$(port_of "$_id")" || return 1
     if [[ $_id == argo || $_id == cforigin ]]; then
         _edge_validate "$_id" || return 1
     elif [ "$_id" = ff ] && _enc_enabled ff; then
@@ -10882,9 +10527,22 @@ _workpage_ready() {
     esac
 }
 
+# 只允许在已完成回滚且磁盘基线未变时重试。申请证书可能已有远端副作用。
+_workpage_retry() {
+    [ "$_workpage_rolled_back" = 1 ] && [ "$_G_STATE_DISK" = "$_disk_before" ] &&
+        _st_check_disk_state || return 1
+    if (( ${#_CFORIGIN_ISSUE[@]} + ${#_VLQUIC_ISSUE[@]} )); then
+        log_warn '请先核对证书签发结果，再重新配置'
+        return 1
+    fi
+    prompt '已回滚，保留本次修改并返回编辑？(y/N): ' _answer && [[ $_answer = [yY] ]] || return 1
+    _G_STATE=$_previous
+}
+
 _workpage() {
     local _preview_stamp='' _preview_rules=''
-    local _id=$1 _mode=$2 _base=$_G_STATE _key _answer _dirty _was _rc _previous _action
+    local _id=$1 _mode=$2 _base=$_G_STATE _key _answer _dirty _was _rc _previous _pre_ready _action
+    local _workpage_rolled_back=0 _disk_before
     local _rows _notice=''
     local -a _cf=("${_CFORIGIN_ISSUE[@]}") _vl=("${_VLQUIC_ISSUE[@]}")
     if [ "$_mode" = runtime ]; then _manage_module_entry_check || return 1; fi
@@ -10895,7 +10553,10 @@ _workpage() {
         _rows=$(_workpage_rows "$_id" "$_mode" "$_dirty" "$_notice") || break
         _workpage_ui_table <<< "$_rows" || break
         _notice=''
-        prompt '选择工作台操作: ' _key || break
+        prompt '选择工作台操作: ' _key || {
+            if [ -n "$_dirty" ]; then log_warn '输入已结束，未保存的修改已放弃'; fi
+            break
+        }
         case "$_key" in
             ""|0|c) ;;
             *)
@@ -10912,37 +10573,45 @@ _workpage() {
                 break ;;
             '')
                 if [ "$_mode" = runtime ] && [ -z "$_dirty" ]; then log_info '没有待保存的修改'; continue; fi
+                _pre_ready=$_G_STATE
                 _previous=$_G_STATE
+                _disk_before=$_G_STATE_DISK
+                _workpage_rolled_back=0
                 _workpage_ready "$_id" || continue
+                _previous=$_G_STATE
                 if [ "$_mode" = install ]; then
                     log_ok '已加入安装计划'
                     return 0
                 fi
                 if [ "$_mode" = quick ]; then
                     _install_check_port_conflicts preview || continue
-                    if [ "$_previous" != "$_G_STATE" ]; then
+                    if [ "$_pre_ready" != "$_G_STATE" ]; then
                         _workpage_render "$_id" quick ''
                         prompt '确认开始部署？(y/N): ' _answer || break
                         [[ $_answer = [yY] ]] || continue
                     fi
-                    if install_execute_current_plan interactive; then
+                    if install_execute_current_plan menu; then
                         log_ok '部署完成'
                         return 0
                     else
                         _rc=$?
                         log_error "部署失败（$_rc）"
+                        _workpage_retry && continue
                         return "$_rc"
                     fi
                 fi
                 if _transaction_run '保存入站' _workpage_apply "$_id" "$_was" "$_base"; then
                     log_ok '入站配置已保存'
-                    _notice='已保存并应用'
+                    _notice='已保存'
                     _base=$_G_STATE
                     _was=$(st_get '.[$m].enabled' --arg m "$_id")
                 else
                     _rc=$?
-                    _G_STATE=$_base
                     log_error "保存失败（$_rc），请核对服务状态"
+                    _workpage_retry && continue
+                    _G_STATE=$_base
+                    _CFORIGIN_ISSUE=("${_cf[@]}")
+                    _VLQUIC_ISSUE=("${_vl[@]}")
                     return "$_rc"
                 fi ;;
             v|u|9|4|5|k|h|j)
@@ -10980,104 +10649,712 @@ _workpage() {
     return 0
 }
 
-_quick_deploy() {
-    local _id=$1 _before=$_G_STATE _rc=0 _path _port=443
-    local -a _old_cf=("${_CFORIGIN_ISSUE[@]}") _old_vl=("${_VLQUIC_ISSUE[@]}")
-    if is_standalone && [ -n "${SERVER_PORT:-}" ] && [ "$_id" != argo ]; then
-        prompt "平台分配给 $(module_label "$_id") 的 TCP 端口（不要填写 SSH 端口）: " _port || return 1
-        val_port "$_port" >/dev/null && [ "$_port" != "$SERVER_PORT" ] || return 1
-        _port_mgr_probe tcp "$_port" || _rc=$?
-        [ "$_rc" = 1 ] || return 1
-        _rc=0
-    elif [ "$_id" = cforigin ]; then _port=80; fi
-    if [ "$_id" = reality ]; then
-        if is_standalone && [ -n "${SERVER_PORT:-}" ]; then
-            preset_apply_reality_tcp_default "$_port" || return 1
+_edge_single_port_valid() {
+    local _scheme=HTTPS
+    [ "$(st_get '.[$m].edge_tls' --arg m "$1")" != false ] || _scheme=HTTP
+    cf_edge_port_valid "$2" "$_scheme"
+}
+
+cforigin_print_cloudflare_hint() {
+    local _plan _domain _edge _origin _tls _proto _edge_h3 _enc
+    _plan=$(_edge_resolve_service_plan cforigin <<< "$_G_STATE") || return 1
+    jq -e '.enabled' <<< "$_plan" >/dev/null || return 0
+    jq -e '.topologies.normal.static_eligible' <<< "$_plan" >/dev/null || return 1
+    _domain=$(st_get '.cforigin.domain')
+    _edge=$(jq -er "$_EDGE_PROFILES"'.edge | edge_profile_text' <<< "$_plan") || return 1
+    IFS=$'	' read -r _origin _tls _proto _edge_h3 _enc <<< "$(jq -r '
+        [.origin.port, .origin.tls, .transport.kind, (.legacy_edge.edge_h3==true), .auth.vless_encryption] |
+        map(tostring) | @tsv' <<< "$_plan")"
+    echo ""
+    log_title "Cloudflare Origin 回源配置提示"
+    printf "  DNS: %s -> VPS IP，Proxy status: Proxied / 橙云\n" "${_domain:-<你的域名>}"
+    printf "  Origin Rule: Hostname equals %s -> Destination Port Override: %s\n" "${_domain:-<你的域名>}" "${_origin}"
+    printf '  客户端入口: %s；Xray 源站回源端口: %s\n' "$_edge" "$_origin"
+    if [ "$_enc" != true ]; then
+        printf '  VLESS Encryption 未启用：HTTP 节点是明文 VLESS，非交互导出会跳过。\n'
+    fi
+    if [ "${_tls}" = "true" ]; then
+        printf "  SSL/TLS: 建议 Full 或 Full strict；源站 Xray 已按 TLS 回源生成配置。\n"
+    else
+        printf "  SSL/TLS: 当前为明文 HTTP 回源，需要 Flexible 或等效配置，不推荐。\n"
+    fi
+    if [ "${_proto}" = "xhttp" ] && [ "${_edge_h3}" = "true" ]; then
+        printf "  HTTP/3: 已生成客户端到 Cloudflare Edge 的实验性 HTTP/3 链接参数；需 Cloudflare Network 启用 HTTP/3，且客户端支持 XHTTP H3 extra。\n"
+        printf "  注意: 这不是 H3/QUIC 源站回源；Cloudflare 到源站仍按普通 HTTP 代理回源处理。失败可回退普通 XHTTP/WS。\n"
+    fi
+    printf "  注意: 节点链接端口写 %s，不要写源站回源端口 %s。\n" "${_edge}" "${_origin}"
+}
+
+_edge_toggle_tls() {
+    local _id=$1 _port _next=HTTP _tls=false _default=80
+    if [ "$(st_get '.[$m].edge_tls' --arg m "$_id")" = false ]; then
+        _next=HTTPS; _tls=true; _default=443
+    fi
+    _port=$(_edge_port "$_id") || return 1
+    if [ "$(_edge_scheme "$_port")" != "$_next" ]; then
+        if [[ $_port == 443 || $_port == 80 ]]; then
+            _port=$_default
         else
-            preset_apply_reality_tcp_default || return 1
+            prompt "切换为 $_next，请输入对应端口（0 取消）: " _port || return 1
+            [[ -n $_port && $_port != 0 ]] || return 1
+        fi
+    fi
+    cf_edge_port_valid "$_port" "$_next" || return 1
+    st_set '.[$m].edge_tls=$tls | .[$m].edge_port=$p' --arg m "$_id" --argjson tls "$_tls" --argjson p "$_port"
+}
+
+_workbench_certificates() {
+    local -a _cert_issue_plan=()
+    local _cert_plan_saved=0
+    _menu_certificates "$@"
+    if [ "${_cert_plan_saved}" -eq 1 ]; then
+        case "$1" in
+            cforigin) _CFORIGIN_ISSUE=("${_cert_issue_plan[@]}") ;;
+            vlquic) _VLQUIC_ISSUE=("${_cert_issue_plan[@]}") ;;
+        esac
+    fi
+}
+
+_menu_certificates() {
+    local _module="$1" _runtime="$2" _cert_draft='' _cert_source='' _expires _path _domain _choice _confirm
+    local _affected _id _rc
+    local -a _VLQUIC_ISSUE=() _CFORIGIN_ISSUE=()
+    while true; do
+        log_title "$(module_label "${_module}") / 证书"
+        _domain=$(st_get '.[$id].domain' --arg id "${_module}")
+        _path=$(st_get '.[$id].cert' --arg id "${_module}")
+        if [ -n "${_path}" ]; then
+            _expires=$(LC_ALL=C openssl x509 -noout -enddate -in "${_path}" 2>/dev/null) || _expires='有效期无法读取'
+            printf '  %s · 到期时间 %s\n' "${_domain}" "${_expires#notAfter=}"
+            _cert_schedule_status "$(st_get '.[$id].acme_method' --arg id "${_module}")"
+
+            if ! openssl x509 -noout -checkend 0 -in "${_path}" >/dev/null 2>&1; then
+                log_warn '证书已过期或无法读取'
+            fi
+        elif [ "${_module}" = cforigin ] && [ -n "${_domain}" ] && [ "$(st_get '.cforigin.origin_tls')" = false ]; then
+            printf '  %s · 明文 HTTP 回源\n' "${_domain}"
+        else
+            printf '  %s · 尚无证书\n' "${_domain:-未配置域名}"
+        fi
+        _menu_print_action 1 '配置证书'
+        if [ -n "${_cert_draft}" ]; then _menu_print_action 2 '重试刚才的配置'; fi
+        if [ "$_runtime" = 1 ] && [ -n "$_path" ]; then _menu_print_action 3 '启用受控续期并应用 ACME 证书'; fi
+        _menu_print_back
+        prompt '选择证书操作: ' _choice || return 0
+        case "${_choice}" in
+            0) return 0 ;;
+            1) _cert_read_draft "${_module}" || continue ;;
+            2) [ -n "${_cert_draft}" ] || { log_error '没有待重试的配置'; continue; } ;;
+            3) [ "$_runtime" = 1 ] && [ -n "$_path" ] || continue
+               _cert_hook_available || { log_error '请先在维护中更新脚本'; continue; }
+               _menu_confirm_interrupt '重新安装 ACME 证书并注册续期回调' || continue
+               _renew_certificate "$_domain" 1 || log_error '启用失败，请确认当前域名使用脚本管理的 ACME 证书'
+               continue ;;
+
+            *) log_error '无效证书操作'; continue ;;
+        esac
+        _domain=$(jq -r '.domain' <<< "${_cert_draft}")
+        while true; do
+            printf '  域名 %s · 来源 %s\n' "${_domain}" "${_cert_source}"
+            if [ "${_runtime}" -eq 1 ]; then
+                _affected=$(_cert_preview "${_module}" "${_domain}") || continue 2
+                if [ -n "${_affected}" ]; then
+                    printf '  可能受影响的已启用入站\n'
+                    for _id in ${_affected}; do printf '  · %s\n' "$(module_label "${_id}")"; done
+                    printf '  Xray 可能重新加载。若已停止，重启可能将它启动。\n'
+                fi
+            fi
+            prompt '确认提交证书配置？(y/N): ' _confirm || return 0
+            [ "${_confirm,,}" = y ] || continue 2
+            [ "${_runtime}" -eq 1 ] || break
+            _rc=0
+            _cert_submit_draft "${_module}" "${_affected}" || _rc=$?
+            case "${_rc}" in
+                0) break ;;
+                75) : ;;
+                *) _pause; continue 2 ;;
+            esac
+        done
+        if [ "${_runtime}" -ne 1 ]; then
+            st_set '.[$id] += $draft' --arg id "${_module}" --argjson draft "${_cert_draft}" || continue
+            # 交给外层工作台保存签发计划。
+            if [ "${_module}" = cforigin ]; then
+                _cert_issue_plan=("${_CFORIGIN_ISSUE[@]}")
+            else
+                _cert_issue_plan=("${_VLQUIC_ISSUE[@]}")
+            fi
+            _cert_plan_saved=1
+            log_ok '证书配置已写入部署计划'
+            return 0
+        fi
+        _cert_draft=''
+        _VLQUIC_ISSUE=(); _CFORIGIN_ISSUE=()
+    done
+}
+
+# Interactive menus
+# ==============================================================================
+
+# ── 单文件模块注册表 / 管理子菜单辅助 ─────────────────────────────────────────
+
+# 集中维护模块 ID 与公共动作处理器；专用字段动作仍在 module_dispatch 中显式列出。
+
+declare -A _MODULE_LABELS=(
+    [argo]="Argo"
+    [ff]="FreeFlow"
+    [reality]="Reality"
+    [vltcp]="VLESS-TCP"
+    [vlquic]="VLESS-XHTTP-H3"
+    [cforigin]="CF Origin"
+    [socks]="SOCKS5"
+    [http]="HTTP 代理"
+    [ss2022]="Shadowsocks 2022"
+)
+# 通用动作按命名约定绑定；只有非标准名称或处理目标需要单独声明。
+declare -A _MODULE_MENU_FN=([ff]=unified_menu_freeflow) _MODULE_RESTART_TARGET=([argo]=argo)
+declare -A _MODULE_ENABLE_FN=() _MODULE_DISABLE_FN=() _MODULE_UNINSTALL_FN=()
+declare -A _MODULE_UPDATE_PORT_FN=() _MODULE_UPDATE_LISTEN_FN=()
+_module_register_actions() {
+    local _id
+    for _id in "${_BUILTIN_PLUGINS[@]}"; do
+        : "${_MODULE_MENU_FN[$_id]:=unified_menu_$_id}" "${_MODULE_RESTART_TARGET[$_id]:=xray}"
+        _MODULE_ENABLE_FN[$_id]="module_${_id}_enable"
+        _MODULE_DISABLE_FN[$_id]="module_${_id}_disable"
+        _MODULE_UNINSTALL_FN[$_id]="module_${_id}_uninstall"
+        _MODULE_UPDATE_PORT_FN[$_id]="module_${_id}_update_port"
+        if declare -F "module_${_id}_update_listen" >/dev/null; then
+            _MODULE_UPDATE_LISTEN_FN[$_id]="module_${_id}_update_listen"
+        fi
+    done
+}
+
+module_registry_has() {
+    local _id="${1:-}"
+    [ -n "${_id}" ] || return 1
+    [ -n "${_MODULE_LABELS[${_id}]-}" ]
+}
+
+module_label() {
+    local _id="${1:-unknown}" _label
+    _label="${_MODULE_LABELS[${_id}]-}"
+    [ -n "${_label}" ] && printf '%s' "${_label}" || printf '%s' "${_id}"
+}
+
+# 每次绘制只读一次状态。输出按模块 ID 索引，不在页面之间缓存。
+_menu_read_summaries() {
+    local _rows _m _detail _status
+    _rows=$(jq -er --arg ids "${1:-$_MODULE_IDS}" "$_EDGE_PROFILES"'
+        . as $s |
+        ($ids | split(" ")[]) as $m | $s[$m] as $v | $s.ports[$m] as $p |
+        if ($v.enabled | type) != "boolean" then error("invalid module state")
+        elif ($v.enabled|not) or ($m=="ff" and $v.protocol=="none") then "未启用"
+        elif $m=="argo" then
+            if ($v.domain // "")=="" then "[未配置域名]"
+            else "[\($v.protocol), \($v.domain), port=\($p)]" end
+        elif $m=="ff" then "\($v.protocol) (path=\($v.path), port=\($p))"
+        elif $m=="reality" then "已启用 (port=\($p), \($v.network), sni=\($v.sni))"
+        elif $m=="vlquic" then "已启用 (udp=\($p), domain=\($v.domain))"
+        elif $m=="cforigin" then
+            "已启用 (\($v.protocol), \(edge_profiles($m)|edge_profile_text), h3=\($v.edge_h3), origin=\($p), domain=\($v.domain))"
+        elif $m=="ss2022" then "已启用 (port=\($p), listen=\($v.listen), method=\($v.method))"
+        else "已启用 (port=\($p), listen=\($v.listen))" end |
+        [$m,.] | @tsv' <<< "$_G_STATE" 2>/dev/null) ||
+        { log_error '无法读取入站状态，请检查状态文件'; return 1; }
+    while IFS=$'\t' read -r _m _detail; do
+        if [[ $_m = argo && $_detail != 未启用 ]]; then
+            _status=$(check_argo) || :
+            _detail="$_status $_detail"
+        fi
+        _summaries[$_m]=$_detail
+    done <<< "$_rows"
+}
+
+module_summary() {
+    local -A _summaries=()
+    module_registry_has "$1" || { printf unknown; return; }
+    _menu_read_summaries "$1" || return 1
+    printf '%s' "${_summaries[$1]}"
+}
+
+module_show_action() {
+    local _mod="${1:-}"
+    if [ "${_mod}" = "all" ]; then
+        config_print_nodes
+    elif module_registry_has "${_mod}"; then
+        config_print_nodes "${_mod}"
+        if [ "${_mod}" = "cforigin" ]; then
+            cforigin_print_cloudflare_hint
         fi
     else
-        _path=$(_crypto_random_hex 12) || return 1
-        install_plan_reset_defaults || return 1
-        st_set '.[$m].enabled=true |
-            .[$m].enc=(if $m=="argo" or $m=="cforigin" then
-                {enabled:true,auth:"x25519",mode:"random",vision:false} else {enabled:true} end) |
-            if $m=="argo" then
-                .argo.mode="temporary"|.argo.path=$p|.argo.edge_tls=true|.argo.edge_dual=true|
-                .argo.http_port=80|.argo.https_port=443|.cfip=null
-            else .ports[$m]=($port|tonumber) |
-                if $m=="cforigin" then
-                    .cforigin += {origin_tls:false,edge_tls:false,edge_dual:true,http_port:80,https_port:443,edge_port:80,path:$p}
-                else . end end' --arg m "$_id" --arg p "/$_path" --arg port "$_port" || return 1
+        log_error "不支持节点展示的模块: ${_mod}"
+        return 1
     fi
-    _workpage "$_id" quick || _rc=$?
-    if [ "$_rc" != 0 ]; then
-        _G_STATE=$_before
-        _CFORIGIN_ISSUE=("${_old_cf[@]}")
-        _VLQUIC_ISSUE=("${_old_vl[@]}")
-    fi
-    return "$_rc"
+    return 0
 }
 
-install_wizard_menu() {
-    local _c _menu_redraw _result _MENU_ACTION_PAUSES=1
+_module_argo_restart_inner() {
+    _argo_activate_tunnel restart || return 1
+    log_ok "${_SVC_TUNNEL} 已重启"
+}
+
+module_restart_action() {
+    local _target="${1:-}"
+    case "${_target}" in
+        xray)
+            _transaction_run "Xray 重启" svc_restart_xray
+            ;;
+        argo)
+            _transaction_run "Argo 重启" _module_argo_restart_inner
+            ;;
+        *)
+            log_error "不支持的重启目标: ${_target}"
+            return 1
+            ;;
+    esac
+}
+
+module_xray_restart() {
+    module_restart_action xray
+}
+
+module_argo_restart() {
+    module_restart_action argo
+}
+
+module_status_action() {
+    local _target="${1:-}"
+    case "${_target}" in
+        xray)
+            case "$(_deployment_state)" in
+                running)     printf 'running'; return 0 ;;
+                failed)      printf 'failed'; return 1 ;;
+                stopped)     printf 'stopped'; return 1 ;;
+                uninstalled) printf 'not installed'; return 2 ;;
+                *)           printf 'unknown'; return 4 ;;
+            esac
+            ;;
+        argo)
+            [ "$(st_get '.argo.enabled')" = "true" ] || { printf 'disabled'; return 3; }
+            [ -f "${ARGO_BIN}" ] || { printf 'not installed'; return 2; }
+            svc_exec status "${_SVC_TUNNEL}" \
+                && { printf 'running'; return 0; } \
+                || { printf 'stopped'; return 1; }
+            ;;
+        *)
+            printf 'unknown'
+            return 1
+            ;;
+    esac
+}
+
+module_registry_dispatch_common() {
+    local _mod="${1}" _action="${2}" _fn _target
+    case "${_action}" in
+        menu)
+            _fn="${_MODULE_MENU_FN[${_mod}]-}"
+            [ -n "${_fn}" ] || { log_error "模块 ${_mod} 未注册菜单处理器"; return 1; }
+            "${_fn}" runtime || return $?
+            _menu_return_to_parent
+            ;;
+        restart)
+            _target="${_MODULE_RESTART_TARGET[${_mod}]-}"
+            [ -n "${_target}" ] || { log_error "模块 ${_mod} 未注册重启目标"; return 1; }
+            module_restart_action "${_target}"
+            ;;
+        show)
+            module_show_action "${_mod}"
+            ;;
+        enable|disable|uninstall)
+            if [ "${_action}" = "enable" ]; then
+                _fn="${_MODULE_ENABLE_FN[${_mod}]-}"
+            elif [ "${_action}" = "disable" ]; then
+                _fn="${_MODULE_DISABLE_FN[${_mod}]-}"
+            else
+                _fn="${_MODULE_UNINSTALL_FN[${_mod}]-}"
+            fi
+            [ -n "${_fn}" ] || { log_error "模块 ${_mod} 未注册 ${_action} 处理器"; return 1; }
+            "${_fn}"
+            ;;
+        update_port)
+            _fn="${_MODULE_UPDATE_PORT_FN[${_mod}]-}"
+            [ -n "${_fn}" ] || { log_error "模块 ${_mod} 未注册端口处理器"; return 1; }
+            "${_fn}"
+            ;;
+        update_listen)
+            _fn="${_MODULE_UPDATE_LISTEN_FN[${_mod}]-}"
+            [ -n "${_fn}" ] || { log_error "模块 ${_mod} 未注册监听地址处理器"; return 1; }
+            "${_fn}"
+            ;;
+        *)
+            return 2
+            ;;
+    esac
+}
+
+module_dispatch() {
+    local _mod="${1:-}" _action="${2:-menu}"
+    case "${_action}" in
+        menu|restart|show|enable|disable|uninstall|update_port|update_listen)
+            if module_registry_has "${_mod}"; then
+                module_registry_dispatch_common "${_mod}" "${_action}"
+                return $?
+            fi
+            ;;
+    esac
+    case "${_mod}:${_action}" in
+        # core/global actions
+        xray:restart) module_xray_restart ;;
+        xray:install) module_xray_install ;;
+        xray:upgrade) module_xray_upgrade ;;
+        xray:uninstall) module_xray_uninstall ;;
+        nodes:show) module_nodes_show ;;
+        config:update_uuid) module_config_update_uuid ;;
+        config:update_shortcut) module_config_update_shortcut ;;
+
+        # Common module actions are dispatched from the registry above.
+
+        # field/config update actions
+        argo:update_protocol) module_argo_update_action protocol ;;
+        argo:update_auth_protocol) module_argo_update_action auth_protocol ;;
+        argo:update_trojan_password) module_argo_update_action trojan_password ;;
+        argo:update_domain) module_argo_update_action domain ;;
+        argo:update_auth) module_argo_update_action auth ;;
+        ff:update_mode) module_ff_update_mode ;;
+        ff:update_host_or_path) module_ff_update_path ;;
+        reality:update_transport) module_reality_update_transport ;;
+        cforigin:update_protocol) module_cforigin_update_protocol ;;
+        cforigin:update_domain) module_cforigin_update_domain ;;
+        cforigin:update_path) module_cforigin_update_path ;;
+        socks:update_auth) module_socks_update_auth ;;
+        socks:update_user) module_socks_update_user ;;
+        socks:update_pass) module_socks_update_pass ;;
+        http:update_auth) module_http_update_auth ;;
+        http:update_user) module_http_update_user ;;
+        http:update_pass) module_http_update_pass ;;
+        ss2022:update_method) module_ss2022_update_method ;;
+        ss2022:regenerate_keys) module_ss2022_regenerate_keys ;;
+
+        # key/toggle actions
+        reality:update_sni) module_reality_update_sni ;;
+        reality:regenerate_keys) module_reality_regenerate_keys ;;
+
+        # complex/specialized actions
+        vlquic:update_cert) module_vlquic_update_cert ;;
+        cforigin:update_cert) module_cforigin_update_cert ;;
+        cforigin:toggle_edge_h3) module_cforigin_toggle_edge_h3 ;;
+        *) log_error "未知模块动作: ${_mod}:${_action}"; return 1 ;;
+    esac
+}
+
+# 交互选择端口并校验，只输出端口。可传入提示、回车保留值和占用处理（confirm / warn）。
+_menu_select_port() {
+    local _proto="${1:-tcp}" _outvar="${2:-}" _port_input _proto_label
+    _proto_label="${_proto^^}"
     while true; do
-        install_wizard_render
-        _menu_redraw=0
-        _result=0
-        prompt "请选择部署方案 (0-5，回车选 1): " _c || { _menu_return_to_parent; return 0; }
-        case "${_c:-1}" in
-            1) _quick_deploy reality || _result=$? ;;
-            2) _quick_deploy vltcp || _result=$? ;;
-            3) _quick_deploy cforigin || _result=$? ;;
-            4) _quick_deploy argo || _result=$? ;;
-            5) install_plan_reset_defaults || return 1
-               install_plan_menu || _result=$?
-               [ "${_menu_redraw}" -eq 0 ] || continue ;;
+        prompt "${3:-新端口（回车随机，0 返回）: }" _port_input || return 1
+        [ "${_port_input}" != 0 ] || return 1
+        if [ -z "${_port_input}" ]; then
+            _port_input="${4:-}"
+            [ -n "${_port_input}" ] || _port_input=$(port_mgr_random_proto "${_proto}") || return 1
+        fi
+        val_port "${_port_input}" >/dev/null && break
+    done
+    [ "${_proto}" != both ] || _proto_label="TCP/UDP"
+    if _port_mgr_in_use_proto "${_proto}" "${_port_input}"; then
+        if [ "${5:-confirm}" = confirm ]; then
+            log_warn "${_proto_label}/${_port_input} 已被占用"
+            local _a; prompt "仍然继续？(y/N): " _a || return 1
+            case "${_a:-n}" in y|Y) :;; *) return 1;; esac
+        else
+            log_warn "${_proto_label}/${_port_input} 已被占用；当前不会自动更换，请手动确认端口"
+        fi
+    elif [ "$?" != 1 ]; then
+        log_error "无法确认 ${_proto_label}/${_port_input} 是否空闲"
+        return 1
+    fi
+    if [ -n "${_outvar:-}" ]; then
+        printf '%s' "${_outvar}" | grep -qE '^[A-Za-z_][A-Za-z0-9_]*$' \
+            || { log_error "内部错误：非法输出变量名 ${_outvar}"; return 1; }
+        printf -v "${_outvar}" '%s' "${_port_input}"
+    else
+        printf '%s' "${_port_input}"
+    fi
+}
+
+_menu_update_port() {
+    local _proto="$1" _net="${2:-tcp}" _label_suffix="${3:-}" _np
+    _menu_select_port "${_net}" _np || return 1
+    _commit_port_change "${_proto}" "${_np}" "${_label_suffix}"
+}
+
+_menu_confirm_uninstall() {
+    local _name="$1" _a
+    prompt "确定要卸载 ${_name}？(y/N): " _a || return 1
+    case "${_a:-n}" in y|Y) return 0;; *) return 1;; esac
+}
+
+_menu_toggle_xpad() {
+    local _target="$1" _label="$2"
+    _transaction_run "切换 xPadding" _module_toggle_xpad_inner "${_target}" || return 1
+    log_ok "${_label} xPadding: $(xpad_of "${_target}")"
+    config_print_nodes "${_target}" || true
+}
+
+_set_xpad_toggle() {
+    local _target="$1" _next=true
+    case "${_target}" in
+        argo|ff|reality) : ;;
+        *) log_error "未知 xPadding 目标: ${_target}"; return 1 ;;
+    esac
+    if [ "$(xpad_of "${_target}")" = true ]; then _next=false; fi
+    st_set '.xpad[$id] = $value' --arg id "${_target}" --argjson value "${_next}"
+}
+
+_module_toggle_xpad_inner() {
+    _set_xpad_toggle "$1" && config_apply && st_persist
+}
+
+_xray_runtime_status() {
+    module_status_action xray || :
+}
+
+_menu_print_action() {
+    local _key="$1" _label="$2" _color="${3:-${C_GRN}}"
+    printf "  ${_color}%s.${C_RST} %s\n" "${_key}" "${_label}"
+}
+
+_menu_print_back() {
+    _menu_print_action 0 "返回上一级" "${C_PUR}"
+}
+
+check_xray_install() {
+    [ -f "${CONFIG_FILE}" ] && return 0
+    if is_systemd; then
+        systemctl cat "${_SVC_XRAY}" >/dev/null 2>&1 && return 0
+    else
+        [ -f "${_SVC_OPENRC_DIR}/${_SVC_XRAY}" ] && return 0
+    fi
+    return 1
+}
+
+check_xray() {
+    module_status_action xray
+}
+
+_manage_module_entry_check() {
+    [ -f "${CONFIG_FILE}" ] || { log_warn "请先完成 Xray-2go 安装"; sleep 1; return 1; }
+}
+
+check_argo() {
+    module_status_action argo
+}
+
+# ── 主菜单 ────────────────────────────────────────────────────────────────────
+
+_deployment_state() {
+    local _status=0
+    _svc_runtime_state "${_SVC_XRAY}" || _status=$?
+    case "${_status}" in
+        0) printf 'running' ;;
+        4) printf 'failed' ;;
+        1)
+            if ! is_systemd || check_xray_install; then
+                printf 'stopped'
+            else
+                _status=0
+                _svc_systemd_unit_presence "${_SVC_XRAY}" || _status=$?
+                case "${_status}" in
+                    0) printf 'stopped' ;;
+                    3) printf 'uninstalled' ;;
+                    *) printf 'unknown' ;;
+                esac
+            fi
+            ;;
+        3) if check_xray_install; then printf 'stopped'; else printf 'uninstalled'; fi ;;
+        *) printf 'unknown' ;;
+    esac
+}
+
+_require_first_deploy() {
+    case "$(_deployment_state)" in
+        uninstalled) return 0 ;;
+        unknown) log_error '无法确认 Xray-2go 是否已安装，拒绝首次部署' ;;
+        *) log_error 'Xray-2go 已安装。如需重装，请先用维护菜单卸载' ;;
+    esac
+    return 1
+}
+
+_menu_collect_status() {
+    _MENU_STATE=$(_deployment_state)
+}
+
+# 仅对菜单摘要折行，保留分享链接和可复制配置的完整逻辑行。
+_menu_detail() {
+    local _text=$1 _char _width=0 _i
+    for (( _i=0; _i<${#_text}; _i++ )); do
+        _char=${_text:_i:1}
+        if [[ $_char = [\ -~] ]]; then ((_width+=1)); else ((_width+=2)); fi
+        if (( _width > _cols )); then
+            printf '\n    '
+            _width=6
+        fi
+        printf '%s' "$_char"
+    done
+    printf '\n'
+}
+
+_menu_render() {
+    local _module _summary _cols
+    _cols=$(_workpage_ui_width)
+    printf '\n'
+    log_title "Xray-2go 控制台"
+    case "${_MENU_STATE}" in
+        running) printf '  Xray  %s运行中%s\n' "${C_GRN}" "${C_RST}" ;;
+        failed) printf '  Xray  %s启动失败，可在维护菜单重试%s\n' "$C_YLW" "$C_RST" ;;
+        stopped) printf '  Xray  %s已安装 · 未运行%s\n' "${C_YLW}" "${C_RST}" ;;
+        *) printf '  Xray  %s状态未知%s\n' "${C_YLW}" "${C_RST}" ;;
+    esac
+    local -A _summaries=()
+    _menu_read_summaries || return 1
+    for _module in ${_MODULE_IDS}; do
+        _summary=${_summaries[$_module]}
+        [ "${_summary}" != '未启用' ] || continue
+        _menu_detail "  $(module_label "$_module")  $_summary"
+    done
+    printf '\n'
+    _menu_print_action 1 '查看节点'
+    _menu_print_action 2 '管理入站'
+    _menu_print_action 3 '维护'
+    _menu_print_action 0 '退出'
+}
+
+_menu_return_to_parent() {
+    if [ -n "${_menu_redraw+x}" ]; then _menu_redraw=1; fi
+}
+
+_menu_inbounds() {
+    local _module _summary _choice _index _cols
+    local -A _summaries=()
+    local -a _active_inbounds _inactive_inbounds _details _modules
+    while true; do
+        _menu_read_summaries || return 1
+        _cols=$(_workpage_ui_width)
+        _active_inbounds=(); _inactive_inbounds=(); _details=()
+        for _module in ${_MODULE_IDS}; do
+            _summary=${_summaries[$_module]}
+            if [ "${_summary}" = '未启用' ]; then
+                _inactive_inbounds+=("${_module}")
+            else
+                _active_inbounds+=("${_module}")
+                _details+=("${_summary}")
+            fi
+        done
+        _modules=("${_active_inbounds[@]}" "${_inactive_inbounds[@]}")
+        log_title '管理入站'
+        for _index in "${!_modules[@]}"; do
+            _menu_detail "  $((_index + 1)). $(module_label "${_modules[_index]}") · ${_details[_index]:-未启用}"
+        done
+        _menu_print_back
+        prompt '选择入站: ' _choice || return 0
+        if [ "${_choice}" = 0 ]; then return 0; fi
+        if _menu_index_valid "${_choice}" "${#_modules[@]}"; then
+            module_dispatch "${_modules[_choice-1]}" || _pause
+        else
+            log_error '无效入站编号'
+        fi
+    done
+}
+
+_menu_index_valid() {
+    [[ "$1" =~ ^[1-9][0-9]{0,5}$ ]] && [ "$1" -le "$2" ]
+}
+
+_menu_confirm_interrupt() {
+    local _confirm
+    prompt "$1，将中断相关连接。继续？(y/N): " _confirm || return 1
+    case "${_confirm}" in
+        y|Y) return 0 ;;
+        *) log_info '已取消'; return 1 ;;
+    esac
+}
+
+_menu_argo_sync() {
+    local _system _copy
+    _system=$(_argo_version "$(type -P cloudflared)") || _system=不可用
+    _copy=$(_argo_version "$ARGO_BIN") || _copy=不可用
+    echo "cloudflared 系统版 $_system，托管副本 $_copy"
+    if [ "$_system" = 不可用 ]; then
+        command -v apk >/dev/null && [ -x "$ARGO_BIN" ] || return 1
+        _menu_confirm_interrupt '从 Cloudflare 官方更新 Alpine 托管副本' || return 0
+        platform_pkg_require curl || return 1
+        _transaction_run '更新 cloudflared' _argo_sync_apply official || return 1
+        return 0
+    fi
+    _menu_confirm_interrupt '同步系统 cloudflared 到托管副本' || return 0
+    _transaction_run '同步 cloudflared' _argo_sync_apply || { log_error '同步失败'; return 1; }
+    log_ok '已同步 cloudflared'
+}
+
+_menu_maintenance() {
+    local _target _choice _MENU_ACTION_PAUSES=1
+    while true; do
+        ! _uninstall_pending || return 0
+        log_title '维护'
+        _menu_print_action 1 '重启 Xray'
+        _menu_print_action 2 '更新脚本'
+        _menu_print_action 3 '更新 Xray 内核'
+        _menu_print_action 4 '更新 UUID'
+        _menu_print_action 5 '卸载整套 Xray-2go' "${C_RED}"
+        _menu_print_action 6 '检查内核更新'
+        _menu_print_action 7 '指定稳定版或重装内核'
+        _menu_print_action 8 '查看和同步 cloudflared 版本'
+
+        _menu_print_action 9 '备份本机配置（覆盖上次备份）'
+        _menu_print_action 10 '恢复本机配置（沿用当前密钥）'
+
+        _menu_print_back
+        prompt '选择维护操作: ' _choice || return 0
+        case "${_choice}" in
             0) return 0 ;;
-            *) log_error "无效选项，请输入 0-5"; continue ;;
+            1) _menu_confirm_interrupt '重启 Xray' || continue
+               module_dispatch xray restart ;;
+            2) module_dispatch config update_shortcut ;;
+            3) module_dispatch xray upgrade ;;
+            4) module_dispatch config update_uuid ;;
+            5) module_dispatch xray uninstall || :
+               [ "${_uninstall_complete:-0}" = 1 ] || _pause
+               return 0 ;;
+            6) _core_check ;;
+            7) prompt '输入版本 vX.Y.Z 或 reinstall 重装当前版本: ' _target || continue
+               [ -n "$_target" ] || continue
+               module_xray_upgrade "$_target" ;;
+
+            8) _menu_argo_sync ;;
+
+            9) with_lock _backup_local && log_ok "备份已保存到 $_LOCAL_BACKUP" || log_error '备份失败' ;;
+            10) _menu_confirm_interrupt '恢复配置并重新计算防火墙规则' || continue
+                _transaction_run '恢复本机配置' _restore_local_apply && log_ok '已恢复配置' || log_error '恢复失败，请检查备份及本机证书和 Tunnel 设置' ;;
+
+            *) log_error '无效维护编号'; continue ;;
         esac
-        if [ "${_result}" -ne 2 ]; then _pause; fi
-        [ "${_result}" -ne 0 ] || return 0
+        _pause
     done
 }
 
-install_plan_menu() {
-    local _result
-    while true; do
-        install_plan_render_summary
-        local _c
-        prompt "请选择操作 (0-13): " _c || { _menu_return_to_parent; return 0; }
-        _result=0
-        case "${_c:-}" in
-            1) _workpage argo install && continue ;;
-            2) _workpage ff install && continue ;;
-            3) _workpage reality install && continue ;;
-            4) _workpage vltcp install && continue ;;
-            5) _workpage socks install && continue ;;
-            6) _workpage vlquic install && continue ;;
-            7) _workpage cforigin install && continue ;;
-            8) install_plan_configure_uuid || true ;;
-            9) install_plan_reset_defaults || true; log_info "安装计划已重置为初始状态" ;;
-            10) install_plan_validate || true ;;
-            11) install_wizard_confirm && return 0
-                _result=$? ;;
-            12) _workpage http install && continue ;;
-            13) _workpage ss2022 install && continue ;;
-            0) _menu_return_to_parent; return 0 ;;
-            *) log_error "无效选项，请输入 0-13" ;;
-        esac
-        if [ "${_result}" -ne 2 ]; then _pause; fi
-    done
-}
-
-module_xray_install() {
-    _require_first_deploy || return 1
-    install_wizard_menu
+# 切换到 Trojan 时补齐独立密码，避免状态字段长期为空、被动回退到 UUID
+argo_seed_trojan_password() {
+    local _cur _pw
+    _cur=$(st_get '.argo.trojan_password')
+    trojan_password_is_valid "${_cur:-}" && return 0
+    _pw=$(crypto_gen_trojan_password) || { log_error "Trojan 密码生成失败"; return 1; }
+    val_trojan_password "${_pw}" >/dev/null || return 1
+    st_set '.argo.trojan_password = $p' --arg p "${_pw}" || return 1
+    log_info "已生成独立 Trojan 密码（可在 Argo 工作台的“Trojan 密码”中重设）"
 }
 
 _menu_pending_uninstall() {
     local _choice
+    _require_menu_tty || return 1
     log_title '检测到未完成卸载'
     _menu_print_action 1 '继续卸载'
     _menu_print_action 0 '退出'
@@ -11091,7 +11368,7 @@ _menu_pending_uninstall() {
 }
 
 menu() {
-    local _MENU_STATE _choice _MENU_HIDE_LINKS=1
+    local _MENU_STATE _choice _MENU_HIDE_LINKS=1 _uninstall_complete=0
     while true; do
         if _uninstall_pending; then _menu_pending_uninstall; return; fi
         _menu_collect_status
@@ -11101,61 +11378,16 @@ menu() {
             [ "${_MENU_STATE}" != uninstalled ] || return 0
             continue
         fi
-        _menu_render
+        _menu_render || return 1
         prompt '输入编号 (0-3): ' _choice || return 0
         case "${_choice}" in
             1) _menu_nodes "" ;;
             2) _menu_inbounds ;;
-            3) _menu_maintenance ;;
+            3) _menu_maintenance; if [ "$_uninstall_complete" = 1 ]; then return 0; fi ;;
             0) return 0 ;;
             *) log_error '无效选项，请输入 0-3' ;;
         esac
     done
-}
-
-_doctor_resources() {
-    local _proc="$_PROC_ROOT" _exe _label _rss _hz _cpu
-    _hz=$(getconf CLK_TCK 2>/dev/null) || _hz=""
-    local _cg="${_PROC_ROOT%/proc}/sys/fs/cgroup" _limit _used _quota _period
-    if is_standalone; then
-        echo '服务管理：独立进程（无开机自启或常驻监督）'
-        if [ -x "$_X2G_ROOT/tools/usr/bin/jq" ]; then echo 'jq：私有目录'; else echo 'jq：系统环境'; fi
-    fi
-    if [ -r "$_cg/memory.max" ] && read -r _limit < "$_cg/memory.max" && [[ $_limit =~ ^[0-9]+$ ]]; then
-        echo "cgroup 内存上限 $((_limit/1048576)) MiB"
-        if [ -r "$_cg/memory.current" ] && read -r _used < "$_cg/memory.current" && [[ $_used =~ ^[0-9]+$ ]]; then
-            echo "cgroup 已用内存 $((_used/1048576)) MiB"
-        fi
-    elif [ -r "$_proc/meminfo" ]; then
-        awk '/^MemTotal:/ {printf "系统内存 %.0f MiB\n",$2/1024}
-             /^MemAvailable:/ {printf "可用内存 %.0f MiB\n",$2/1024}' "$_proc/meminfo"
-    fi
-    if [ -r "$_cg/cpu.max" ] && read -r _quota _period < "$_cg/cpu.max" && [[ $_quota =~ ^[0-9]+$ && $_period =~ ^[1-9][0-9]*$ ]]; then
-        awk -v q="$_quota" -v p="$_period" 'BEGIN {printf "cgroup CPU 配额 %.2f 核\n",q/p}'
-    fi
-    if [ -r "$_cg/pids.max" ] && read -r _limit < "$_cg/pids.max" && [[ $_limit =~ ^[0-9]+$ ]]; then
-        echo "cgroup PID 上限 $_limit"
-    fi
-    [ -d "$WORK_DIR" ] || return 0
-    df -Pk "$WORK_DIR" 2>/dev/null | awk 'NR==2 && $4~/^[0-9]+$/ {printf "磁盘可用 %.0f MiB\n",$4/1024}' || :
-    du -sk "$WORK_DIR" 2>/dev/null | awk 'NR==1 {printf "工作目录 %.1f MiB\n",$1/1024}' || :
-    # 仅统计与托管文件相同 inode 的进程，不读命令行和环境变量。
-    for _exe in "$_proc"/[0-9]*/exe; do
-        if [[ $_exe -ef $XRAY_BIN ]]; then _label=Xray
-        elif [[ $_exe -ef $ARGO_BIN ]]; then _label=cloudflared
-        else continue; fi
-        _rss=$(awk '/^VmRSS:/ {printf "%.0f",$2/1024}' "${_exe%/exe}/status" 2>/dev/null) || continue
-        [ -n "$_rss" ] || continue
-        _cpu=""
-        if [[ $_hz =~ ^[1-9][0-9]*$ ]]; then
-            _cpu=$(awk -v hz="$_hz" '
-                {sub(/^.*\) /, "")}
-                $12~/^[0-9]+$/ && $13~/^[0-9]+$/ {printf "，累计 CPU %.1f s",($12+$13)/hz}
-            ' "${_exe%/exe}/stat" 2>/dev/null) || _cpu=""
-        fi
-        echo "$_label RSS $_rss MiB$_cpu"
-    done
-    return 0
 }
 
 # 仅在本次诊断内按协议合并查询，保留配置中关心的端口。
@@ -11228,22 +11460,19 @@ _doctor_site_headers() {
 
 # 只观察 HTTP 响应，不跟随重定向、不修改 CDN 或源站配置。
 _doctor_edge_http() {
-    local _id="$1" _domain _address _port _result _code _redirect
-    if _edge_dual "$_id"; then
-        _port=$(st_get '.[$m].http_port // 80' --arg m "$_id") || return 2
-    elif [ "$(st_get '.[$m].edge_tls' --arg m "$_id")" = false ]; then
-        _port=$(_edge_port "$_id") || return 2
-    else
-        return 0
-    fi
+    local _id="$1" _plan _domain _address _port _result _code _redirect
+    _plan=$(_edge_resolve_service_plan "$_id" <<< "$_G_STATE") || return 2
+    jq -e '.enabled' <<< "$_plan" >/dev/null || return 0
+    jq -e '.topologies.normal.static_eligible' <<< "$_plan" >/dev/null || return 2
+    _port=$(jq -r '[.edge.profiles[] | select(.tls==false)][0].port // ""' <<< "$_plan") || return 2
+    [ -n "$_port" ] || return 0
     [ "$(_edge_scheme "$_port")" = HTTP ] || return 2
     if [ "$_id" = argo ]; then
         _domain=$(_argo_domain) || return 2
-        _address=$(st_get '.argo.edge_address // (if .argo.mode=="temporary" then "" else .cfip end) // ""') || return 2
     else
         _domain=$(st_get '.cforigin.domain') || return 2
-        _address=$(st_get '.cforigin.edge_address // ""') || return 2
     fi
+    _address=$(_edge_client_address "$_id" "$_domain") || return 2
     _address=${_address:-$_domain}
     [[ $_domain =~ ^[A-Za-z0-9.-]+$ ]] || return 2
     if [[ $_address == *:* ]]; then
@@ -11269,16 +11498,32 @@ _doctor_edge_http() {
     return 2
 }
 
+# 只报告已确认失败的快照；不读 manifest、不执行恢复。
+_doctor_transaction_rollbacks() {
+    local _dir _found=0
+    for _dir in "$WORK_DIR"/.txn_*; do
+        [[ -d $_dir && ! -L $_dir && ${_dir##*/} =~ ^[.]txn_[A-Za-z0-9]{6}$ ]] || continue
+        [[ -f $_dir/.rollback_failed && ! -L $_dir/.rollback_failed ]] || continue
+        printf '事务回滚未完全成功，快照保留于：%s（请人工核对）\n' "$_dir"
+        _found=1
+    done
+    return "$_found"
+}
+
 _doctor() {
     _doctor_resources || :
     local _rc=0 _status=0 _ports _port _proto _id _G_STATE
-    platform_detect_init >/dev/null 2>&1 && svc_status "$_SVC_XRAY" >/dev/null 2>&1 || _status=$?
+    local _platform=0
+    platform_detect_init >/dev/null 2>&1 || _platform=1
+    if [ "$_platform" = 0 ]; then svc_status "$_SVC_XRAY" >/dev/null 2>&1 || _status=$?
+    else _status=2; fi
     case $_status in
         0) echo 'Xray 服务运行中' ;;
         1) echo 'Xray 服务未运行'; _rc=1 ;;
         4) echo 'Xray 服务启动失败（failed）'; _rc=1 ;;
         *) echo 'Xray 服务未确认'; _rc=2 ;;
     esac
+    _doctor_transaction_rollbacks || _rc=1
     if _G_STATE=$(_st_read_object "$STATE_FILE"); then
         local _owner=外部管理
         if [ -n "$(st_get '.web')" ]; then
@@ -11306,6 +11551,16 @@ _doctor() {
         for _id in argo cforigin; do
             [ "$(st_get ".$_id.enabled")" = true ] || continue
             _status=0
+            if [ "$_id" = argo ]; then
+                if [ "$_platform" = 0 ]; then svc_status "$_SVC_TUNNEL" >/dev/null 2>&1 || _status=$?
+                else _status=2; fi
+                case $_status in
+                    0) echo 'Tunnel 服务运行中' ;;
+                    1|3|4) echo 'Tunnel 服务未运行，请检查 cloudflared'; _rc=1 ;;
+                    *) echo 'Tunnel 服务未确认'; [ "$_rc" != 0 ] || _rc=2 ;;
+                esac
+                _status=0
+            fi
             _doctor_edge_http "$_id" || _status=$?
             case $_status in
                 0) : ;;
@@ -11354,6 +11609,53 @@ _doctor() {
     return "$_rc"
 }
 
+_doctor_resources() {
+    local _proc="$_PROC_ROOT" _exe _label _rss _hz _cpu
+    _hz=$(getconf CLK_TCK 2>/dev/null) || _hz=""
+    local _cg="${_PROC_ROOT%/proc}/sys/fs/cgroup" _limit _used _quota _period
+    if is_standalone; then
+        echo '服务管理：独立进程（无开机自启或常驻监督）'
+        if [ -x "$_X2G_ROOT/tools/usr/bin/jq" ]; then echo 'jq：私有目录'; else echo 'jq：系统环境'; fi
+    fi
+    if [ -r "$_cg/memory.max" ] && read -r _limit < "$_cg/memory.max" && [[ $_limit =~ ^[0-9]+$ ]]; then
+        echo "cgroup 内存上限 $((_limit/1048576)) MiB"
+        if [ -r "$_cg/memory.current" ] && read -r _used < "$_cg/memory.current" && [[ $_used =~ ^[0-9]+$ ]]; then
+            echo "cgroup 已用内存 $((_used/1048576)) MiB"
+        fi
+    elif [ -r "$_proc/meminfo" ]; then
+        awk '/^MemTotal:/ {printf "系统内存 %.0f MiB\n",$2/1024}
+             /^MemAvailable:/ {printf "可用内存 %.0f MiB\n",$2/1024}' "$_proc/meminfo"
+    fi
+    if [ -r "$_cg/cpu.max" ] && read -r _quota _period < "$_cg/cpu.max" && [[ $_quota =~ ^[0-9]+$ && $_period =~ ^[1-9][0-9]*$ ]]; then
+        awk -v q="$_quota" -v p="$_period" 'BEGIN {printf "cgroup CPU 配额 %.2f 核\n",q/p}'
+    fi
+    if [ -r "$_cg/pids.max" ] && read -r _limit < "$_cg/pids.max" && [[ $_limit =~ ^[0-9]+$ ]]; then
+        echo "cgroup PID 上限 $_limit"
+    fi
+    [ -d "$WORK_DIR" ] || return 0
+    df -Pk "$WORK_DIR" 2>/dev/null | awk 'NR==2 && $4~/^[0-9]+$/ {printf "磁盘可用 %.0f MiB\n",$4/1024}' || :
+    du -sk "$WORK_DIR" 2>/dev/null | awk 'NR==1 {printf "工作目录 %.1f MiB\n",$1/1024}' || :
+    # 仅统计与托管文件相同 inode 的进程，不读命令行和环境变量。
+    for _exe in "$_proc"/[0-9]*/exe; do
+        if [[ $_exe -ef $XRAY_BIN ]]; then _label=Xray
+        elif [[ $_exe -ef $ARGO_BIN ]]; then _label=cloudflared
+        else continue; fi
+        _rss=$(awk '/^VmRSS:/ {printf "%.0f",$2/1024}' "${_exe%/exe}/status" 2>/dev/null) || continue
+        [ -n "$_rss" ] || continue
+        _cpu=""
+        if [[ $_hz =~ ^[1-9][0-9]*$ ]]; then
+            _cpu=$(awk -v hz="$_hz" '
+                {sub(/^.*\) /, "")}
+                $12~/^[0-9]+$/ && $13~/^[0-9]+$/ {printf "，累计 CPU %.1f s",($12+$13)/hz}
+            ' "${_exe%/exe}/stat" 2>/dev/null) || _cpu=""
+        fi
+        echo "$_label RSS $_rss MiB$_cpu"
+    done
+    return 0
+}
+
+# Command-line parsing and dispatch
+# ==============================================================================
 usage() {
     cat <<'EOF'
 用法:
@@ -11413,7 +11715,7 @@ cli_install() {
 
 cli_dispatch() {
     case "${_CLI_ACTION:-menu}" in
-        menu) menu ;;
+        menu) _require_menu_tty && menu ;;
         help) usage ;;
         install) cli_install ;;
         *) log_error "未知 CLI 动作: ${_CLI_ACTION:-}"; return 1 ;;
@@ -11421,6 +11723,7 @@ cli_dispatch() {
 }
 
 # ==============================================================================
+
 # Entrypoint
 # ==============================================================================
 main() {
