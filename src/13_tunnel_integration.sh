@@ -259,7 +259,10 @@ _module_argo_update_trojan_password_impl() {
 
 _argo_version() {
     [ -f "$1" ] && [ -x "$1" ] || return 1
-    "$1" --version 2>/dev/null | awk 'NR==1 && $1=="cloudflared" && $2=="version" && $3~/^[0-9]+\.[0-9]+\.[0-9]+$/ {print $3; ok=1} END {exit !ok}'
+    local _banner
+    _banner=$("$1" --version 2>/dev/null) || return 1
+    [[ $_banner =~ ^cloudflared[[:blank:]]+version[[:blank:]]+v?([0-9]+\.[0-9]+\.[0-9]+)([[:space:]]|$) ]] || return 1
+    printf '%s\n' "${BASH_REMATCH[1]}"
 }
 
 _argo_sync_apply() {

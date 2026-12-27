@@ -39,7 +39,22 @@ _xray_download_from_mirrors() {
 }
 
 _xray_binary_tag() {
-    "$1" version 2>/dev/null | awk 'NR == 1 && $1 == "Xray" && $2 ~ /^[0-9]+\.[0-9]+\.[0-9]+$/ {print "v" $2}'
+    local _banner
+    _banner=$("$1" version 2>/dev/null) || return 1
+    [[ $_banner =~ ^Xray[[:blank:]]+v?([0-9]+\.[0-9]+\.[0-9]+)([[:space:]]|$) ]] || return 1
+    printf 'v%s\n' "${BASH_REMATCH[1]}"
+}
+
+_xray_release_digest() {
+    LC_ALL=C awk '
+        toupper($0) ~ /^[[:space:]]*SHA(2-|-)?256[[:space:](=]/ {
+            count++
+            sub(/^[^=]*=[[:space:]]*/, "")
+            sub(/[[:space:]]+$/, "")
+            if (length($0)==64 && $0 ~ /^[[:xdigit:]]+$/) digest=tolower($0)
+        }
+        END { if (count!=1 || length(digest)!=64) exit 1; print digest }
+    '
 }
 
 _xray_stage_release() {
@@ -55,8 +70,7 @@ _xray_stage_release() {
         "https://github.com/XTLS/Xray-core/releases/download/${_tag}/${_zip_name}.dgst" 2>/dev/null) || {
         log_error "无法下载官方 Xray SHA256 摘要"; return 1;
     }
-    _expected=$(awk 'toupper($0) ~ /SHA2-256/ {print tolower($NF); exit}' <<< "${_dgst}")
-    [[ "${_expected}" =~ ^[0-9a-f]{64}$ ]] || { log_error "未获取到有效的 Xray SHA256 摘要"; return 1; }
+    _expected=$(_xray_release_digest <<< "$_dgst") || { log_error "未获取到有效的 Xray SHA256 摘要"; return 1; }
     _actual=$(sha256sum "${_z}") || return 1
     if [ "${_actual%% *}" != "${_expected}" ]; then
         log_error "SHA256 校验失败"; return 1

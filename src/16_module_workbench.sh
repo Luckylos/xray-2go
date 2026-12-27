@@ -266,9 +266,9 @@ _workpage_render() {
     local -a _style=()
     local _page
 
-    _workpage_style
-    _page=$(_workpage_rows "$1" "$2" "${3:-}" "${4:-}" render) || return 1
-    [[ $_page == *$'\n'* ]] || return 1
+    _workpage_style || { log_error '无法计算工作台终端样式'; return 1; }
+    _page=$(_workpage_rows "$1" "$2" "${3:-}" "${4:-}" render) || { log_error '工作台内容生成失败'; return 1; }
+    [[ $_page == *$'\n'* ]] || { log_error '工作台内容格式异常'; return 1; }
     # 交互循环保留第一行 JSON，终端只输出其后的格式化文本。
     if [[ ${5:-} == interactive ]]; then _rows=${_page%%$'\n'*}; fi
     printf '%s\n' "${_page#*$'\n'}"
@@ -467,14 +467,14 @@ _workpage() {
     local _preview_stamp='' _preview_rules=''
     local _id=$1 _mode=$2 _base=$_G_STATE _key _answer _dirty _was _rc _previous _pre_ready _action
     local _workpage_rolled_back=0 _disk_before
-    local _rows _notice=''
+    local _rows _notice='' _display_failed=0
     local -a _cf=("${_CFORIGIN_ISSUE[@]}") _vl=("${_VLQUIC_ISSUE[@]}")
     if [ "$_mode" = runtime ]; then _manage_module_entry_check || return 1; fi
     _was=$(_workpage_enabled "$_id") || return 1
     while true; do
         _dirty=''
         [ "$_G_STATE" = "$_base" ] || _dirty='* 待保存'
-        _workpage_render "$_id" "$_mode" "$_dirty" "$_notice" interactive || break
+        _workpage_render "$_id" "$_mode" "$_dirty" "$_notice" interactive || { _display_failed=1; break; }
         _notice=''
         prompt '选择工作台操作: ' _key || {
             if [ -n "$_dirty" ]; then log_warn '输入已结束，未保存的修改已放弃'; fi
@@ -509,7 +509,7 @@ _workpage() {
                 if [ "$_mode" = quick ]; then
                     _install_check_port_conflicts preview || continue
                     if [ "$_pre_ready" != "$_G_STATE" ]; then
-                        _workpage_render "$_id" quick ''
+                        _workpage_render "$_id" quick '' || { _display_failed=1; break; }
                         prompt '确认开始部署？(y/N): ' _answer || break
                         [[ $_answer = [yY] ]] || continue
                     fi
@@ -568,6 +568,10 @@ _workpage() {
     _G_STATE=$_base
     _CFORIGIN_ISSUE=("${_cf[@]}")
     _VLQUIC_ISSUE=("${_vl[@]}")
+    if [ "$_display_failed" = 1 ]; then
+        log_error '工作台显示失败，已放弃未保存的修改'
+        return 1
+    fi
     [ "$_mode" != quick ] || return 2
     return 0
 }

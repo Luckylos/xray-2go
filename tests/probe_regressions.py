@@ -2805,6 +2805,229 @@ def test_cf_zone_uses_runtime_token_and_safe_query():
     assert_true("status=active" in body, "Cloudflare zone status must be encoded")
 
 
+def test_m19_acme_account_server_and_skip():
+    run_bash(r'''
+        source ./xray_2go.sh
+        set -e
+        st_init
+        mkdir -p "$HOME/.acme.sh"
+        printf '#!/bin/sh\necho unexpected >> "$HOME/global"\nexit 1\n' > "$HOME/.acme.sh/acme.sh"
+        chmod +x "$HOME/.acme.sh/acme.sh"
+        echo original > "$HOME/.acme.sh/account.conf"
+        platform_pkg_require() { :; }
+        acme_install user@example.org
+        [[ ! -e "$HOME/global" && $(<"$HOME/.acme.sh/account.conf") == original ]]
+        acme_timeout_run() {
+            echo call >> "$HOME/count"
+            [[ " $* " == *' --server letsencrypt '* && " $* " == *' --accountemail user@example.org '* ]] || return 1
+            echo 'Not due yet'
+            return 2
+        }
+        if acme_issue_with_ca_fallback example.org user@example.org none '' '' http01; then exit 1; fi
+        [[ ! -e "$HOME/global" && $(<"$HOME/count") == call ]]
+    ''')
+
+
+def test_m19_cloudflare_zone_http_errors():
+    run_bash(r'''
+        source ./xray_2go.sh
+        set -e
+        curl() {
+            echo call >> "$HOME/count"
+            [[ " $* " == *' --max-time '* && " $* " == *' --connect-timeout '* && $* != *fixtureSecret* ]] || return 1
+            case $mode in
+                timeout) return 28 ;;
+                bad) printf 'not-json\n200' ;;
+                empty) printf '{"success":true,"result":[]}\n200' ;;
+                found)
+                    if [[ " $* " == *' name=sub.example.org '* ]]; then
+                        printf '{"success":true,"result":[]}\n200'
+                    else
+                        printf '{"success":true,"result":[{"id":"test","name":"example.org"}]}\n200'
+                    fi ;;
+                *) printf '{"success":false}\n%s' "$mode" ;;
+            esac
+        }
+        mkdir -p "$HOME"
+        for mode in timeout 401 403 429 503 bad empty found; do
+            : > "$HOME/count"
+            if zone=$(acme_cf_find_zone sub.example.org fixtureSecret 2>"$HOME/error"); then
+                [[ $mode == found && $zone == test ]]
+            else
+                case $mode in
+                    timeout) msg=超时 ;; 401) msg=认证 ;; 403) msg=权限 ;; 429) msg=限流 ;;
+                    503) msg=服务 ;; bad) msg=格式 ;; empty) msg=未找到 ;; *) exit 1 ;;
+                esac
+                grep -q "$msg" "$HOME/error"
+            fi
+            if [[ $mode == empty || $mode == found ]]; then
+                [[ $(wc -l < "$HOME/count") == 2 ]]
+            else
+                [[ $(wc -l < "$HOME/count") == 1 ]]
+            fi
+        done
+    ''')
+
+
+def test_m19_xray_output_variants():
+    run_bash(r'''
+        source ./xray_2go.sh
+        set -e
+        mkdir -p "$WORK_DIR"
+        cat > "$XRAY_BIN" <<'SH'
+#!/bin/bash
+case $1 in
+    x25519)
+        printf 'PrivateKey: %043d\n%s: %043d\n' 1 "$label" 2
+        if [[ $duplicate == yes ]]; then printf 'PublicKey: %043d\n' 3; fi ;;
+    vlessenc)
+        printf '  Authentication:  X25519 , test\n'
+        printf '"encryption": "test.native.0rtt.%043d"\n"decryption": "test.native.600s.%043d"\n' 2 1
+        if [[ $duplicate == yes ]]; then printf '"encryption": "test.native.0rtt.%043d"\n' 3; fi ;;
+esac
+SH
+        chmod +x "$XRAY_BIN"
+        _G_STATE='{}'
+        export label duplicate=no
+        for label in 'Password' 'Public key' 'Password (PublicKey)' PublicKey; do
+            crypto_gen_reality_keypair
+            [[ $(st_get .reality.pbk) == "$(printf %043d 2)" ]]
+        done
+        _enc_generate x25519 >/dev/null
+        saved=$_G_STATE
+        duplicate=yes
+        if crypto_gen_reality_keypair || _enc_generate x25519 >/dev/null; then exit 1; fi
+        [[ $_G_STATE == "$saved" ]]
+    ''')
+
+
+def test_m20_quick_tunnel_api_failure_is_not_a_live_domain():
+    run_bash(r'''
+        source ./xray_2go.sh
+        set -e
+        mkdir -p "$WORK_DIR"
+        svc_status(){ :; }
+        svc_exec(){ :; }
+        sleep(){ :; }
+        _argo_temporary(){ :; }
+        printf '%s\n' https://old.trycloudflare.com 'INF Requesting new quick Tunnel on trycloudflare.com...' \
+            'ERR Error getting the Quick Tunnel: Post "https://api.trycloudflare.com/tunnel": context deadline exceeded' > "$WORK_DIR/quick.log"
+        if _argo_domain || svc_verify_health "$_SVC_TUNNEL"; then exit 1; fi
+        for bad in api.trycloudflare.com/ other.trycloudflare.com/path -bad.trycloudflare.com; do
+            echo "https://$bad" >> "$WORK_DIR/quick.log"
+            if _argo_domain; then exit 2; fi
+        done
+        echo 'INF | https://new-1.trycloudflare.com/ |' >> "$WORK_DIR/quick.log"
+        [[ $(_argo_domain) == new-1.trycloudflare.com ]]
+        svc_verify_health "$_SVC_TUNNEL"
+    ''')
+
+
+def test_m20_export_lookup_depth_and_fallbacks():
+    run_bash(r'''
+        set -e
+        source ./xray_2go.sh
+        st_init
+        st_set '.argo.mode="fixed"|.argo.edge_address=""|.cfip="[2001:db8::1]"|
+            .vltcp.listen="2001:db8::7"|.ff.enabled=true|.ff.protocol="ws"|.ff.path="/a b"'
+        plugin_refresh_runtime
+        platform_get_realip(){ echo 192.0.2.4; }
+        jq(){ echo "$BASH_SUBSHELL" >> "$X2G_TEST_ROOT/depth"; command jq "$@"; }
+        mkdir -p "$HOME"
+        _edge_client_address argo edge.example.org > "$HOME/edge"
+        [[ $(<"$HOME/edge") == 2001:db8::1 ]]
+        _client_uri_host vltcp > "$HOME/host"
+        [[ $(<"$HOME/host") == '[2001:db8::7]' ]]
+        _plg_ff_link > "$HOME/ff"
+        [[ $(<"$HOME/ff") == *'path=%2Fa%20b#'* ]]
+        if grep -Eq '^[3-9]|^[0-9]{2}' "$X2G_TEST_ROOT/depth"; then exit 1; fi
+        _G_STATE='{"argo":{"mode":"temporary"},"cfip":"unused.example.org"}'
+        [[ $(_edge_client_address argo live.example.org) == live.example.org ]]
+        _G_STATE='{"argo":true}'
+        if _edge_client_address argo live.example.org; then exit 2; fi
+    ''')
+
+
+def test_m20_port_capture_isolated_and_tls_projection():
+    run_bash(r'''
+        source ./xray_2go.sh
+        set -e
+        st_init
+        plugin_refresh_runtime
+        _plugin_candidates(){ _candidates=(probe); }
+        _plg_probe_ports(){ echo "$BASH_SUBSHELL" > "$X2G_TEST_ROOT/depth"; echo 1234; echo 443/udp; exit 0; }
+        plugin_collect_ports_raw preview > "$X2G_TEST_ROOT/rules"
+        [[ $(<"$X2G_TEST_ROOT/rules") == $'1234/tcp\n443/udp' ]]
+        [[ $(<"$X2G_TEST_ROOT/depth") == 1 ]]
+        _plg_probe_ports(){ echo 443; echo invalid; }
+        if plugin_collect_ports_raw preview > "$X2G_TEST_ROOT/rules"; then exit 1; fi
+        [[ ! -s $X2G_TEST_ROOT/rules ]]
+        _plg_probe_ports(){ echo 443/udp; }
+        _plg_probe_inbound(){ echo '{"port":443}'; }
+        sort(){ return 7; }
+        if _plugin_snapshot_rebuild; then exit 3; fi
+        [[ -z $_PLUGIN_SNAPSHOT_STAMP ]]
+        unset -f sort
+        st_set '.cforigin.domain="origin.example.org"|.cforigin.cert="/a b"|.cforigin.key="/c"'
+        jq(){ echo call >> "$X2G_TEST_ROOT/calls"; command jq "$@"; }
+        [[ $(_cf_origin_tls_json false) == '{}' && ! -e $X2G_TEST_ROOT/calls ]]
+        tls=$(_cf_origin_tls_json true)
+        [[ $(wc -l < "$X2G_TEST_ROOT/calls") == 1 ]]
+        command jq -e '.security=="tls" and .tlsSettings=={serverName:"origin.example.org",certificates:[{certificateFile:"/a b",keyFile:"/c"}]}' <<< "$tls"
+        good=$_G_STATE
+        for field in domain cert key; do
+            _G_STATE=$(command jq --arg field "$field" '.cforigin[$field]="\n"' <<< "$good")
+            if _cf_origin_tls_json true; then exit 4; fi
+        done
+        _G_STATE='{"cforigin":{"domain":"origin.example.org","cert":"a","key":null}}'
+        if _cf_origin_tls_json true; then exit 2; fi
+    ''')
+
+
+def test_m19_tunnel_log_version_and_release_formats():
+    run_bash(r'''
+        source ./xray_2go.sh
+        set -e
+        mkdir -p "$WORK_DIR"
+        svc_status() { :; }
+        _argo_temporary() { :; }
+        printf '%s\n' https://old.trycloudflare.com 'Creating a new quick Tunnel' 'https://new.trycloudflare.com/' > "$WORK_DIR/quick.log"
+        [[ $(_argo_domain) == new.trycloudflare.com ]]
+        echo 'Requesting new quick Tunnel' >> "$WORK_DIR/quick.log"
+        echo 'https://bad.trycloudflare.com.evil.example/' >> "$WORK_DIR/quick.log"
+        if _argo_domain; then exit 1; fi
+        printf '#!/bin/sh\necho "$banner"\n' > "$ARGO_BIN"
+        chmod +x "$ARGO_BIN"
+        export banner='cloudflared version v2026.1.2 (built today)'
+        [[ $(_argo_version "$ARGO_BIN") == 2026.1.2 ]]
+        banner='Xray v26.1.2 (Xray)'
+        [[ $(_xray_binary_tag "$ARGO_BIN") == v26.1.2 ]]
+        banner='Xray 26.1.2-rc1'
+        [[ -z $(_xray_binary_tag "$ARGO_BIN") ]]
+        digest=$(printf %064d 2)
+        for label in SHA256 SHA-256 SHA2-256; do
+            [[ $(_xray_release_digest <<< "$label (pkg.zip) = $digest") == "$digest" ]]
+        done
+        if _xray_release_digest <<< "SHA256= $digest
+SHA2-256= $digest"; then exit 2; fi
+    ''')
+
+
+def test_m19_script_capability_markers():
+    run_bash(r'''
+        source ./xray_2go.sh
+        set -e
+        mkdir -p "$(dirname "$SELF_DEST")"
+        sed '/^_renew_certificate() {/d; /^_web_create() {/d' ./xray_2go.sh > "$SELF_DEST"
+        chmod 755 "$SELF_DEST"
+        _web_hook_available
+        sed '/^# XRAY2GO_CERT_HOOK=/d; /^# XRAY2GO_WEB_HOOK=/d' ./xray_2go.sh > "$SELF_DEST"
+        _web_hook_available
+        echo '# XRAY2GO_CERT_HOOK=99' >> "$SELF_DEST"
+        if _cert_hook_available; then exit 1; fi
+    ''')
+
+
 def test_acme_default_key_selection_and_reuse():
     run_bash(r'''
         source ./xray_2go.sh
@@ -2823,6 +3046,9 @@ def test_acme_default_key_selection_and_reuse():
         expected=ecc; mode=new
         acme_timeout_run() {
             echo attempt >> "$HOME/attempts"
+            if [[ $(wc -l < "$HOME/attempts") == 2 && $mode == retry ]]; then
+                [[ " $* " == *' --server zerossl '* ]] || return 21
+            fi
             [[ " $* " != *' --keylength '* && " $* " != *' --force '* ]] || return 20
             case $mode in
                 skip) echo 'Skipping. Next renewal time is: tomorrow'; return 2 ;;
@@ -5050,6 +5276,7 @@ def test_systemd_runtime_distinguishes_failure():
         _transaction_enablement_snapshot() { echo disabled; }
         _svc_with_lock() { :; }
         svc_exec_mut() { [[ $1 == start ]] && active=active; }
+        _xray_listeners_ready() { :; }
         _transaction_restore_service xray2go 1 disabled
         [[ $active == active ]]
     """)
@@ -6286,7 +6513,6 @@ def test_lightweight_clock_and_acme_packages():
         mkdir -p "$HOME/.acme.sh"
         touch "$HOME/.acme.sh/acme.sh"; chmod +x "$HOME/.acme.sh/acme.sh"
         platform_pkg_require() { echo "$1"; }
-        acme_update_account_email() { :; }
         [[ $(acme_install example@example.org) == $'openssl\ncurl' ]]
         [[ $(acme_install example@example.org http01) == $'openssl\ncurl\nsocat' ]]
     ''')
@@ -8671,7 +8897,7 @@ mkdir -p "${WORK_DIR}" "$(dirname "${XRAY_BIN}")"
 printf '%s\\n' \\
     '#!/bin/sh' \\
     'case "${1:-}" in' \\
-    '  x25519) printf "%s\\n%s\\n" "Private key: NEWPRIVATEKEY_1234567890" "Public key: NEWPUBLICKEY_1234567890" ;;' \\
+    '  x25519) printf "%s\\n%s\\n" "Private key: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" "Public key: BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB" ;;' \\
     '  *) exit 1 ;;' \\
     'esac' > "${XRAY_BIN}"
 chmod 700 "${XRAY_BIN}"
@@ -13471,13 +13697,13 @@ def test_reality_keypair_state_write_failure_aborts_rotation():
         cat > "$XRAY_BIN" <<'CORE'
 #!/bin/bash
 [[ $1 == x25519 ]] || exit 1
-printf 'Private: %032d\nPublic: %032d\n' 1 2
+printf 'Private: %043d\nPublic: %043d\n' 1 2
 CORE
         chmod 755 "$XRAY_BIN"
         _G_STATE='{}'
         log_ok() { echo reported-success; }
         crypto_gen_reality_keypair
-        jq -e '.reality | (.pvk | length) == 32 and (.pbk | length) == 32' <<< "$_G_STATE" >/dev/null
+        jq -e '.reality | (.pvk | length) == 43 and (.pbk | length) == 43' <<< "$_G_STATE" >/dev/null
         st_set() { echo write-rejected; return 1; }
         _module_save_fields_inner() { echo sid-saved; }
         if _module_reality_regenerate_keys_inner; then echo accepted; else echo aborted; fi
@@ -14229,7 +14455,7 @@ def test_m15_cf_zone_authorization_is_not_in_argv():
             local header
             IFS= read -r header
             [[ $header == 'Authorization: Bearer fixtureSecret' ]] || return 43
-            printf '%s' '{"success":true,"result":[{"id":"fixture","name":"example.org"}]}'
+            printf '%s\n200' '{"success":true,"result":[{"id":"fixture","name":"example.org"}]}'
         }
         [[ $(acme_cf_find_zone example.org fixtureSecret) == fixture ]]
     """)
@@ -15090,4 +15316,151 @@ def test_m18_workpage_style_and_heading_keep_stdout_contract():
         [[ ${_style[2]} == 88 ]]
         _workpage_style 0
         [[ ${_style[2]} == 20 ]]
+    """)
+
+
+def test_m21_workpage_renderer_matches_reference_rows():
+    run_bash(r"""
+        source ./xray_2go.sh
+        set -e
+        st_init
+        for m in argo cforigin reality ff vltcp ss2022; do
+            for mode in quick install runtime; do
+                [[ $m == argo || $m == cforigin || $mode != quick ]] || continue
+                rows=$(_workpage_rows "$m" "$mode" '*' '中文 notice')
+                reference=$(_workpage_ui_table <<<"$rows")
+                _rows=''
+                _workpage_render "$m" "$mode" '*' '中文 notice' interactive >"$X2G_TEST_ROOT/page"
+                [[ $(<"$X2G_TEST_ROOT/page") == "$reference" ]]
+                [[ $_rows == "$(jq -c . <<<"$rows")" ]]
+            done
+        done
+    """)
+
+
+def test_m21_backup_directory_never_receives_temp_file():
+    run_bash(r'''
+        source ./xray_2go.sh
+        set -e
+        mkdir -p "$WORK_DIR"
+        st_init
+        st_set '.vltcp.enabled=true'
+        st_persist
+        mkdir "$_LOCAL_BACKUP"
+        if with_lock _backup_local; then exit 1; fi
+        [[ -d $_LOCAL_BACKUP && -z $(ls -A "$_LOCAL_BACKUP") ]]
+        if atomic_write "$_LOCAL_BACKUP" fixture; then exit 2; fi
+        [[ -z $(ls -A "$_LOCAL_BACKUP") ]]
+    ''')
+
+
+def test_m21_rollback_xray_must_restore_listeners():
+    run_bash(r'''
+        source ./xray_2go.sh
+        set -e
+        _G_INIT_SYS=openrc
+        svc_status(){ return "$status"; }
+        svc_exec(){ [[ $1 == status ]]; }
+        svc_exec_mut(){ echo "$1" >> "$X2G_TEST_ROOT/actions"; status=0; }
+        svc_enabled_state(){ echo disabled; }
+        sleep(){ :; }
+        _xray_listeners_ready(){ return "$ready"; }
+        for status in 0 1; do
+            ready=1
+            if _transaction_restore_service "$_SVC_XRAY" 1 disabled 1; then exit 1; fi
+            ready=0
+            _transaction_restore_service "$_SVC_XRAY" 1 disabled 1
+        done
+        [[ $(<"$X2G_TEST_ROOT/actions") == $'restart\nrestart\nstart\nrestart' ]]
+        ready=1
+        _transaction_restore_service "$_SVC_XRAY" 1 disabled 0
+    ''')
+
+
+def test_m21_quick_preset_write_error_keeps_install_draft():
+    run_bash(r'''
+        source ./xray_2go.sh
+        set -e
+        st_init
+        st_set '.vltcp.enabled=true | .ports.vltcp=4343'
+        before=$_G_STATE
+        _CFORIGIN_ISSUE=(keep_cf "" "a b")
+        _VLQUIC_ISSUE=(keep_vl)
+        is_standalone(){ return 1; }
+        _crypto_random_hex(){ printf abcdef0123456789abcdef01; }
+        st_set(){ touch "$X2G_TEST_ROOT/write"; return 1; }
+        _workpage(){ exit 20; }
+        for m in vltcp cforigin argo; do
+            rm -f "$X2G_TEST_ROOT/write"
+            if _quick_deploy "$m"; then exit 1; fi
+            [[ -f $X2G_TEST_ROOT/write && $_G_STATE == "$before" ]]
+            [[ ${#_CFORIGIN_ISSUE[@]} == 3 && ${_CFORIGIN_ISSUE[0]} == keep_cf &&
+               ${_CFORIGIN_ISSUE[1]} == '' && ${_CFORIGIN_ISSUE[2]} == "a b" && ${_VLQUIC_ISSUE[0]} == keep_vl ]]
+        done
+    ''')
+
+
+def test_m21_workpage_render_failure_never_confirms_deployment():
+    run_bash(r'''
+        source ./xray_2go.sh
+        set -e
+        st_init
+        before=$_G_STATE
+        _CFORIGIN_ISSUE=(keep)
+        _workpage_render(){ renders=$((renders+1)); [[ $renders == 1 && $2 == quick ]]; }
+        _workpage_ready(){ _G_STATE=changed; _CFORIGIN_ISSUE=(changed); }
+        _install_check_port_conflicts(){ :; }
+        prompt(){ [[ $1 != *确认开始部署* ]] || exit 31; printf -v "$2" ''; }
+        install_execute_current_plan(){ exit 32; }
+        _manage_module_entry_check(){ :; }
+        for mode in quick install runtime; do
+            renders=0; rc=0
+            _workpage vltcp "$mode" >"$X2G_TEST_ROOT/out" 2>&1 || rc=$?
+            [[ $rc == 1 && $_G_STATE == "$before" && ${_CFORIGIN_ISSUE[0]} == keep ]]
+            if [[ $mode == quick ]]; then [[ $renders == 2 ]]; else [[ $renders == 1 ]]; fi
+            grep -q '显示失败' "$X2G_TEST_ROOT/out"
+        done
+    ''')
+
+
+def test_m21_install_plan_menu_propagates_workpage_display_failure():
+    run_bash(r"""
+        source ./xray_2go.sh
+        set -e
+        calls=0
+        install_plan_render_summary(){ :; }
+        prompt(){ calls=$((calls+1)); [[ $calls == 1 ]] || exit 35; printf -v "$2" 1; }
+        _workpage(){ return 1; }
+        _pause(){ :; }
+        rc=0
+        install_plan_menu || rc=$?
+        [[ $rc == 1 && $calls == 1 ]]
+    """)
+
+
+def test_m21_custom_preview_failure_blocks_install_and_cancel_keeps_menu():
+    run_bash(r"""
+        source ./xray_2go.sh
+        set -e
+        st_init
+        _pause(){ :; }
+        _install_check_port_conflicts(){ :; }
+        install_execute_current_plan(){ exit 30; }
+        prompt(){ exit 31; }
+        _install_plan_rows(){ return 1; }
+        if install_wizard_confirm; then exit 32; fi
+        if install_plan_menu; then exit 33; fi
+        _install_plan_rows(){ :; }
+        calls=0
+        prompt(){
+            calls=$((calls+1))
+            case $calls in
+                1) printf -v "$2" 11 ;;
+                2) printf -v "$2" n ;;
+                3) printf -v "$2" 0 ;;
+                *) exit 34 ;;
+            esac
+        }
+        install_plan_menu
+        [[ $calls == 3 ]]
     """)

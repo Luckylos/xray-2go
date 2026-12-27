@@ -44,19 +44,13 @@ _argo_trojan_uri() {
 
 # 目录和旧单入口共用临时隧道及优选地址规则。
 _edge_client_address() {
-    local _address
-    case $1 in
-        argo)
-            _address=$(st_get '.argo.edge_address') || return 1
-            if [ -z "$_address" ]; then
-                if _argo_temporary; then _address=$2
-                else _address=$(st_get '.cfip') || return 1; fi
-            fi ;;
-        cforigin) _address=$(st_get '.cforigin.edge_address // .cforigin.domain') || return 1 ;;
-        *) return 1 ;;
-    esac
-    _address="${_address#[}"
-    printf '%s' "${_address%]}"
+    case $1 in argo|cforigin) ;; *) return 1 ;; esac
+    jq -jr --arg m "$1" --arg host "${2:-}" '
+        if $m=="cforigin" then .cforigin.edge_address // .cforigin.domain
+        elif (.argo.edge_address // "") != "" then .argo.edge_address
+        elif .argo.mode=="temporary" then $host
+        else .cfip end | . // "" | tostring | ltrimstr("[") | rtrimstr("]")
+    ' <<< "$_G_STATE" 2>/dev/null
 }
 
 # 只投影计划和补充运行时可用性。凭据、分享链接和客户端配置不进入目录。

@@ -43,7 +43,7 @@ _standalone_status() {
     _actual=$(_standalone_identity "$_pid" 2>/dev/null) && [ "$_actual" = "$_stamp" ] || return 2
 }
 
-_argo_temporary() { [ "$(st_get '.argo.mode')" = temporary ]; }
+_argo_temporary() { jq -es 'length==1 and .[0].argo.mode=="temporary"' <<< "$_G_STATE" >/dev/null 2>&1; }
 
 _argo_quick_log_safe() {
     local _log="$WORK_DIR/quick.log"
@@ -56,9 +56,13 @@ _argo_domain() {
     local _log="$WORK_DIR/quick.log" _host
     svc_status "$_SVC_TUNNEL" && [ -f "$_log" ] && _argo_quick_log_safe || return 1
     _host=$(awk '
-        /Requesting new quick Tunnel/ {host=""}
-        match($0,/https:\/\/[a-z0-9-]+\.trycloudflare\.com([ |"]|$)/) {
-            host=substr($0,RSTART+8,RLENGTH-8); sub(/[ |"]$/,"",host)
+        tolower($0) ~ /(requesting|creating) (a )?new quick tunnel/ {host=""}
+        /https:\/\/[^[:space:]]*\.trycloudflare\.com/ {
+            host=""
+            if (match($0,/https:\/\/[a-z0-9-]+\.trycloudflare\.com\/?([[:space:]|"]|$)/)) {
+                host=substr($0,RSTART+8,RLENGTH-8); sub(/\/?[[:space:]|"]?$/,"",host)
+                if (host=="api.trycloudflare.com" || host ~ /^-|-\.trycloudflare/ || length(host)>63+length(".trycloudflare.com")) host=""
+            }
         }
         END {print host}' "$_log") || return 1
     [ -n "$_host" ] && printf '%s' "$_host"

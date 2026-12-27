@@ -39,8 +39,9 @@ plugin_filter_links() {
 _plugin_snapshot_stamp() {
     printf '%s|%s' "${_PLUGIN_REGISTRY[*]}" "${_G_STATE}"
 }
+# 只隔离插件调用。全部规则通过后才交给调用方的局部变量 _rules。
 _plugin_port_rules() {
-    local _name="$1" _ports _rule _port _proto
+    local _name="$1" _ports _rule _port _proto _valid=''
     _ports=$(plugin_call "${_name}" ports) || { log_error "插件 ports 失败: ${_name}"; return 1; }
     while IFS= read -r _rule; do
         [ -n "${_rule}" ] || continue
@@ -51,8 +52,9 @@ _plugin_port_rules() {
             log_error "插件端口格式无效: ${_name}"
             return 1
         fi
-        printf '%s/%s\n' "${_port}" "${_proto}"
+        _valid+="$_port/$_proto"$'\n'
     done <<< "${_ports}"
+    _rules=$_valid
 }
 _plugin_unchanged_builtin() {
     local _code
@@ -76,7 +78,7 @@ _plugin_candidates() {
     done
 }
 _plugin_snapshot_rebuild() {
-    local _uuid_check _name _p _ibs='' _ib _rows _port _listen _proto _transports _key _socket
+    local _uuid_check _name _rules _ibs='' _ib _rows _port _listen _proto _transports _key _socket _wild
     local -A _used_ports=() _used_wild_ports=() _used_exact_keys=()
     _PLUGIN_SNAPSHOT_STAMP=""
     _uuid_check=$(st_get '.uuid') || return 1
@@ -96,8 +98,8 @@ _plugin_snapshot_rebuild() {
     local -a _candidates=()
     _plugin_candidates || return 1
     for _name in "${_candidates[@]}"; do
-        _p=$(_plugin_port_rules "${_name}") || return 1
-        [ -z "${_p}" ] || _PLUGIN_SNAPSHOT_PORTS+="${_p}"$'\n'
+        _plugin_port_rules "$_name" || return 1
+        _PLUGIN_SNAPSHOT_PORTS+="$_rules"
 
         _ib=$(plugin_call "${_name}" inbound 2>/dev/null) || {
             log_error "插件 inbound 失败: ${_name}"; return 1; }
@@ -111,17 +113,19 @@ _plugin_snapshot_rebuild() {
             _listen=$(jq -r '.listen // "0.0.0.0"' <<< "${_ib}") || return 1
             if [ -n "${_port}" ]; then
                 # 未在插件中声明的监听（例如本地回源）按 TCP 处理。
-                _transports=$(awk -F/ -v port="${_port}" '$1 == port {print $2}' <<< "${_p}" | sort -u)
+                _transports=$(awk -F/ -v port="${_port}" '$1 == port {print $2}' <<< "$_rules" | sort -u) || return 1
+                _wild=0
+                _is_wild_listen "${_listen}" && _wild=1
                 for _proto in ${_transports:-tcp}; do
                     _socket="${_port}/${_proto}"
                     _key="${_listen}:${_socket}"
                     if [ -n "${_used_wild_ports[$_socket]:-}" ] || [ -n "${_used_exact_keys[$_key]:-}" ] ||
-                       { _is_wild_listen "${_listen}" && [ -n "${_used_ports[$_socket]:-}" ]; }; then
+                       { [ "$_wild" = 1 ] && [ -n "${_used_ports[$_socket]:-}" ]; }; then
                         log_error "端口冲突: ${_key}，插件 [${_name}] 与已启用入站冲突"
                         return 1
                     fi
                     _used_ports["${_socket}"]=1
-                    if _is_wild_listen "${_listen}"; then
+                    if [ "$_wild" = 1 ]; then
                         _used_wild_ports["${_socket}"]=1
                     else
                         _used_exact_keys["${_key}"]=1
@@ -144,13 +148,13 @@ _plugin_snapshot_ensure() {
     fi
 }
 plugin_collect_ports_raw() {
-    local _name _ports
+    local _name _rules
     if [ "${1:-}" = preview ]; then
         local -a _candidates=()
         _plugin_candidates || return 1
         for _name in "${_candidates[@]}"; do
-            _ports=$(_plugin_port_rules "${_name}") || return 1
-            [ -z "${_ports}" ] || printf '%s\n' "${_ports}"
+            _plugin_port_rules "$_name" || return 1
+            printf '%s' "$_rules" || return 1
         done
         return 0
     fi

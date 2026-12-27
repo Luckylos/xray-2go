@@ -8,6 +8,8 @@ shortcut_is_managed() {
 
 # XRAY2GO_UPDATE_HANDSHAKE=2
 # XRAY2GO_HOME_LAYOUT=1
+# XRAY2GO_CERT_HOOK=1
+# XRAY2GO_WEB_HOOK=1
 _script_candidate_compatible() {
     grep -Fqx '# XRAY2GO_UPDATE_HANDSHAKE=2' "$1" || return 1
     if is_standalone; then grep -Fqx '# XRAY2GO_HOME_LAYOUT=1' "$1" || return 1; fi

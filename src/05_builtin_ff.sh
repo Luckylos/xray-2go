@@ -65,7 +65,8 @@ _plg_ff_link() {
     _port=$(port_of ff)
     _ip=$(platform_get_realip)
     [ -z "${_ip:-}" ] && { log_warn "无法获取服务器 IP，FreeFlow 节点已跳过"; return 0; }
-    _penc=$(urlencode_path "$(st_get '.ff.path')")
+    _penc=$(st_get '.ff.path') || return 1
+    _penc=$(urlencode_path "$_penc") || return 1
     case "${_proto}" in
         ws)
             printf 'vless://%s@%s:%s?encryption=none&security=none&type=ws&host=%s&path=%s#FreeFlow-WS\n' \

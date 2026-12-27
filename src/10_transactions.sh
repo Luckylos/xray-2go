@@ -160,7 +160,10 @@ _transaction_restore_service() {
         svc_exec_mut stop "${_name}" >/dev/null 2>&1 || return 1
     fi
     [ "$(_transaction_enablement_snapshot "${_name}")" = "${_was_enabled}" ] &&
-        [ "$(_transaction_service_snapshot svc_status "${_name}")" = "${_was_active}" ]
+        [ "$(_transaction_service_snapshot svc_status "${_name}")" = "${_was_active}" ] || return 1
+    if [[ $_name == "$_SVC_XRAY" && $_was_active == 1 && ( $_is_active != 1 || $_reload == 1 ) ]]; then
+        svc_verify_health "$_name" || return 1
+    fi
 }
 
 _transaction_record_openrc_start() {
@@ -260,6 +263,8 @@ _transaction_end() {
     _transaction_lock_release
     _TXN_DIR=""
     _TXN_PRE_STATE=""
+    _TXN_PRE_STATE_BASE=""
+    _TXN_PRE_STATE_DISK=""
     _FW_SCOPE_DIR=""
     _FW_LEDGER_STATE=()
     _TXN_ARTIFACT_PATHS=()

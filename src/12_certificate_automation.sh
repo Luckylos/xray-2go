@@ -11,25 +11,7 @@ acme_install() {
         curl -fsSL https://get.acme.sh | sh -s email="${_email}" >/dev/null 2>&1 \
             || { log_error "acme.sh 安装失败"; return 1; }
     fi
-    acme_update_account_email "${_email}"
-}
-
-acme_update_account_email() {
-    local _email="$1" _account_conf="${HOME}/.acme.sh/account.conf"
-    [ -x "${HOME}/.acme.sh/acme.sh" ] || return 1
-    if [ -f "${_account_conf}" ] && grep -q "^ACCOUNT_EMAIL=.*example\.com" "${_account_conf}" 2>/dev/null; then
-        log_warn "检测到旧 ACME 账户邮箱为 example.com，正在更新账户邮箱..."
-    fi
-    "${HOME}/.acme.sh/acme.sh" --update-account --accountemail "${_email}" >/dev/null 2>&1 || true
-    if [ -f "${_account_conf}" ]; then
-        local _tmp
-        _ensure_tmp_dir || return 0
-        _tmp=$(tmp_file "acme_account_XXXXXX") || return 0
-        grep -v '^ACCOUNT_EMAIL=' "${_account_conf}" > "${_tmp}" 2>/dev/null || true
-        printf "ACCOUNT_EMAIL='%s'\n" "${_email}" >> "${_tmp}"
-        mv "${_tmp}" "${_account_conf}" 2>/dev/null || true
-        chmod 600 "${_account_conf}" 2>/dev/null || true
-    fi
+    [ -x "$HOME/.acme.sh/acme.sh" ] || { log_error '未找到可执行的 acme.sh'; return 1; }
 }
 
 # 只比较公开证书。签发成功时必须找到本轮唯一变化，不能按目录顺序猜测。
@@ -137,25 +119,26 @@ acme_issue_with_ca_fallback() {
         _before=$(_acme_inventory "$_domain") || { log_error '无法安全读取 ACME 证书目录'; return 1; }
         _label=$(acme_ca_label "${_ca}")
         log_step "ACME CA: ${_label}"
-        "${HOME}/.acme.sh/acme.sh" --set-default-ca --server "${_ca}" >/dev/null 2>&1 || true
+        # 仅为本次请求指定 CA 与邮箱，不修改共享账户文件或全局默认 CA。
+        local -a _issue_args=(--issue --server "$_ca" -d "$_domain" --accountemail "$_email")
         _issue_rc=0
         case "${_issue_mode}" in
             dns_cf)
                 case "${_auth_mode}" in
                     token)
                         _issue_out=$(CF_Token="${_auth_a}" CF_Zone_ID="${_auth_b}" CF_Account_ID="" CF_Key="" CF_Email="" \
-                            acme_timeout_run 600 "${HOME}/.acme.sh/acme.sh" --issue --dns dns_cf -d "${_domain}" --accountemail "${_email}" 2>&1)
+                            acme_timeout_run 600 "${HOME}/.acme.sh/acme.sh" "${_issue_args[@]}" --dns dns_cf 2>&1)
                         ;;
                     key)
                         _issue_out=$(CF_Token="" CF_Zone_ID="" CF_Account_ID="" CF_Key="${_auth_a}" CF_Email="${_auth_b}" \
-                            acme_timeout_run 600 "${HOME}/.acme.sh/acme.sh" --issue --dns dns_cf -d "${_domain}" --accountemail "${_email}" 2>&1)
+                            acme_timeout_run 600 "${HOME}/.acme.sh/acme.sh" "${_issue_args[@]}" --dns dns_cf 2>&1)
                         ;;
                     *)
                         log_error "未知 Cloudflare 认证模式: ${_auth_mode}"; return 1 ;;
                 esac
                 ;;
             http01)
-                _issue_out=$(acme_timeout_run 600 "${HOME}/.acme.sh/acme.sh" --issue -d "${_domain}" --standalone --httpport 80 --accountemail "${_email}" 2>&1)
+                _issue_out=$(acme_timeout_run 600 "${HOME}/.acme.sh/acme.sh" "${_issue_args[@]}" --standalone --httpport 80 2>&1)
                 ;;
             *)
                 log_error "未知 ACME 签发模式: ${_issue_mode}"; return 1 ;;
@@ -171,6 +154,9 @@ acme_issue_with_ca_fallback() {
         elif [ "$_issue_rc" -eq 2 ] && [[ $_issue_out == *'Skipping. Next renewal time is:'* ||
                                           $_issue_out == *'Domains not changed.'* ]]; then
             _mode=reuse
+        elif [ "$_issue_rc" -eq 2 ]; then
+            log_error 'acme.sh 跳过签发，无法确认原因，已停止切换 CA。请检查证书的有效期和续期设置'
+            return 1
         elif [[ $_issue_out == *'Invalid API Token'* || $_issue_out == *'Invalid API key'* ||
                 $_issue_out == *'Invalid request headers'* ]]; then
             log_error 'Cloudflare 身份验证失败，请核对凭据及权限'
@@ -189,9 +175,9 @@ acme_issue_with_ca_fallback() {
         acme_install_cert_to_state "$_module" "$_domain" "$_method" "$_type" || return 1
         return 0
     done
-    if printf '%s\n' "${_last_out}" | grep -qE 'retryafter=86400|too large \(> 600\)'; then
-        log_error "CA 已接受验证但订单处理要求等待 86400 秒；请稍后重试，或切换其它 CA/手动证书"
-    elif printf '%s\n' "${_last_out}" | grep -qE 'curl: \\(28\\)|Cannot init API'; then
+    if printf '%s\n' "${_last_out}" | grep -qE 'retryafter=[0-9]+|too large \(> 600\)'; then
+        log_error "CA 要求等待后重试；请稍后重试，或切换其它 CA/手动证书"
+    elif printf '%s\n' "${_last_out}" | grep -qE 'curl: \(28\)|Cannot init API'; then
         log_error "所有 CA 均失败；检测到 ACME API 网络不可达/超时，请检查 VPS 到 CA 的 443 出站连通性"
     elif [ "$_issue_mode" = http01 ]; then
         log_error 'HTTP-01 签发失败，请核对域名解析、80/tcp 端口和 CA 连通性'
@@ -202,29 +188,54 @@ acme_issue_with_ca_fallback() {
 }
 
 acme_cf_find_zone() {
-    local _domain="$1" _token="$2" _name _resp _zone_id _zone_name
+    local _domain="$1" _token="$2" _name _resp _zone_id
     val_domain "${_domain}" >/dev/null || return 1
     [ -n "${_token:-}" ] || { log_error "Cloudflare API Token 不能为空"; return 1; }
     case "${_token}" in *$'\r'*|*$'\n'*|*"'"*) log_error "Cloudflare API Token 含非法字符"; return 1;; esac
 
     _name="${_domain}"
     while [ -n "${_name:-}" ] && [ "${_name#*.}" != "${_name}" ]; do
-        _resp=$(curl -fsS -H @- <<< "Authorization: Bearer ${_token}" \
+        local _status _rc=0
+        _resp=$(curl -q -sS --connect-timeout 5 --max-time 15 -w '\n%{http_code}' \
+            -H @- <<< "Authorization: Bearer ${_token}" \
             --get "https://api.cloudflare.com/client/v4/zones" \
             --data-urlencode "name=${_name}" \
             --data-urlencode "status=active" \
-            --data-urlencode "per_page=1" 2>/dev/null) || true
-        _zone_id=$(printf '%s' "${_resp:-}" | jq -r 'if .success == true and (.result|length) > 0 then .result[0].id else empty end' 2>/dev/null) || true
-        _zone_name=$(printf '%s' "${_resp:-}" | jq -r 'if .success == true and (.result|length) > 0 then .result[0].name else empty end' 2>/dev/null) || true
-        if [ -n "${_zone_id:-}" ] && [ -n "${_zone_name:-}" ]; then
-            case "${_zone_id}" in *[!A-Za-z0-9_-]*) log_error "Cloudflare 返回的 Zone ID 格式不合法"; return 1;; esac
-            log_info "已自动识别 Cloudflare Zone: ${_zone_name} (${_zone_id})" >&2
-            printf '%s' "${_zone_id}"
+            --data-urlencode "per_page=1" 2>/dev/null) || _rc=$?
+        case $_rc in
+            0) ;;
+            28) log_error 'Cloudflare API 查询超时'; return 1 ;;
+            *) log_error "无法连接 Cloudflare API (curl $_rc)"; return 1 ;;
+        esac
+        _status=${_resp##*$'\n'}
+        case $_status in
+            200) ;;
+            401) log_error 'Cloudflare 认证失败，请检查 Token'; return 1 ;;
+            403) log_error 'Cloudflare 拒绝访问，请检查 Token 权限和作用范围'; return 1 ;;
+            429) log_error 'Cloudflare API 限流，请稍后重试'; return 1 ;;
+            5[0-9][0-9]) log_error 'Cloudflare API 服务异常，请稍后重试'; return 1 ;;
+            [0-9][0-9][0-9]) log_error "Cloudflare API 请求失败 (HTTP $_status)"; return 1 ;;
+            *) log_error 'Cloudflare HTTP 响应格式异常'; return 1 ;;
+        esac
+        # 只有明确的空结果才继续查询父域名，其他错误不得被掩盖。
+        _zone_id=$(jq -ers --arg name "$_name" '
+            if length != 1 then error("response") else .[0] end |
+            if .success == false then "!api"
+            elif .success != true or (.result|type) != "array" then error("result")
+            elif .result == [] then ""
+            elif (.result|length)==1 and (.result[0].name|ascii_downcase)==($name|ascii_downcase)
+                and (.result[0].id|type)=="string" and (.result[0].id|test("^[A-Za-z0-9_-]+\\z"))
+            then .result[0].id else error("zone") end' <<< "${_resp%$'\n'*}" 2>/dev/null) ||
+            { log_error 'Cloudflare Zone 响应格式异常'; return 1; }
+        if [ "$_zone_id" = '!api' ]; then log_error 'Cloudflare API 查询失败，请检查 Token 和权限'; return 1; fi
+        if [ -n "$_zone_id" ]; then
+            log_info "已自动识别 Cloudflare Zone: $_name" >&2
+            printf '%s' "$_zone_id"
             return 0
         fi
         _name="${_name#*.}"
     done
-    log_error "无法通过 Cloudflare API 自动识别 ${_domain} 的 Zone ID；请确认 Token 具备 Zone:Read 权限且域名已托管在 Cloudflare"
+    log_error "未找到 ${_domain} 对应的活跃 Zone，请检查域名托管状态和 Token 的可见范围"
     return 1
 }
 
@@ -261,7 +272,7 @@ CF_Email='${_cf_email}'
 export CF_Key CF_Email
 " || { log_error "ACME 凭证写入失败"; return 1; }
     log_step "DNS-01 签发证书（Cloudflare Global Key；按 Let's Encrypt → ZeroSSL 轮换）..."
-    acme_issue_with_ca_fallback "${_domain}" "${_email}" key "${_cf_key}" "${_cf_email}" dns_cf vlquic
+    acme_issue_with_ca_fallback "${_domain}" "${_email:-${_cf_email}}" key "${_cf_key}" "${_cf_email}" dns_cf vlquic
 }
 
 acme_issue_cf_token_to_state() {
@@ -295,7 +306,7 @@ CF_Email='${_cf_email}'
 export CF_Key CF_Email
 " || { log_error "ACME 凭证写入失败"; return 1; }
     log_step "DNS-01 签发证书（Cloudflare Global Key；按 Let's Encrypt → ZeroSSL 轮换）..."
-    acme_issue_with_ca_fallback "${_domain}" "${_email}" key "${_cf_key}" "${_cf_email}" dns_cf "${_prefix}"
+    acme_issue_with_ca_fallback "${_domain}" "${_email:-${_cf_email}}" key "${_cf_key}" "${_cf_email}" dns_cf "${_prefix}"
 }
 
 acme_install_cert() {
@@ -303,9 +314,19 @@ acme_install_cert() {
 }
 
 # acme.sh 在写文件后才调用 reloadcmd。签发时已有部署锁，由当前事务直接应用。
+# 未声明能力的旧脚本仍按历史函数签名识别，未知版本不能降级。
+_script_hook_supported() {
+    local _marker
+    _marker=$(grep "^# XRAY2GO_${1}_HOOK=" "$SELF_DEST") || {
+        [ "$?" = 1 ] && grep -Fqx "$2() {" "$SELF_DEST"
+        return
+    }
+    [ "$_marker" = "# XRAY2GO_${1}_HOOK=1" ]
+}
+
 _cert_hook_available() {
     [ -x "$SELF_DEST" ] && _uninstall_script_is_managed "$SELF_DEST" &&
-        grep -Fqx '_renew_certificate() {' "$SELF_DEST"
+        _script_hook_supported CERT _renew_certificate
 }
 
 _cert_stage_acme() {

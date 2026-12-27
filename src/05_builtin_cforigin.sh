@@ -15,17 +15,14 @@ _plugin_write_cforigin() {
 cat << 'PLUGIN_EOF'
 # xray-2go plugin: cforigin (Cloudflare Origin Rule / Destination Port)
 _cf_origin_tls_json() {
-    local _domain _cert _key
-    _domain=$(st_get '.cforigin.domain')
-    _cert=$(st_get '.cforigin.cert')
-    _key=$(st_get '.cforigin.key')
     [ "$1" = "true" ] || { printf '{}'; return 0; }
-    [ -n "${_domain:-}" ] && [ -n "${_cert:-}" ] && [ -n "${_key:-}" ] || {
+    jq -es '
+        select(length==1) | .[0].cforigin |
+        select(all(.domain,.cert,.key; type=="string" and test("[^[:space:]]"))) |
+        {security:"tls",tlsSettings:{serverName:.domain,
+            certificates:[{certificateFile:.cert,keyFile:.key}]}}
+    ' <<< "$_G_STATE" 2>/dev/null || {
         log_error "CF Origin 已启用 TLS 回源但缺少域名或证书路径"; return 1; }
-    jq -n --arg domain "${_domain}" --arg cert "${_cert}" --arg key "${_key}" '{
-        security:"tls",
-        tlsSettings:{serverName:$domain, certificates:[{certificateFile:$cert, keyFile:$key}]}
-    }'
 }
 
 _plg_cforigin_capabilities() { echo 'encryption ws xhttp'; }

@@ -78,7 +78,7 @@ module_ff_update_path() {
 }
 
 _web_hook_available() {
-    _cert_hook_available && grep -Fqx '_web_create() {' "$SELF_DEST"
+    _cert_hook_available && _script_hook_supported WEB _web_create
 }
 
 _web_create_check() {

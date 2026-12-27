@@ -22,10 +22,15 @@ _enc_generate() {
     esac
     case "$_mode" in native|random|xorpub) ;; *) return 1 ;; esac
     "$XRAY_BIN" vlessenc 2>/dev/null | awk -F'"' -v h="$_header" '
-        /^Authentication:/ { group=index($0,"Authentication: " h ",")==1; next }
+        /^[[:space:]]*Authentication:/ {
+            sub(/^[[:space:]]*Authentication:[[:space:]]*/, "")
+            group=($0 ~ ("^" h "[[:space:]]*,"))
+            if (group) groups++
+            next
+        }
         group && $2=="decryption" {d=$4; nd++}
         group && $2=="encryption" {e=$4; ne++}
-        END { if(nd!=1 || ne!=1) exit 1; print d;print e }
+        END { if(groups!=1 || nd!=1 || ne!=1) exit 1; print d;print e }
     ' | jq -Rsc --arg auth "$1" --arg mode "$_mode" "$_ENC_CHECK"'
         split("\n") as $lines |
         {auth:$auth,mode:"native",decryption:$lines[0],encryption:$lines[1]} |
@@ -167,7 +172,7 @@ _render_xray() {
 # URI 的主机应与实际监听一致。只有通配监听才需要查询公网地址。
 _client_uri_host() {
     local _host
-    _host=$(st_get ".$1.listen") || return 1
+    _host=$(jq -r --arg m "$1" '.[$m].listen | select(.!=null)' <<< "$_G_STATE" 2>/dev/null) || return 1
     if _is_wild_listen "$_host"; then _host=$(platform_get_realip) || return 1; fi
     [ -n "$_host" ] || return 1
     case $_host in

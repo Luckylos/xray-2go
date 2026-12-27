@@ -3,11 +3,12 @@
 atomic_write() {
     local _dest="$1" _content="$2" _mode="${3:-}"
     mkdir -p "$(dirname "$_dest")" 2>/dev/null || return 1
+    [ ! -d "$_dest" ] || { log_error "原子写入目标是目录: $_dest"; return 1; }
     # 在当前 Shell 登记目录，退出时才能清掉命令替换使用的临时文件。
     _ensure_tmp_dir || return 1
     local _t; _t=$(tmp_file "aw_XXXXXX") || return 1
     if ! printf '%s' "$_content" > "$_t" ||
-        { [ -n "$_mode" ] && ! chmod "$_mode" "$_t"; } || ! mv "$_t" "$_dest"; then
+        { [ -n "$_mode" ] && ! chmod "$_mode" "$_t"; } || ! mv -T -- "$_t" "$_dest"; then
         rm -f -- "$_t"
         return 1
     fi
@@ -26,7 +27,7 @@ _atomic_backup() {
     _tmp=$(mktemp "$_dest.$_ts.XXXXXX") || return 1
     _backup="$_tmp.bak"
     if ! cp -- "$_dest" "$_tmp" ||
-        { [ -n "$_mode" ] && ! chmod "$_mode" "$_tmp"; } || ! mv -- "$_tmp" "$_backup"; then
+        { [ -n "$_mode" ] && ! chmod "$_mode" "$_tmp"; } || ! mv -T -- "$_tmp" "$_backup"; then
         rm -f -- "$_tmp"
         return 1
     fi

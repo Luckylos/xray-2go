@@ -113,7 +113,7 @@ install_plan_render_summary() {
     if [ -n "$C_RST" ]; then clear; fi
     log_title "自定义安装计划"
     echo '  按编号配置入站，完成后选 11 预览'
-    _install_plan_rows edit
+    _install_plan_rows edit || return 1
     _hr
     _menu_print_action 8 "更新 UUID"
     _menu_print_action 9 "重置为初始安装计划" "${C_YLW}"
@@ -562,7 +562,7 @@ install_wizard_confirm() {
     local _c
     if [ -n "$C_RST" ]; then clear; fi; echo ""
     log_title "══ 确认部署 ══"
-    _install_plan_rows confirm
+    _install_plan_rows confirm || { log_error '安装预览显示失败，已停止部署'; return 1; }
     if [ "$(st_get '.cforigin.enabled')" = true ] && [ "${#_CFORIGIN_ISSUE[@]}" -gt 0 ]; then
         printf '  CF-Origin 证书将在确认部署后签发。\n'
     fi
@@ -623,19 +623,23 @@ _quick_deploy() {
         fi
     else
         _path=$(_crypto_random_hex 12) || return 1
-        install_plan_reset_defaults || return 1
-        st_set '.[$m].enabled=true |
-            .[$m].enc=(if $m=="argo" or $m=="cforigin" then
-                {enabled:true,auth:"x25519",mode:"random",vision:false} else {enabled:true} end) |
-            if $m=="argo" then
-                .argo.mode="temporary"|.argo.path=$p|.argo.edge_tls=true|.argo.edge_dual=true|
-                .argo.http_port=80|.argo.https_port=443|.cfip=null
-            else .ports[$m]=($port|tonumber) |
-                if $m=="cforigin" then
-                    .cforigin += {origin_tls:false,edge_tls:false,edge_dual:true,http_port:80,https_port:443,edge_port:80,path:$p}
-                else . end end' --arg m "$_id" --arg p "/$_path" --arg port "$_port" || return 1
+        install_plan_reset_defaults || _rc=$?
+        if [ "$_rc" -eq 0 ]; then
+            st_set '.[$m].enabled=true |
+                .[$m].enc=(if $m=="argo" or $m=="cforigin" then
+                    {enabled:true,auth:"x25519",mode:"random",vision:false} else {enabled:true} end) |
+                if $m=="argo" then
+                    .argo.mode="temporary"|.argo.path=$p|.argo.edge_tls=true|.argo.edge_dual=true|
+                    .argo.http_port=80|.argo.https_port=443|.cfip=null
+                else .ports[$m]=($port|tonumber) |
+                    if $m=="cforigin" then
+                        .cforigin += {origin_tls:false,edge_tls:false,edge_dual:true,http_port:80,https_port:443,edge_port:80,path:$p}
+                    else . end end' --arg m "$_id" --arg p "/$_path" --arg port "$_port" || _rc=$?
+        fi
     fi
-    _workpage "$_id" quick || _rc=$?
+    if [ "$_rc" -eq 0 ]; then
+        _workpage "$_id" quick || _rc=$?
+    fi
     if [ "$_rc" != 0 ]; then
         _G_STATE=$_before
         _CFORIGIN_ISSUE=("${_old_cf[@]}")
@@ -680,26 +684,26 @@ install_wizard_menu() {
 install_plan_menu() {
     local _result
     while true; do
-        install_plan_render_summary
+        install_plan_render_summary || { log_error '安装计划显示失败，已停止编辑'; return 1; }
         local _c
         prompt "请选择操作 (0-13): " _c || { _menu_return_to_parent; return 0; }
         _result=0
         case "${_c:-}" in
-            1) _workpage argo install && continue ;;
-            2) _workpage ff install && continue ;;
-            3) _workpage reality install && continue ;;
-            4) _workpage vltcp install && continue ;;
-            5) _workpage socks install && continue ;;
-            6) _workpage vlquic install && continue ;;
-            7) _workpage cforigin install && continue ;;
+            1) _workpage argo install || return 1; continue ;;
+            2) _workpage ff install || return 1; continue ;;
+            3) _workpage reality install || return 1; continue ;;
+            4) _workpage vltcp install || return 1; continue ;;
+            5) _workpage socks install || return 1; continue ;;
+            6) _workpage vlquic install || return 1; continue ;;
+            7) _workpage cforigin install || return 1; continue ;;
             8) install_plan_configure_uuid || true ;;
             9) if install_plan_reset_defaults; then log_info "安装计划已重置为初始状态"
                else log_error "重置失败，已保留安装计划"; fi ;;
             10) install_plan_validate || true ;;
             11) install_wizard_confirm && return 0
                 _result=$? ;;
-            12) _workpage http install && continue ;;
-            13) _workpage ss2022 install && continue ;;
+            12) _workpage http install || return 1; continue ;;
+            13) _workpage ss2022 install || return 1; continue ;;
             0) _menu_return_to_parent; return 0 ;;
             *) log_error "无效选项，请输入 0-13" ;;
         esac

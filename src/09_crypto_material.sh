@@ -10,12 +10,30 @@ crypto_gen_uuid() {
 crypto_gen_reality_keypair() {
     [ -x "${XRAY_BIN}" ] || { log_error "xray 未就绪"; return 1; }
     local _out; _out=$("${XRAY_BIN}" x25519 2>&1) || { log_error "xray x25519 失败"; return 1; }
-    local _pvk _pbk
-    _pvk=$(printf '%s\n' "${_out}" | grep -i 'private' | awk '{print $NF}' | tr -d '\r\n')
-    _pbk=$(printf '%s\n' "${_out}" | grep -i 'public'  | awk '{print $NF}' | tr -d '\r\n')
-    [ -z "${_pvk:-}" ] || [ -z "${_pbk:-}" ] && { log_error "密钥解析失败"; return 1; }
-    printf '%s' "${_pvk}" | grep -qE '^[A-Za-z0-9_=-]{20,}$' || { log_error "私钥格式异常"; return 1; }
-    printf '%s' "${_pbk}" | grep -qE '^[A-Za-z0-9_=-]{20,}$' || { log_error "公钥格式异常"; return 1; }
+    local _pvk='' _pbk='' _line _label _value
+    local LC_ALL=C
+    while IFS= read -r _line; do
+        [[ $_line == *:* ]] || continue
+        _label=${_line%%:*}
+        case ${_label,,} in
+            private|'private key'|privatekey) _label=private ;;
+            public|'public key'|publickey|password|'password (publickey)') _label=public ;;
+            *) continue ;;
+        esac
+        if [[ ! ${_line#*:} =~ ^[[:space:]]*([A-Za-z0-9_-]{43})[[:space:]]*$ ]]; then
+            log_error 'xray x25519 密钥格式异常'
+            return 1
+        fi
+        _value=${BASH_REMATCH[1]}
+        if [[ $_label == private && -z $_pvk ]]; then _pvk=$_value
+        elif [[ $_label == public && -z $_pbk ]]; then _pbk=$_value
+        else log_error 'xray x25519 返回重复的密钥字段'; return 1
+        fi
+    done <<< "$_out"
+    if [[ -z $_pvk || -z $_pbk || $_pvk == "$_pbk" ]]; then
+        log_error '无法识别 xray x25519 密钥对，请检查内核版本'
+        return 1
+    fi
     st_set '.reality.pvk = $v | .reality.pbk = $b' --arg v "${_pvk}" --arg b "${_pbk}" || return 1
     log_ok "x25519 密钥对已生成 (pubkey: ${_pbk:0:16}...)"
 }
