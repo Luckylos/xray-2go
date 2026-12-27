@@ -988,7 +988,7 @@ readonly _STATE_DEFAULT='{
     "ff":      true,
     "reality": true
   },
-  "cfip":   "cf.tencentapp.cn",
+  "cfip":   "www.visa.com",
   "cfport": "443"
 }'
 
@@ -1126,7 +1126,7 @@ _st_normalize_schema() {
           else reduce ["argo","ff","reality"][] as $key (.;
             if .xpad[$key] == null then .xpad[$key] = true else . end) end
         | .reality.network |= default_value("tcp")
-        | .cfip |= default_value("cf.tencentapp.cn")
+        | .cfip |= default_value("www.visa.com")
         | .cfport |= default_value("443")
         | .vltcp.listen |= default_value("0.0.0.0")
         | .socks.listen |= default_value("0.0.0.0")
