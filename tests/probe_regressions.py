@@ -1999,6 +1999,9 @@ done
 SH
         chmod +x "$HOME/.acme.sh/acme.sh"
         _check_tls_certificate() { [[ $(<"$3") == new && $(<"$4") == next ]]; }
+        src="$HOME/.acme.sh/${domain}_ecc"
+        mkdir -p "$src"
+        printf new > "$src/fullchain.cer"; printf next > "$src/$domain.key"
         acme_install_cert_to_state vlquic "$domain" http01
         grep -q -- --_renew-cert "$HOME/hook"
         [[ $(<"$dir/fullchain.pem") == new ]]
@@ -2800,6 +2803,150 @@ def test_cf_zone_uses_runtime_token_and_safe_query():
     assert_true("--get" in body, "Cloudflare zone query should use curl --get")
     assert_true("--data-urlencode" in body and "_name" in body, "Cloudflare zone name must be URL encoded")
     assert_true("status=active" in body, "Cloudflare zone status must be encoded")
+
+
+def test_acme_default_key_selection_and_reuse():
+    run_bash(r'''
+        source ./xray_2go.sh
+        set -e
+        st_init
+        domain=origin.example.org
+        base="$HOME/.acme.sh/$domain"
+        mkdir -p "$base"
+        printf rsa > "$base/fullchain.cer"
+        printf key > "$base/$domain.key"
+        acme_install() { :; }
+        acme_cf_find_zone() { echo zone; }
+        _acme_check_http01_port() { :; }
+        _cert_hook_available() { return 1; }
+        _check_tls_certificate() { [[ $(<"$3") == "$expected" && $(<"$4") == key ]]; }
+        expected=ecc; mode=new
+        acme_timeout_run() {
+            echo attempt >> "$HOME/attempts"
+            [[ " $* " != *' --keylength '* && " $* " != *' --force '* ]] || return 20
+            case $mode in
+                skip) echo 'Skipping. Next renewal time is: tomorrow'; return 2 ;;
+                param) echo '--keylength example is no longer recommended, please use another instead.'; return 1 ;;
+                retry) if [[ $(wc -l < "$HOME/attempts") == 1 ]]; then return 1; fi ;;
+                unknown) return 0 ;;
+            esac
+            while [[ $1 != -d ]]; do shift; done
+            local dir="$HOME/.acme.sh/$2"
+            if [[ $expected == ecc ]]; then dir+=_ecc; fi
+            mkdir -p "$dir"
+            printf %s "$expected" > "$dir/fullchain.cer"
+            printf key > "$dir/$2.key"
+        }
+        cat > "$HOME/.acme.sh/acme.sh" <<'SH'
+#!/bin/sh
+[ "$1" = --install-cert ] || exit 0
+kind=rsa
+while [ "$#" -gt 0 ]; do
+    case $1 in
+        --ecc) kind=ecc ;;
+        --fullchain-file) shift; chain=$1 ;;
+        --key-file) shift; key=$1 ;;
+    esac
+    shift
+done
+echo "$kind" >> "$HOME/installed"
+printf %s "$kind" > "$chain"
+printf key > "$key"
+SH
+        chmod +x "$HOME/.acme.sh/acme.sh"
+        acme_issue_cf_key_to_state cforigin "$domain" fixture user@example.org user@example.org
+        [[ $(<"$HOME/installed") == ecc ]]
+        _cert_stage_acme "$domain"
+        [[ $(<"$HOME/installed") == $'ecc\necc' ]]
+        printf unrelated > "$_CERT_DIR/$domain/fullchain.pem"
+        if _cert_stage_acme "$domain"; then exit 26; fi
+        mode=skip
+        if acme_issue_cf_token "$domain" fixture user@example.org; then exit 21; fi
+        [[ $(<"$HOME/installed") == $'ecc\necc' ]]
+        expected=rsa
+        if acme_issue_http01 rsa.example.org user@example.org; then exit 22; fi
+        other="$HOME/.acme.sh/foreign.example.org"
+        mkdir -p "$other"
+        printf rsa > "$other/fullchain.cer"
+        printf key > "$other/foreign.example.org.key"
+        if acme_issue_http01 foreign.example.org user@example.org; then exit 27; fi
+        legacy="$HOME/.acme.sh/old.example.org_ecc"
+        mkdir -p "$legacy"
+        printf leaf > "$legacy/old.example.org.cer"
+        printf key > "$legacy/old.example.org.key"
+        if acme_issue_http01 old.example.org user@example.org > "$HOME/legacy" 2>&1; then exit 28; fi
+        grep -q 'fullchain.cer' "$HOME/legacy"
+        mode=retry
+        : > "$HOME/attempts"
+        acme_issue_http01 rsa.example.org user@example.org
+        [[ $(wc -l < "$HOME/attempts") == 2 ]]
+        mode=skip
+        acme_issue_cf_token_to_state cforigin rsa.example.org fixture user@example.org
+        [[ $(<"$HOME/installed") == $'ecc\necc\nrsa\nrsa' ]]
+        mode=unknown
+        if acme_issue_http01 "$domain" user@example.org; then exit 23; fi
+        mode=param
+        : > "$HOME/attempts"
+        if acme_issue_cf_key "$domain" fixture user@example.org user@example.org >"$HOME/error" 2>&1; then exit 24; fi
+        [[ $(wc -l < "$HOME/attempts") == 1 ]]
+        grep -q '参数' "$HOME/error"
+        if grep -qE '账号邮箱|切换下一个 CA' "$HOME/error"; then exit 25; fi
+        [[ $(<"$HOME/installed") == $'ecc\necc\nrsa\nrsa' ]]
+    ''')
+
+
+def test_acme_validate_source_before_installing_or_registering():
+    run_bash(r'''
+        source ./xray_2go.sh
+        set -e
+        st_init
+        domain=valid.example.org
+        src="$HOME/.acme.sh/${domain}_ecc"
+        dest="$_CERT_DIR/$domain"
+        mkdir -p "$src" "$dest"
+        openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-384 -nodes -days 2 \
+            -subj "/CN=$domain" -keyout "$src/$domain.key" -out "$src/fullchain.cer" 2>/dev/null
+        cat > "$HOME/.acme.sh/acme.sh" <<'SH'
+#!/bin/sh
+set -eu
+[ "$1" = --install-cert ] && [ "$4" = --ecc ] || exit 1
+echo install >> "$HOME/calls"
+src="$HOME/.acme.sh/${3}_ecc"
+cp "$src/fullchain.cer" "$6"
+cp "$src/$3.key" "$8"
+SH
+        chmod +x "$HOME/.acme.sh/acme.sh"
+        _cert_hook_available() { :; }
+        acme_install_cert_to_state vlquic "$domain" http01
+        cmp "$src/fullchain.cer" "$dest/fullchain.pem"
+        cmp "$src/$domain.key" "$dest/privkey.pem"
+        openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-384 -out "$src/$domain.key" 2>/dev/null
+        if _cert_stage_acme "$domain"; then exit 1; fi
+        [[ $(<"$HOME/calls") == install ]]
+        _check_tls_certificate ACME "$domain" "$dest/fullchain.pem" "$dest/privkey.pem"
+        ln -s "$src" "$HOME/.acme.sh/$domain"
+        if _acme_inventory "$domain"; then exit 2; fi
+    ''')
+
+
+def test_acme_web_preserves_other_certificate_directories():
+    run_bash(r'''
+        source ./xray_2go.sh
+        set -e
+        st_init
+        st_set '.reality.enabled=true'
+        _web_domain=site.example.org; _web_port=8443; _cert_artifacts=()
+        _web_hook_available() { :; }
+        port_mgr_in_use() { return 1; }
+        _cert_affected_inbounds() { :; }
+        _web_create_check
+        for suffix in '' _ecc _mldsa; do
+            path="$HOME/.acme.sh/$_web_domain$suffix"
+            mkdir -p "$path"
+            if _web_create_check; then exit 1; fi
+            rmdir "$path"
+        done
+    ''')
 
 
 def test_acme_output_is_redacted_before_printing():
@@ -5639,6 +5786,10 @@ def test_managed_certificates_survive_module_removal_and_are_cleaned_on_uninstal
         fw_reconcile() { :; }
         module_vlquic_uninstall
         [[ -f "$legacy/fullchain.pem" && -f "$legacy/privkey.pem" ]]
+        src="$HOME/.acme.sh/issued.fixture.invalid_ecc"
+        mkdir -p "$src"
+        printf cert > "$src/fullchain.cer"; printf key > "$src/issued.fixture.invalid.key"
+        _check_tls_certificate() { [[ $(<"$3") == cert && $(<"$4") == key ]]; }
         acme_install_cert_to_state cforigin issued.fixture.invalid dns_cf_token
         acme_install_cert issued.fixture.invalid http01
         st_persist

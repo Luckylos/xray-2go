@@ -99,7 +99,7 @@ _web_create_check() {
         _affected=$(_cert_affected_inbounds '' 0) && [ -z "$_affected" ] ||
         { log_error "此域名或证书路径已用于其他入站，请选择独立域名"; return 1; }
     if ! jq -e --arg d "$_web_domain" '._managed_cert_domains // [] | index($d)!=null' <<< "$_G_STATE" >/dev/null; then
-        for _path in "$_CERT_DIR/$_web_domain" "$HOME/.acme.sh/${_web_domain}_ecc" "$HOME/.acme.sh/xray2go-$_web_domain"; do
+        for _path in "$_CERT_DIR/$_web_domain" "$HOME/.acme.sh/${_web_domain}"{,_ecc,_mldsa} "$HOME/.acme.sh/xray2go-$_web_domain"; do
             [ ! -e "$_path" ] && [ ! -L "$_path" ] || { log_error "已有同域名证书目录，请复用已有网站或选择其他域名"; return 1; }
         done
     fi
