@@ -5,11 +5,11 @@ from __future__ import annotations
 import ast
 import subprocess
 import sys
+from collections.abc import Iterable
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any
 
 from sandbox_runner import XraySandbox
-
 
 CATEGORIES = ("static", "safe", "sandbox")
 _ORCHESTRATOR_TESTS = {"test_runtime_probe_matrix_runs_in_fresh_process"}
@@ -18,9 +18,12 @@ _ORCHESTRATOR_TESTS = {"test_runtime_probe_matrix_runs_in_fresh_process"}
 def _test_functions(source_path: Path) -> Iterable[ast.FunctionDef]:
     tree = ast.parse(source_path.read_text(encoding="utf-8"), filename=str(source_path))
     for node in tree.body:
-        if isinstance(node, ast.FunctionDef) and node.name.startswith("test_"):
-            if node.name not in _ORCHESTRATOR_TESTS:
-                yield node
+        if (
+            isinstance(node, ast.FunctionDef)
+            and node.name.startswith("test_")
+            and node.name not in _ORCHESTRATOR_TESTS
+        ):
+            yield node
 
 
 def _call_names(function: ast.FunctionDef) -> set[str]:

@@ -17,7 +17,7 @@ cat << 'PLUGIN_EOF'
 
 _plg_vlquic_capabilities() { echo 'xhttp'; }
 _plg_vlquic_enabled() {
-    [ "$(st_get '.vlquic.enabled')" = "true" ]
+    jq -es 'length == 1 and (.[0] | type == "object") and .[0].vlquic.enabled == true' <<< "$_G_STATE" >/dev/null 2>&1
 }
 _plg_vlquic_ports() {
     _plg_vlquic_enabled || return 0

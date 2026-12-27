@@ -15,9 +15,22 @@ _workpage_scope() {
 $_G_STATE"
 }
 
+_workpage_enabled() {
+    local _enabled
+    if _enabled=$(st_get '.[$m].enabled | booleans' --arg m "$1") &&
+       [[ $_enabled == true || $_enabled == false ]]; then
+        printf '%s' "$_enabled"
+    else
+        log_error '无法读取入站启用状态，请检查配置后重试'
+        return 1
+    fi
+}
+
 _workpage_apply() {
     local _id="$1" _was="$2"
-    if [ "$(st_get '.[$m].enabled' --arg m "$_id")" != true ]; then
+    local _enabled
+    _enabled=$(_workpage_enabled "$_id") || return 1
+    if [ "$_enabled" != true ]; then
         if [ "$_was" != true ]; then st_persist; return; fi
         if [ "$_id" = argo ]; then module_argo_disable_inner; return; fi
         _module_disable_commit_inner "$_id"
@@ -50,29 +63,27 @@ _workpage_apply() {
 
 # 工作台专用 UI：宽度为终端显示列数；中日韩全角字符占两列，长值在值列续行。
 _workpage_ui_width() {
-    local _cols=${1:-${COLUMNS:-}}
-    if [ -z "$_cols" ] && command -v tput >/dev/null 2>&1; then
-        _cols=$(tput cols 2>/dev/null) || _cols=80
+    local _width=${1:-${COLUMNS:-}}
+    if [ -z "$_width" ] && command -v tput >/dev/null 2>&1; then
+        _width=$(tput cols 2>/dev/null) || _width=80
     fi
-    [[ $_cols =~ ^[0-9]{1,4}$ ]] || _cols=80
-    _cols=$((10#$_cols))
-    [ "$_cols" -ge 20 ] || _cols=20
-    [ "$_cols" -le 88 ] || _cols=88
-    printf '%s\n' "$_cols"
+    [[ $_width =~ ^[0-9]{1,4}$ ]] || _width=80
+    _width=$((10#$_width))
+    [ "$_width" -ge 20 ] || _width=20
+    [ "$_width" -le 88 ] || _width=88
+    if [[ ${2:-} == style ]]; then
+        _cols=$_width
+    else
+        printf '%s\n' "$_width"
+    fi
 }
 
-# stdin: JSON 记录数组。row=["row",键,字段,值]；其余=[类型,文本]。
-# 类型：title/status/notice/warn/section/primary/hint/rule；不输出状态中的控制字符。
-_workpage_ui_table() {
-    local _cols _accent='' _bold='' _reset=''
-    _cols=$(_workpage_ui_width "${1:-}")
-    if [ -t 1 ] && [ -z "${NO_COLOR+x}" ]; then
-        _accent=$C_CYN; _bold=$C_BOLD; _reset=$C_RST
-    fi
-    jq -r --argjson cols "$_cols" --arg accent "$_accent" --arg bold "$_bold" --arg reset "$_reset" '
+# 同一组行既驱动键位解析，也驱动终端渲染。
+readonly _WORKPAGE_TABLE='
         def clean: tostring | explode | map(if .<32 or (.>=127 and .<160) then 32 else . end) | implode;
         def cw:
-            if (.>=768 and .<=879) or (.>=6832 and .<=6911) or
+            if .<768 then 1
+            elif .<=879 or (.>=6832 and .<=6911) or
                (.>=7616 and .<=7679) or (.>=8400 and .<=8447) or
                (.>=65024 and .<=65039) or (.>=65056 and .<=65071) then 0
             elif (.>=4352 and .<=4447) or .==9001 or .==9002 or
@@ -84,10 +95,11 @@ _workpage_ui_table() {
         def width: [explode[] | cw] | add // 0;
         def pad($n): . + (" " * ([$n-width,0]|max));
         def wrap($n):
-            reduce explode[] as $c ({lines:[],line:"",w:0};
+            if length * 2 <= $n then [.]
+            else reduce explode[] as $c ({lines:[],line:"",w:0};
                 ($c|cw) as $w |
                 if .w+$w>$n then .lines += [.line] | .line=([$c]|implode) | .w=$w
-                else .line+=([$c]|implode) | .w+=$w end) | .lines+[.line];
+                else .line+=([$c]|implode) | .w+=$w end) | .lines+[.line] end;
         def prose($prefix): clean | wrap($cols-($prefix|width))[] | $prefix+. ;
         .[] |
         if .[0]=="row" and $cols<40 then
@@ -111,13 +123,36 @@ _workpage_ui_table() {
         elif .[0]=="primary" then (.[1]|prose("  ")|$accent+$bold+.+$reset)
         else (.[1]|prose("  ")) end
     '
+
+# stdin: JSON 记录数组。row=["row",键,字段,值]；其余=[类型,文本]。
+# 类型：title/status/notice/warn/section/primary/hint/rule；不输出状态中的控制字符。
+_workpage_ui_table() {
+    local -a _style=()
+    _workpage_style "${1:-}"
+    jq -r "${_style[@]}" "$_WORKPAGE_TABLE"
+}
+
+_workpage_style() {
+    local _cols _accent='' _bold='' _reset=''
+    _workpage_ui_width "${1:-}" style || return 1
+    if [ -t 1 ] && [ -z "${NO_COLOR+x}" ]; then
+        _accent=$C_CYN; _bold=$C_BOLD; _reset=$C_RST
+    fi
+    _style=(--argjson cols "$_cols" --arg accent "$_accent" --arg bold "$_bold" --arg reset "$_reset")
 }
 
 # 配置行：[类型, 显示编号, 字段, 当前值, 编辑动作]。维护键不参与编号。
 _workpage_rows() {
     local _id=${1:-} _mode=${2:-} _dirty=${3:-} _notice=${4:-}
-    jq --arg m "$_id" --arg mode "$_mode" --arg dirty "$_dirty" \
-        --arg heading "$(module_label "$_id")" --arg notice "$_notice" "$_EDGE_PROFILES"'
+    local _filter='' _heading
+    local -a _args=()
+    if [[ ${5:-} == render ]]; then
+        _args=(-r "${_style[@]}")
+        _filter=' | (tojson, ('"$_WORKPAGE_TABLE"'))'
+    fi
+    module_label "$_id" heading || return 1
+    jq "${_args[@]}" --arg m "$_id" --arg mode "$_mode" --arg dirty "$_dirty" \
+        --arg heading "$_heading" --arg notice "$_notice" "$_EDGE_PROFILES"'
         def yn: if . then "开" else "关" end;
         def shown($fallback): if .==null or .=="" then $fallback else tostring end;
         . as $root | .[$m] as $v | .ports[$m] as $p |
@@ -172,7 +207,7 @@ _workpage_rows() {
             (if $m=="cforigin" then ["row","3","回源端口",$p], ["row","5","VLESS 加密",$e]
              elif $v.auth_protocol=="vless" then ["row","3","VLESS 加密",$e] else empty end)
          else empty end),
-        (if $v.enc.enabled then
+        (if ($m=="argo" or $m=="cforigin" or $m=="ff" or $m=="reality" or $m=="vltcp") and $v.enc.enabled==true then
             ["section","加密设置"],
             ["row","a","认证方式",($v.enc.auth // "mlkem768")],
             ["row","m","加密外观",($v.enc.mode // "native")],
@@ -180,7 +215,7 @@ _workpage_rows() {
             ["row","r","轮换参数","保存后旧客户端将失效"]
          else empty end),
         ["section","连接设置"],
-        (if $v.protocol=="ws" then ["row","w","WS 心跳",
+        (if ($m=="argo" or $m=="cforigin" or $m=="ff") and $v.protocol=="ws" then ["row","w","WS 心跳",
             if ($v.heartbeat // 0)==0 then "关闭" else "\($v.heartbeat) 秒" end] else empty end),
         (if $m=="argo" then
             ["row","5","入口地址",($v.edge_address //
@@ -204,7 +239,8 @@ _workpage_rows() {
                 ["row","-","密钥模式",if $v.key_mode=="dual" then "双密钥" else "单密钥" end],
                 ["row","r","重置密钥","保存后旧客户端将失效"] else empty end)
          end),
-        (if $v.protocol=="xhttp" or $v.network=="xhttp" or $m=="vlquic" then
+        (if (($m=="argo" or $m=="cforigin" or $m=="ff") and $v.protocol=="xhttp")
+             or ($m=="reality" and $v.network=="xhttp") or $m=="vlquic" then
             ["row","x","高级设置","XHTTP · 模式与 Extra"] else empty end)
         ]
         | reduce .[] as $r ({n:0,rows:[]};
@@ -223,13 +259,19 @@ _workpage_rows() {
             elif $mode=="install" then "回车加入计划" else "回车保存并应用" end],
         ["hint","0 返回（或 c）· 放弃修改需确认"]
         ]
-    ' <<< "$_G_STATE"
+    '"$_filter" <<< "$_G_STATE"
 }
 
 _workpage_render() {
-    local _rows
-    _rows=$(_workpage_rows "$@") || return 1
-    printf '%s\n' "$_rows" | _workpage_ui_table
+    local -a _style=()
+    local _page
+
+    _workpage_style
+    _page=$(_workpage_rows "$1" "$2" "${3:-}" "${4:-}" render) || return 1
+    [[ $_page == *$'\n'* ]] || return 1
+    # 交互循环保留第一行 JSON，终端只输出其后的格式化文本。
+    if [[ ${5:-} == interactive ]]; then _rows=${_page%%$'\n'*}; fi
+    printf '%s\n' "${_page#*$'\n'}"
 }
 
 # 编号和动作从同一份可见行记录解析，不接受旧编号或隐藏快捷键。
@@ -243,7 +285,8 @@ _workpage_edit() {
     local _id=$1 _key=$2 _value _path _field
     case "$_id:$_key" in
         *:d)
-            if [ "$(st_get '.[$m].enabled' --arg m "$_id")" = true ]; then
+            _value=$(_workpage_enabled "$_id") || return 1
+            if [ "$_value" = true ]; then
                 prompt '保存后停用该入站，确认？(y/N): ' _value || return 1
                 [[ $_value = [yY] ]] || return 1
             fi
@@ -255,7 +298,12 @@ _workpage_edit() {
         cforigin:1|argo:2)
             prompt "1 WebSocket   2 XHTTP   0 返回: " _value || return 1
             case "$_value" in 1) _value=ws ;; 2) _value=xhttp ;; *) return 1 ;; esac
-            st_set '.[$m].protocol=$n' --arg m "$_id" --arg n "$_value" ;;
+            if [ "$_id" = cforigin ]; then
+                _cforigin_save_transport "$_value" st_set
+            else
+                if [ "$_value" = xhttp ]; then _argo_check_xhttp_auth || return 1; fi
+                st_set '.argo.protocol=$n' --arg n "$_value"
+            fi ;;
         cforigin:2) install_plan_cforigin_update_domain ;;
         cforigin:3) install_plan_cforigin_update_origin_port ;;
         cforigin:4|cforigin:6) return 1 ;;
@@ -372,8 +420,11 @@ _workpage_edit() {
 
 _workpage_ready() {
     local _id=$1
-    [ "$(st_get '.[$m].enabled' --arg m "$_id")" = true ] || return 0
-    _port_check_reserved "$(port_of "$_id")" || return 1
+    local _enabled _port
+    _enabled=$(_workpage_enabled "$_id") || return 1
+    [ "$_enabled" = true ] || return 0
+    _port=$(port_of "$_id") || return 1
+    _port_check_reserved "$_port" || return 1
     if [[ $_id == argo || $_id == cforigin ]]; then
         _edge_validate "$_id" || return 1
     elif [ "$_id" = ff ] && _enc_enabled ff; then
@@ -419,12 +470,11 @@ _workpage() {
     local _rows _notice=''
     local -a _cf=("${_CFORIGIN_ISSUE[@]}") _vl=("${_VLQUIC_ISSUE[@]}")
     if [ "$_mode" = runtime ]; then _manage_module_entry_check || return 1; fi
-    _was=$(st_get '.[$m].enabled' --arg m "$_id")
+    _was=$(_workpage_enabled "$_id") || return 1
     while true; do
         _dirty=''
         [ "$_G_STATE" = "$_base" ] || _dirty='* 待保存'
-        _rows=$(_workpage_rows "$_id" "$_mode" "$_dirty" "$_notice") || break
-        _workpage_ui_table <<< "$_rows" || break
+        _workpage_render "$_id" "$_mode" "$_dirty" "$_notice" interactive || break
         _notice=''
         prompt '选择工作台操作: ' _key || {
             if [ -n "$_dirty" ]; then log_warn '输入已结束，未保存的修改已放弃'; fi
@@ -477,7 +527,7 @@ _workpage() {
                     log_ok '入站配置已保存'
                     _notice='已保存'
                     _base=$_G_STATE
-                    _was=$(st_get '.[$m].enabled' --arg m "$_id")
+                    _was=$(_workpage_enabled "$_id") || return 1
                 else
                     _rc=$?
                     log_error "保存失败（$_rc），请核对服务状态"
@@ -504,7 +554,7 @@ _workpage() {
                                 *) _workbench_certificates "$_id" 1 ;;
                             esac
                             _base=$_G_STATE
-                            _was=$(st_get '.[$m].enabled' --arg m "$_id")
+                            _was=$(_workpage_enabled "$_id") || return 1
                             continue
                         fi
                         case "$_id:$_key" in

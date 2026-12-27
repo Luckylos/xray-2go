@@ -61,20 +61,15 @@ _edge_client_address() {
 
 # 只投影计划和补充运行时可用性。凭据、分享链接和客户端配置不进入目录。
 _edge_node_catalog() {
-    local _plan=$1 _m _host='' _address='' _public='' _reason='' _material=''
-    _m=$(jq -er '.module | select(.=="argo" or .=="cforigin")' <<< "$_plan") || return 1
-    if jq -e '.topologies.normal.static_eligible' <<< "$_plan" >/dev/null; then
-        if [ "$_m" = argo ]; then
-            _host=$(_argo_domain) || _host=''
-        else
-            _host=$(st_get '.cforigin.domain') || return 1
-        fi
-        _address=$(_edge_client_address "$_m" "$_host") || return 1
-        if jq -e '.auth.vless_encryption' <<< "$_plan" >/dev/null &&
-           ! jq -e --arg m "$_m" "$_ENC_CHECK"'try (.[$m].enc | valid_pair) catch false' <<< "$_G_STATE" >/dev/null; then
-            _material=invalid_encryption_material
-        fi
-        if [ "$_m" = argo ] && [ -n "$_host" ] && _argo_xhttp_split_active "$_plan"; then
+    local _plan=$1 _m=${2:-} _host='' _address='' _public='' _reason=''
+    # 仅 Argo 需要在 Bash 中探测临时域名与分离节点。调用方给出的模块仍需与计划核对。
+    if [ -z "$_m" ]; then
+        _m=$(jq -er '.module' <<< "$_plan") || return 1
+    fi
+    if [ "$_m" = argo ] && jq -e '.topologies.normal.static_eligible' <<< "$_plan" >/dev/null; then
+        _host=$(_argo_domain) || _host=''
+        _address=$(_edge_client_address argo "$_host") || return 1
+        if [ -n "$_host" ] && _argo_xhttp_split_active "$_plan"; then
             if ! jq -e '.reality.pbk | type=="string" and length>0' <<< "$_G_STATE" >/dev/null; then
                 _reason=missing_reality_public_key
             else
@@ -84,11 +79,20 @@ _edge_node_catalog() {
             fi
         fi
     fi
-    jq -ce --arg host "$_host" --arg address "$_address" --arg public "$_public" --arg reason "$_reason" \
-        --arg material "$_material" '
+    jq -ces --arg expected "$_m" --arg host "$_host" --arg address "$_address" \
+        --arg public "$_public" --arg reason "$_reason" "$_ENC_CHECK"'
         def availability($why):
             {available:($why==""),reason:(if $why!="" then $why else null end)};
+        select(length==2) | .[1] as $state | .[0] |
+        select(.module==$expected and (.module|IN("argo","cforigin"))) |
         . as $p | .module as $m |
+        (if $m=="cforigin" and .topologies.normal.static_eligible then
+            ($state.cforigin.domain // "" | tostring) else $host end) as $host |
+        (if $m=="cforigin" and .topologies.normal.static_eligible then
+            ($state.cforigin.edge_address // $host | tostring | ltrimstr("[") | rtrimstr("]"))
+         else $address end) as $address |
+        (if .auth.vless_encryption and ((try ($state[$m].enc | valid_pair) catch false) | not)
+         then "invalid_encryption_material" else "" end) as $material |
         (if .enabled!=true then "disabled"
          elif .topologies.normal.static_eligible!=true then "unsupported"
          else "enabled" end) as $status |
@@ -108,7 +112,8 @@ _edge_node_catalog() {
                     availability:availability(if $domain_error!="" then $domain_error else $reason end)
                 } else empty end)
             else empty end
-         ]}' <<< "$_plan"
+         ]}' <<< "$_plan
+$_G_STATE"
 }
 
 # 只根据本次目录和导出方式决定候选节点，不读取状态或等待输入。
@@ -164,7 +169,7 @@ _edge_nodes() {
     else
         _plan=$(_edge_resolve_service_plan "$_m" <<< "$_G_STATE") || return 1
     fi
-    _catalog=$(_edge_node_catalog "$_plan") || return 1
+    _catalog=$(_edge_node_catalog "$_plan" "$_m") || return 1
     _catalog=$(_edge_export_policy "$_mode" <<< "$_catalog") || {
         log_error "$_m 节点导出策略解析失败"
         return 1
@@ -182,7 +187,7 @@ _edge_nodes() {
         IFS=$'\x1f' read -r _net _host _path _auth _kind _address _port _security _action _reason <<< "$_row"
         _edge_export_accept "$_mode" "$_m" "$_port" "$_action" "$_reason" "$_address" || continue
         _input=''
-        if [ "$_auth" = vless ] && [ -z "$_user" ]; then
+        if [[ $_auth == vless && $_m == argo && $_net == xhttp && -z $_user ]]; then
             _user=$(_vless_client_user "$_m") || return 1
         fi
         if [ "$_auth" = trojan ]; then

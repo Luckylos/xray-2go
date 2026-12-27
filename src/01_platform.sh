@@ -123,9 +123,28 @@ platform_detect_arch() {
     esac
 }
 
+# Alpine 的 BusyBox 提供 mktemp，但可能不支持 Xray 预检使用的 .json 后缀。
+_mktemp_probe() {
+    local _file
+    _file=$(mktemp "${TMPDIR:-/tmp}/xray2go.XXXXXX$1" 2>/dev/null) || return 1
+    rm -f -- "$_file" || return 2
+}
+
 platform_pkg_require() {
     local _pkg="$1" _bin="${2:-$1}"
-    command -v "${_bin}" >/dev/null 2>&1 && return 0
+    if command -v "${_bin}" >/dev/null 2>&1; then
+        [ "$_bin" = mktemp ] || return 0
+        if _mktemp_probe .json; then return 0; elif [ "$?" -eq 2 ]; then
+            log_error "无法清理 mktemp 探测文件"
+            return 1
+        fi
+        # 临时目录本身不可写时，安装软件包无济于事。
+        _mktemp_probe '' || { log_error "无法在临时目录创建或清理文件"; return 1; }
+    fi
+    if [ "$_bin" = mktemp ] && { is_standalone || [ -n "${_update_control:-}" ]; }; then
+        log_error "需要支持 .json 后缀的 mktemp，当前模式不会安装系统包，请先准备 coreutils"
+        return 1
+    fi
     if [ "$_bin" = curl ]; then log_error "请由系统提供支持 HTTPS 的 curl 和可信 CA"; return 1; fi
     if is_standalone; then
         case $_bin in
@@ -165,6 +184,10 @@ platform_pkg_require() {
     hash -r 2>/dev/null || true
     [ "${_rc}" -eq 0 ] || { log_error "${_pkg} 安装失败"; return 1; }
     command -v "${_bin}" >/dev/null 2>&1 || { log_error "${_bin} 安装后仍不可用"; return 1; }
+    if [ "$_bin" = mktemp ] && ! _mktemp_probe .json; then
+        log_error "安装 coreutils 后 mktemp 仍无法创建带 .json 后缀的文件，请检查 PATH 和临时目录"
+        return 1
+    fi
     log_ok "${_pkg} 已就绪"
 }
 
@@ -280,6 +303,9 @@ _standalone_use_tools() {
 
 platform_preflight() {
     log_step "依赖预检..."
+    if command -v apk >/dev/null 2>&1; then
+        platform_pkg_require coreutils mktemp || return 1
+    fi
     platform_pkg_require jq || return 1
     if [ -n "${_update_control:-}" ]; then platform_pkg_require curl || return 1; fi
     if [ -f "${XRAY_BIN}" ]; then

@@ -43,7 +43,11 @@ module_registry_has() {
 module_label() {
     local _id="${1:-unknown}" _label
     _label="${_MODULE_LABELS[${_id}]-}"
-    [ -n "${_label}" ] && printf '%s' "${_label}" || printf '%s' "${_id}"
+    if [[ ${2:-} == heading ]]; then
+        _heading=${_label:-$_id}
+    else
+        printf '%s' "${_label:-$_id}"
+    fi
 }
 
 # 每次绘制只读一次状态。输出按模块 ID 索引，不在页面之间缓存。

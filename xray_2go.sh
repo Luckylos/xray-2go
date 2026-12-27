@@ -331,9 +331,28 @@ platform_detect_arch() {
     esac
 }
 
+# Alpine 的 BusyBox 提供 mktemp，但可能不支持 Xray 预检使用的 .json 后缀。
+_mktemp_probe() {
+    local _file
+    _file=$(mktemp "${TMPDIR:-/tmp}/xray2go.XXXXXX$1" 2>/dev/null) || return 1
+    rm -f -- "$_file" || return 2
+}
+
 platform_pkg_require() {
     local _pkg="$1" _bin="${2:-$1}"
-    command -v "${_bin}" >/dev/null 2>&1 && return 0
+    if command -v "${_bin}" >/dev/null 2>&1; then
+        [ "$_bin" = mktemp ] || return 0
+        if _mktemp_probe .json; then return 0; elif [ "$?" -eq 2 ]; then
+            log_error "无法清理 mktemp 探测文件"
+            return 1
+        fi
+        # 临时目录本身不可写时，安装软件包无济于事。
+        _mktemp_probe '' || { log_error "无法在临时目录创建或清理文件"; return 1; }
+    fi
+    if [ "$_bin" = mktemp ] && { is_standalone || [ -n "${_update_control:-}" ]; }; then
+        log_error "需要支持 .json 后缀的 mktemp，当前模式不会安装系统包，请先准备 coreutils"
+        return 1
+    fi
     if [ "$_bin" = curl ]; then log_error "请由系统提供支持 HTTPS 的 curl 和可信 CA"; return 1; fi
     if is_standalone; then
         case $_bin in
@@ -373,6 +392,10 @@ platform_pkg_require() {
     hash -r 2>/dev/null || true
     [ "${_rc}" -eq 0 ] || { log_error "${_pkg} 安装失败"; return 1; }
     command -v "${_bin}" >/dev/null 2>&1 || { log_error "${_bin} 安装后仍不可用"; return 1; }
+    if [ "$_bin" = mktemp ] && ! _mktemp_probe .json; then
+        log_error "安装 coreutils 后 mktemp 仍无法创建带 .json 后缀的文件，请检查 PATH 和临时目录"
+        return 1
+    fi
     log_ok "${_pkg} 已就绪"
 }
 
@@ -488,6 +511,9 @@ _standalone_use_tools() {
 
 platform_preflight() {
     log_step "依赖预检..."
+    if command -v apk >/dev/null 2>&1; then
+        platform_pkg_require coreutils mktemp || return 1
+    fi
     platform_pkg_require jq || return 1
     if [ -n "${_update_control:-}" ]; then platform_pkg_require curl || return 1; fi
     if [ -f "${XRAY_BIN}" ]; then
@@ -691,7 +717,8 @@ val_listen_addr() {
 }
 
 val_plugin_name() {
-    printf '%s' "${1:-}" | grep -qE '^[A-Za-z0-9_][A-Za-z0-9_-]{0,63}$' \
+    local LC_ALL=C
+    [[ ${1:-} =~ ^[A-Za-z0-9_][A-Za-z0-9_-]{0,63}$ ]] \
         || { log_error "插件文件名不合法: ${1:-}"; return 1; }
     printf '%s' "${1}"
 }
@@ -791,20 +818,26 @@ cf_edge_port_valid() {
 
 _edge_utf8_valid() {
     local LC_ALL=C _text=$1 _i=0 _length _b1 _b2 _b3 _b4
+    # musl 在 C locale 下把高位字节映射到 U+DFxx，取低 8 位还原原始字节。
+    [[ $_text == *[!$'\001'-$'\177']* ]] || return 0
     _length=${#_text}
     while (( _i < _length )); do
         printf -v _b1 '%d' "'${_text:_i:1}" || return 1
+        _b1=$((_b1 & 255))
         if (( _b1 <= 127 )); then
             _i=$((_i + 1))
         elif (( _b1 >= 194 && _b1 <= 223 )); then
             (( _i + 1 < _length )) || return 1
             printf -v _b2 '%d' "'${_text:_i+1:1}" || return 1
+            _b2=$((_b2 & 255))
             (( _b2 >= 128 && _b2 <= 191 )) || return 1
             _i=$((_i + 2))
         elif (( _b1 >= 224 && _b1 <= 239 )); then
             (( _i + 2 < _length )) || return 1
             printf -v _b2 '%d' "'${_text:_i+1:1}" || return 1
+            _b2=$((_b2 & 255))
             printf -v _b3 '%d' "'${_text:_i+2:1}" || return 1
+            _b3=$((_b3 & 255))
             (( _b3 >= 128 && _b3 <= 191 )) || return 1
             if (( _b1 == 224 )); then
                 (( _b2 >= 160 && _b2 <= 191 )) || return 1
@@ -817,8 +850,11 @@ _edge_utf8_valid() {
         elif (( _b1 >= 240 && _b1 <= 244 )); then
             (( _i + 3 < _length )) || return 1
             printf -v _b2 '%d' "'${_text:_i+1:1}" || return 1
+            _b2=$((_b2 & 255))
             printf -v _b3 '%d' "'${_text:_i+2:1}" || return 1
+            _b3=$((_b3 & 255))
             printf -v _b4 '%d' "'${_text:_i+3:1}" || return 1
+            _b4=$((_b4 & 255))
             (( _b3 >= 128 && _b3 <= 191 && _b4 >= 128 && _b4 <= 191 )) || return 1
             if (( _b1 == 240 )); then
                 (( _b2 >= 144 && _b2 <= 191 )) || return 1
@@ -835,40 +871,17 @@ _edge_utf8_valid() {
 }
 
 _edge_json_numbers_valid() {
-    local LC_ALL=C _text=$1 _i=0 _length _ch _token _in_string=0 _escaped=0
-    _length=${#_text}
-    while (( _i < _length )); do
-        _ch=${_text:_i:1}
-        if (( _in_string )); then
-            if (( _escaped )); then
-                _escaped=0
-            elif [[ $_ch == $'\\' ]]; then
-                _escaped=1
-            elif [[ $_ch == '"' ]]; then
-                _in_string=0
-            fi
-            _i=$((_i + 1))
-            continue
-        fi
-        if [[ $_ch == '"' ]]; then
-            _in_string=1
-            _i=$((_i + 1))
-            continue
-        fi
-        [[ ${_text:_i:3} != $'\357\273\277' ]] || return 1
-        if [[ $_ch == [0-9+.-] ]]; then
-            _token=''
-            while (( _i < _length )); do
-                _ch=${_text:_i:1}
-                [[ $_ch == [0-9eE+.-] ]] || break
-                _token+=$_ch
-                _i=$((_i + 1))
-            done
-            [[ $_token =~ ^-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?$ ]] || return 1
-            continue
-        fi
-        _i=$((_i + 1))
-    done
+    # JSON 字符串不能跨行。先遮掉含转义的字符串，再检查 jq 可能宽松接受的数字和 BOM。
+    LC_ALL=C awk '
+        {
+            gsub(/"([^"\\]|\\.)*"/, "\"\"")
+            if (index($0, "\357\273\277")) exit 1
+            while (match($0, /[0-9+.-][0-9eE+.-]*/)) {
+                token = substr($0, RSTART, RLENGTH)
+                $0 = substr($0, RSTART + RLENGTH)
+                if (token !~ /^-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?$/) exit 1
+            }
+        }' <<< "$1"
 }
 
 _edge_read_strict_json_object() {
@@ -878,7 +891,7 @@ _edge_read_strict_json_object() {
     _edge_utf8_valid "$_raw" || return 1
     _edge_json_numbers_valid "$_raw" || return 1
     # 在同一次解析中验证唯一对象并执行调用方的固定过滤器。
-    jq -ces --arg id "${1:-}" '
+    jq -cers --arg id "${1:-}" '
         select(length == 1 and (.[0] | type == "object")) | .[0] |
     '"${2:-.}" <<< "$_raw" 2>/dev/null
 }
@@ -1032,9 +1045,8 @@ xpad_of() {
 # 统一端口读取接口（单一数据源）
 # 所有模块禁止硬编码端口，必须调用此函数
 port_of() {
-    # 用法：port_of argo / ff / reality / vltcp / vlquic / cforigin / socks / http
-    local _v; _v=$(st_get '.ports[$name]' --arg name "$1")
-    [ -n "${_v:-}" ] && [ "${_v}" != "null" ] && printf '%s' "${_v}" || printf '0'
+    [[ ${_G_STATE:-} =~ [^[:space:]] ]] || return 1
+    st_get '.ports[$name] | if . == null or . == "" or . == "null" then 0 else . end' --arg name "$1"
 }
 
 _st_persist_inner() {
@@ -1258,7 +1270,15 @@ st_init() {
             _disk=$(_st_read_object "${STATE_FILE}") || { log_error "无法读取恢复后的状态文件"; return 1; }
         fi
     fi
-    _next=$(_st_prepare_state "${_disk:-$_STATE_DEFAULT}") || return 1
+    if [ -n "$_disk" ]; then
+        _next=$(_st_prepare_state "$_disk") || return 1
+    else
+        # 内置模板已经是当前 schema，首次初始化只需填入新身份。
+        local _uuid
+        _uuid=$(crypto_gen_uuid) && val_uuid "$_uuid" >/dev/null || return 1
+        _next=$(jq --rawfile uuid <(printf '%s' "$_uuid") '.uuid = $uuid' <<< "$_STATE_DEFAULT") || return 1
+        [ -n "$_next" ] || return 1
+    fi
     _G_STATE=$_next
     _G_STATE_DISK=$_disk
     _G_STATE_BASE=$_G_STATE
@@ -1391,7 +1411,11 @@ _edge_port() {
 # 只从显式状态派生服务计划。普通节点与入站共用路径，
 # Argo 关闭加密后忽略保留的加密路径。不读取或修改 _G_STATE，不访问文件或网络。
 _edge_resolve_service_plan() {
-    local _id=$1
+    local _id=$1 _projection=''
+    # 端口预览只需计划中的回源端口，避免在调用端再次解析整份计划。
+    if [[ ${2:-} == enabled-port ]]; then
+        _projection=' | if .enabled then .origin.port // 0 else "" end'
+    fi
     case "$_id" in
         argo|cforigin) ;;
         *) return 1 ;;
@@ -1477,8 +1501,11 @@ _edge_resolve_service_plan() {
                 cfport: (if $id == "argo" and ($state | has("cfport")) then $state.cfport else null end)
             }
         }
-    '
+    '"$_projection"
 }
+# 外部可替换解析函数，只有原实现支持直接输出回源端口。
+_EDGE_PLAN_RESOLVER=$(declare -f _edge_resolve_service_plan)
+readonly _EDGE_PLAN_RESOLVER
 _argo_service_plan() {
     local _plan
     _plan=$(_edge_resolve_service_plan argo <<< "$_G_STATE") || return 1
@@ -1513,35 +1540,55 @@ EOF
     [ $(( 8#${_mode} & 8#022 )) -eq 0 ] || { log_warn "插件路径权限不安全，已拒绝加载: ${_path}"; return 1; }
 }
 
-_plugin_stage_functions() (
-    local _stage="$1" _name="$2" _prefix="_plg_${2}_" _fn _method
-    local _names
-    local -a _new_functions=() _functions=()
-    local -A _other_functions=()
-    for _fn in ${_PLUGIN_FUNCTIONS[${_name}]:-}; do unset -f -- "${_fn}" || exit 1; done
-    _names=$(compgen -A function) && mapfile -t _functions <<< "$_names" || exit 1
-    for _fn in "${_functions[@]}"; do
-        _other_functions["${_fn}"]=1
-    done
-    for _method in inbound link ports enabled; do
-        unset -f -- "${_prefix}${_method}" || exit 1
-    done
-    # 校验与发布使用同一次隔离加载产生的函数。
+_plugin_source_stage() {
+    local _stage=$1
+    shift
+    # 独立调用帧使插件的 set -- 及普通顶层赋值留在 staging 子 shell。
     # shellcheck source=/dev/null
-    source "${_stage}" >/dev/null 2>&1 || exit 1
-    for _method in inbound link ports enabled; do
-        declare -F "${_prefix}${_method}" >/dev/null || exit 1
-        [ -z "${_other_functions[${_prefix}${_method}]:-}" ] || exit 1
-    done
-    _names=$(compgen -A function) && mapfile -t _functions <<< "$_names" || exit 1
-    for _fn in "${_functions[@]}"; do
-        [ -z "${_other_functions[${_fn}]:-}" ] || continue
-        [[ "${_fn}" =~ ^[A-Za-z0-9_-]+$ ]] || exit 1
-        _new_functions+=("${_fn}")
-    done
-    printf '%s\n' "${_new_functions[*]}"
-    declare -f -- "${_new_functions[@]}"
-)
+    source "${_stage}" >/dev/null 2>&1
+}
+
+_plugin_stage_functions() {
+    # 命令替换本身就是隔离边界。加载时直接填充调用方的局部变量，避免再套一层子 shell。
+    local _definitions
+    _definitions=$(
+        local _fn _method _added _before
+        local -a _new_functions=()
+        for _fn in ${_PLUGIN_FUNCTIONS[${2}]:-}; do unset -f -- "${_fn}" || exit 1; done
+        for _method in inbound link ports enabled; do
+            if declare -F "_plg_${2}_${_method}" >/dev/null; then exit 1; fi
+        done
+        # 位置参数不受插件普通赋值和 helper 内的 set -- 影响，故用来保存 staging 元数据。
+        _before=$(builtin compgen -A function) || exit 1
+        set -- "$1" "$2" "_plg_${2}_" "$_before"
+        _plugin_source_stage "$1" || exit 1
+        for _method in inbound link ports enabled; do
+            declare -F "${3}${_method}" >/dev/null || exit 1
+        done
+        # 第二份清单直接交给 awk，避免 Bash 再捕获和展开全部函数名。
+        # 只导出新定义，已有函数即使被插件改写也不能带回父进程。
+        _added=$(
+            set -o pipefail
+            { builtin printf '%s\n\n' "$4" && builtin compgen -A function; } |
+                LC_ALL=C command awk '
+                    $0 == "" { after=1; next }
+                    !after { old[$0]=1; next }
+                    !($0 in old) {
+                        if ($0 !~ /^[A-Za-z0-9_-]+$/) exit 1
+                        print
+                    }'
+        ) || exit 1
+        [ -n "$_added" ] || exit 1
+        mapfile -t _new_functions <<< "$_added" || exit 1
+        printf '%s\n' "${_new_functions[*]}"
+        declare -f -- "${_new_functions[@]}"
+    ) || return 1
+    if [[ ${3:-} == load ]]; then
+        _loaded=$_definitions
+    else
+        printf '%s\n' "$_definitions"
+    fi
+}
 _plugin_drop_functions() {
     local _name="$1" _fn
     for _fn in ${_PLUGIN_FUNCTIONS[${_name}]:-}; do unset -f -- "${_fn}" || return 1; done
@@ -1565,13 +1612,28 @@ _plugin_prepare_dirs() {
     _plugin_path_safe "$PLUGIN_DIR"
 }
 
+# 一次核对整套函数。发现差异后仍逐个判断，避免重载未改变的内置模块。
+_plugin_builtins_unchanged() (
+    local _id _actual _expected=''
+    local -a _names=() _methods=()
+    for _id in "${_BUILTIN_PLUGINS[@]}"; do
+        [[ -n ${_PLUGIN_FUNCTIONS[$_id]:-} && -n ${_BUILTIN_CODE[$_id]:-} ]] || return 1
+        read -ra _methods <<< "${_PLUGIN_FUNCTIONS[$_id]}" || return 1
+        _names+=("_plugin_write_$_id" "${_methods[@]}")
+        _expected+="${_BUILTIN_SOURCE[$_id]}"$'\n'"${_BUILTIN_CODE[$_id]}"$'\n'
+    done
+    _actual=$(declare -f -- "${_names[@]}") && [[ $_actual$'\n' == "$_expected" ]]
+)
+
 # 已存在的插件逐个发布或保留上一套完整实现。
 plugin_load_all() {
     _plugin_prepare_dirs || return 1
     local _f _name _stage _loaded _source
     local -a _next_registry=()
     local -A _present=()
-    _stage=$(mktemp "${PLUGIN_DIR}/.load_XXXXXX") || return 1
+    local _reuse=false
+    _plugin_builtins_unchanged && _reuse=true
+    _stage=''
     for _f in "${PLUGIN_DIR}"/*.sh; do
         [ -e "${_f}" ] || [ -L "${_f}" ] || continue
         _name=${_f##*/}
@@ -1580,6 +1642,10 @@ plugin_load_all() {
         _present["${_name}"]=1
         _source=''
         if [[ " ${_BUILTIN_PLUGINS[*]} " == *" $_name "* ]]; then
+            if [[ $_reuse == true ]]; then
+                _next_registry+=("$_name")
+                continue
+            fi
             _source=$(declare -f "_plugin_write_$_name") || return 1
             # 只复用本进程验证过的内置实现，外部插件始终重新隔离加载。
             if [[ $_source == "${_BUILTIN_SOURCE[$_name]:-}" ]] && _plugin_unchanged_builtin "$_name"; then
@@ -1587,9 +1653,12 @@ plugin_load_all() {
                 continue
             fi
         fi
+        if [ -z "$_stage" ]; then
+            _stage=$(mktemp "${PLUGIN_DIR}/.load_XXXXXX") || return 1
+        fi
         if _plugin_stage_file "${_f}" "${_name}" "${_stage}" &&
            bash -n "${_stage}" >/dev/null 2>&1 &&
-           _loaded=$(_plugin_stage_functions "${_stage}" "${_name}") && [[ "${_loaded}" == *$'\n'* ]]; then
+           _plugin_stage_functions "${_stage}" "${_name}" load && [[ "${_loaded}" == *$'\n'* ]]; then
             _plugin_drop_functions "${_name}" || { rm -f -- "${_stage}"; return 1; }
             # 只发布 Bash 从已校验函数生成的定义，不重复执行插件顶层代码。
             eval "${_loaded#*$'\n'}" || { rm -f -- "${_stage}"; return 1; }
@@ -1607,7 +1676,7 @@ plugin_load_all() {
             log_warn "插件 ${_name} 无法加载或接口不完整，已跳过且未加载"
         fi
     done
-    rm -f -- "${_stage}" || return 1
+    [ -z "$_stage" ] || rm -f -- "${_stage}" || return 1
     for _name in "${_PLUGIN_REGISTRY[@]}"; do
         if [ -z "${_present[${_name}]:-}" ]; then
             _plugin_drop_functions "${_name}" || return 1
@@ -1629,19 +1698,33 @@ _plugin_is_managed_builtin() {
         grep -Eq "^# xray-2go plugin: $2( |$)" "$1"
 }
 plugin_install_builtins() {
-    local _name _path _tmp _replace _owner=0:0
+    local _name _path _tmp _replace _owner=0:0 _metadata _i
+    local -a _paths=() _attrs=() _existing=()
+    local -A _meta=()
     if is_standalone; then _owner="$EUID:$(id -g)"; fi
     _plugin_prepare_dirs || return 1
+    # 只对已存在的文件批量核对元数据，保持插件与结果顺序一致。
     for _name in "${_BUILTIN_PLUGINS[@]}"; do
-        _path="${PLUGIN_DIR}/${_name}.sh"
+        _path="$PLUGIN_DIR/$_name.sh"
+        _paths+=("$_path")
+        if [[ -f $_path && ! -L $_path ]]; then _existing+=("$_path"); fi
+    done
+    if (( ${#_existing[@]} )); then
+        _metadata=$(stat -c '%u:%g:%a:%h' "${_existing[@]}") || return 1
+        mapfile -t _attrs <<< "$_metadata" || return 1
+        for _i in "${!_existing[@]}"; do _meta["${_existing[_i]}"]=${_attrs[_i]}; done
+    fi
+    for _i in "${!_paths[@]}"; do
+        _name=${_BUILTIN_PLUGINS[_i]}
+        _path=${_paths[_i]}
         _replace=-nT
         if [ -e "${_path}" ] || [ -L "${_path}" ]; then
-            if ! _plugin_is_managed_builtin "${_path}" "${_name}"; then
-                log_warn "保留归属未确认的插件文件: ${_path}（内置实现仍可用）"
+            if [[ -f $_path && ! -L $_path && ${_meta[$_path]:-} == "$_owner:644:1" ]] &&
+               "_plugin_write_${_name}" | cmp -s - "$_path"; then
                 continue
             fi
-            if [ "$(stat -c '%u:%g:%a:%h' "$_path")" = "$_owner:644:1" ] &&
-               "_plugin_write_${_name}" | cmp -s - "$_path"; then
+            if ! _plugin_is_managed_builtin "${_path}" "${_name}"; then
+                log_warn "保留归属未确认的插件文件: ${_path}（内置实现仍可用）"
                 continue
             fi
             _replace=-fT
@@ -1750,11 +1833,10 @@ _enc_outbound() {
         _path=$(jq -er '.transport.client_path' <<< "$_plan") || return 1
         _port=$(_edge_port argo) || return 1
         [ "$(st_get '.argo.edge_tls')" != false ] || _tls=false
-        local _host _user _input
+        local _host _input
         _host=$(_argo_domain) || return 1
         _addr=$(_edge_client_address argo "$_host") || return 1
-        _user=$(_vless_client_user argo) || return 1
-        _input=$(_edge_normal_input argo ws "$_path" "$_port" "$_tls" "$_host" "$_addr" "$_user") || return 1
+        _input=$(_edge_normal_input argo ws "$_path" "$_port" "$_tls" "$_host" "$_addr") || return 1
         _render_xray "$_input"
         return
     fi
@@ -1795,19 +1877,23 @@ readonly _CLIENT_INPUT='
             {protocol,address:$peer.address,port:$peer.port,user:$peer.users[0],stream:.streamSettings}
         else . end;
 '
-_vless_client_user() {
-    jq -ce --arg m "$1" "$_ENC_CHECK"'
+readonly _VLESS_USER="$_ENC_CHECK"'
+    def vless_user($m):
         .uuid as $id | .[$m].enc as $enc |
         if $m!="" and $enc.enabled==true then
             $enc | select(valid_pair) |
             {id:$id,encryption} + (if .vision==false then {} else {flow:"xtls-rprx-vision"} end)
-        else {id:$id,encryption:"none"} end' <<< "$_G_STATE"
+        else {id:$id,encryption:"none"} end;'
+readonly _VLESS_INPUT='
+    def vless_input($m;$address;$port;$user;$stream):
+        {protocol:"vless",module:$m,address:$address,port:$port,user:$user,stream:$stream};'
+_vless_client_user() {
+    jq -ce --arg m "$1" "$_VLESS_USER"'vless_user($m)' <<< "$_G_STATE"
 }
 
 _vless_client_input() {
-    jq -ce --arg m "$1" --arg address "$2" --argjson port "$3" --slurp '
-        {protocol:"vless",module:$m,address:$address,port:$port,user:.[0],stream:.[1]}
-    ' <<< "$4
+    jq -ces --arg m "$1" --arg address "$2" --argjson port "$3" "$_VLESS_INPUT"'
+        vless_input($m;$address;$port;.[0];.[1])' <<< "$4
 $5"
 }
 
@@ -2004,12 +2090,14 @@ _plugin_unchanged_builtin() {
 
 # 只有未改动的内置实现可根据 enabled=false 跳过。外部插件始终自行判断。
 _plugin_candidates() {
-    local _disabled _id
+    local _disabled _id _all_verified=false
+    _plugin_builtins_unchanged && _all_verified=true
     _candidates=()
     _disabled=$(jq -r '[to_entries[]|select(.value|type=="object")|
         select(.value.enabled==false)|.key|select(test("^[a-z0-9_]+$"))]|join(" ")' <<< "$_G_STATE") || return 1
     for _id in "${_PLUGIN_REGISTRY[@]}"; do
-        if [[ " $_disabled " == *" $_id "* ]] && _plugin_unchanged_builtin "$_id"; then
+        if [[ " $_disabled " == *" $_id "* && " ${_BUILTIN_PLUGINS[*]} " == *" $_id "* ]] &&
+           { [[ $_all_verified == true ]] || _plugin_unchanged_builtin "$_id"; }; then
             continue
         fi
         _candidates+=("$_id")
@@ -2202,20 +2290,15 @@ _edge_client_address() {
 
 # 只投影计划和补充运行时可用性。凭据、分享链接和客户端配置不进入目录。
 _edge_node_catalog() {
-    local _plan=$1 _m _host='' _address='' _public='' _reason='' _material=''
-    _m=$(jq -er '.module | select(.=="argo" or .=="cforigin")' <<< "$_plan") || return 1
-    if jq -e '.topologies.normal.static_eligible' <<< "$_plan" >/dev/null; then
-        if [ "$_m" = argo ]; then
-            _host=$(_argo_domain) || _host=''
-        else
-            _host=$(st_get '.cforigin.domain') || return 1
-        fi
-        _address=$(_edge_client_address "$_m" "$_host") || return 1
-        if jq -e '.auth.vless_encryption' <<< "$_plan" >/dev/null &&
-           ! jq -e --arg m "$_m" "$_ENC_CHECK"'try (.[$m].enc | valid_pair) catch false' <<< "$_G_STATE" >/dev/null; then
-            _material=invalid_encryption_material
-        fi
-        if [ "$_m" = argo ] && [ -n "$_host" ] && _argo_xhttp_split_active "$_plan"; then
+    local _plan=$1 _m=${2:-} _host='' _address='' _public='' _reason=''
+    # 仅 Argo 需要在 Bash 中探测临时域名与分离节点。调用方给出的模块仍需与计划核对。
+    if [ -z "$_m" ]; then
+        _m=$(jq -er '.module' <<< "$_plan") || return 1
+    fi
+    if [ "$_m" = argo ] && jq -e '.topologies.normal.static_eligible' <<< "$_plan" >/dev/null; then
+        _host=$(_argo_domain) || _host=''
+        _address=$(_edge_client_address argo "$_host") || return 1
+        if [ -n "$_host" ] && _argo_xhttp_split_active "$_plan"; then
             if ! jq -e '.reality.pbk | type=="string" and length>0' <<< "$_G_STATE" >/dev/null; then
                 _reason=missing_reality_public_key
             else
@@ -2225,11 +2308,20 @@ _edge_node_catalog() {
             fi
         fi
     fi
-    jq -ce --arg host "$_host" --arg address "$_address" --arg public "$_public" --arg reason "$_reason" \
-        --arg material "$_material" '
+    jq -ces --arg expected "$_m" --arg host "$_host" --arg address "$_address" \
+        --arg public "$_public" --arg reason "$_reason" "$_ENC_CHECK"'
         def availability($why):
             {available:($why==""),reason:(if $why!="" then $why else null end)};
+        select(length==2) | .[1] as $state | .[0] |
+        select(.module==$expected and (.module|IN("argo","cforigin"))) |
         . as $p | .module as $m |
+        (if $m=="cforigin" and .topologies.normal.static_eligible then
+            ($state.cforigin.domain // "" | tostring) else $host end) as $host |
+        (if $m=="cforigin" and .topologies.normal.static_eligible then
+            ($state.cforigin.edge_address // $host | tostring | ltrimstr("[") | rtrimstr("]"))
+         else $address end) as $address |
+        (if .auth.vless_encryption and ((try ($state[$m].enc | valid_pair) catch false) | not)
+         then "invalid_encryption_material" else "" end) as $material |
         (if .enabled!=true then "disabled"
          elif .topologies.normal.static_eligible!=true then "unsupported"
          else "enabled" end) as $status |
@@ -2249,7 +2341,8 @@ _edge_node_catalog() {
                     availability:availability(if $domain_error!="" then $domain_error else $reason end)
                 } else empty end)
             else empty end
-         ]}' <<< "$_plan"
+         ]}' <<< "$_plan
+$_G_STATE"
 }
 
 # 只根据本次目录和导出方式决定候选节点，不读取状态或等待输入。
@@ -2305,7 +2398,7 @@ _edge_nodes() {
     else
         _plan=$(_edge_resolve_service_plan "$_m" <<< "$_G_STATE") || return 1
     fi
-    _catalog=$(_edge_node_catalog "$_plan") || return 1
+    _catalog=$(_edge_node_catalog "$_plan" "$_m") || return 1
     _catalog=$(_edge_export_policy "$_mode" <<< "$_catalog") || {
         log_error "$_m 节点导出策略解析失败"
         return 1
@@ -2323,7 +2416,7 @@ _edge_nodes() {
         IFS=$'\x1f' read -r _net _host _path _auth _kind _address _port _security _action _reason <<< "$_row"
         _edge_export_accept "$_mode" "$_m" "$_port" "$_action" "$_reason" "$_address" || continue
         _input=''
-        if [ "$_auth" = vless ] && [ -z "$_user" ]; then
+        if [[ $_auth == vless && $_m == argo && $_net == xhttp && -z $_user ]]; then
             _user=$(_vless_client_user "$_m") || return 1
         fi
         if [ "$_auth" = trojan ]; then
@@ -2405,12 +2498,13 @@ _xhttp_server_extra() {
     esac
     st_get '.[$id].xhttp.server // $legacy' --arg id "${_module}" --argjson legacy "${_legacy}"
 }
-_xhttp_client_visible_server_extra() {
-    jq -c 'with_entries(select(.key | IN(
+readonly _XHTTP_VISIBLE_SERVER='def visible_server: with_entries(select(.key | IN(
         "xPaddingBytes", "xPaddingObfsMode", "xPaddingKey", "xPaddingHeader",
         "xPaddingPlacement", "xPaddingMethod", "scMaxEachPostBytes", "sessionPlacement", "sessionKey",
         "seqPlacement", "seqKey", "uplinkDataPlacement", "uplinkDataKey", "uplinkChunkSize", "uplinkHTTPMethod"
-    )))'
+    )));'
+_xhttp_client_visible_server_extra() {
+    jq -c "$_XHTTP_VISIBLE_SERVER"'visible_server'
 }
 _argo_xhttp_download_settings() {
     local _profile="$1" _host="$2" _server
@@ -2463,16 +2557,22 @@ _argo_xhttp_client_stream() {
         ' <<< "${_settings}"
     fi
 }
-_xhttp_client_settings() {
-    local _module="$1" _path="$2" _host="${3:-}" _mode=auto _profile _server
-    _profile=$(_xhttp_saved_profile "$_module") || return 1
-    _server=$(_xhttp_server_extra "${_module}") || return 1
-    _server=$(_xhttp_client_visible_server_extra <<< "${_server}") || return 1
-    jq -c --arg path "${_path}" --arg host "${_host}" --arg mode "${_mode}" --rawfile server <(printf '%s' "${_server}") '($server | fromjson) as $server |
-        {path:$path, mode:(.mode // $mode), extra:($server * (.client // {}))} |
+# 普通导出与边缘节点共用投影，原始状态和自定义请求头只走标准输入。
+readonly _XHTTP_SETTINGS="$_XHTTP_VISIBLE_SERVER"'
+    def xhttp_settings($id;$path;$host;$padding):
+        .[$id] as $svc | ($svc.xhttp // {}) as $profile |
+        (if ($id|IN("argo","reality","ff")) and .xpad[$id]!=false then $padding else {} end) as $legacy |
+        (($profile.server // $legacy) | visible_server) as $server |
+        {path:$path, mode:($profile.mode // "auto"), extra:($server * ($profile.client // {}))} |
         if $host == "" then . else .host = $host end |
-        if .extra == {} then del(.extra) else . end
-    ' <<< "${_profile}"
+        if .extra == {} then del(.extra) else . end;
+    def cf_stream($path;$host):
+        .cforigin.edge_h3 as $h3 | xhttp_settings("cforigin";$path;$host;{}) |
+        {network:"xhttp",security:"tls",tlsSettings:{serverName:$host,fingerprint:"chrome"},xhttpSettings:.} |
+        if ($h3|tostring)=="true" then .tlsSettings.alpn=["h3"] else . end;'
+_xhttp_client_settings() {
+    jq -ce --arg id "$1" --arg path "$2" --arg host "${3:-}" --argjson padding "$_XPAD_JSON" \
+        "$_XHTTP_SETTINGS"'xhttp_settings($id;$path;$host;$padding)' <<< "$_G_STATE"
 }
 _ff_xhttp_client_stream() {
     local _settings
@@ -2500,36 +2600,34 @@ _reality_xhttp_client_stream() {
     ' <<< "${_settings}"
 }
 _cforigin_xhttp_client_stream() {
-    local _settings _host _path
+    local _host _path
     if [ "$#" -ge 2 ]; then _host=$2; else _host=$(st_get '.cforigin.domain') || return 1; fi
-    if [ "$#" -gt 0 ]; then _path=$1; else _path=$(st_get '.cforigin.path'); fi
-    _settings=$(_xhttp_client_settings cforigin "$_path" "${_host}") || return 1
-    jq -c --arg host "${_host}" --arg edge_h3 "$(st_get '.cforigin.edge_h3')" '
-        {network:"xhttp",security:"tls",tlsSettings:{serverName:$host,fingerprint:"chrome"},xhttpSettings:.} |
-        if $edge_h3 == "true" then .tlsSettings.alpn = ["h3"] else . end
-    ' <<< "${_settings}"
+    if [ "$#" -gt 0 ]; then _path=$1; else _path=$(st_get '.cforigin.path') || return 1; fi
+    jq -ce --arg path "$_path" --arg host "$_host" "$_XHTTP_SETTINGS"'cf_stream($path;$host)' <<< "$_G_STATE"
 }
 _edge_normal_input() {
-    local _module=$1 _net=$2 _path=$3 _port=$4 _tls=$5 _domain=$6 _address=$7 _user=$8 _stream
+    local _module=$1 _net=$2 _path=$3 _port=$4 _tls=$5 _domain=$6 _address=$7 _user=${8:-} _stream
     [ -n "$_domain" ] && [ "$_domain" != null ] && [ -n "$_address" ] || return 1
-    case "$_net" in
-        ws)
-            _stream=$(jq -cn --arg host "$_domain" --arg path "$_path" --argjson tls "$_tls" '
-                {network:"ws",security:"none",wsSettings:{host:$host,path:$path}} |
-                if $tls then .security="tls" | .tlsSettings={serverName:$host,fingerprint:"chrome"}
-                else . end') || return 1 ;;
-        xhttp)
-            if [ "$_module" = argo ]; then
-                _stream=$(_argo_xhttp_client_stream normal "$_path" "$_domain") || return 1
-            else
-                _stream=$(_cforigin_xhttp_client_stream "$_path" "$_domain") || return 1
-            fi ;;
-        *) return 1 ;;
-    esac
-    if [ "$_tls" = false ] && [ "$_net" = xhttp ]; then
-        _stream=$(jq -c '.security="none" | del(.tlsSettings)' <<< "$_stream") || return 1
+    # 分离节点依赖运行时的 Reality 和下行参数，沿用 Argo 专用构造器。
+    if [[ $_net == xhttp && $_module == argo ]]; then
+        _stream=$(_argo_xhttp_client_stream normal "$_path" "$_domain") || return 1
+        if [ "$_tls" = false ]; then
+            _stream=$(jq -c '.security="none" | del(.tlsSettings)' <<< "$_stream") || return 1
+        fi
+        _vless_client_input "$_module" "$_address" "$_port" "$_user" "$_stream"
+        return
     fi
-    _vless_client_input "$_module" "$_address" "$_port" "$_user" "$_stream"
+    jq -ce --arg m "$_module" --arg net "$_net" --arg host "$_domain" --arg path "$_path" \
+        --arg address "$_address" --argjson port "$_port" --argjson tls "$_tls" \
+        "$_VLESS_USER$_VLESS_INPUT$_XHTTP_SETTINGS"'
+        vless_user($m) as $user |
+        (if $net=="ws" then
+            {network:"ws",security:"tls",wsSettings:{host:$host,path:$path},
+             tlsSettings:{serverName:$host,fingerprint:"chrome"}}
+         elif $net=="xhttp" and $m=="cforigin" then cf_stream($path;$host)
+         else empty end |
+         if $tls then . else .security="none" | del(.tlsSettings) end) as $stream |
+        vless_input($m;$address;$port;$user;$stream)' <<< "$_G_STATE"
 }
 _xhttp_export_vless_outbound() {
     local _module=${4:-} _user _input _stream=$3
@@ -2695,7 +2793,7 @@ _plg_argo_workpage_edit() {
     esac
 }
 _plg_argo_enabled() {
-    [ "$(st_get '.argo.enabled')" = "true" ]
+    jq -es 'length == 1 and (.[0] | type == "object") and .[0].argo.enabled == true' <<< "$_G_STATE" >/dev/null 2>&1
 }
 _plg_argo_ports() {
     _plg_argo_enabled || return 0
@@ -2813,8 +2911,8 @@ cat << 'PLUGIN_EOF'
 
 _plg_ff_capabilities() { echo 'encryption ws xhttp'; }
 _plg_ff_enabled() {
-    [ "$(st_get '.ff.enabled')" = "true" ] && \
-    [ "$(st_get '.ff.protocol')" != "none" ]
+    jq -es 'length == 1 and (.[0] | type == "object") and
+        .[0].ff.enabled == true and .[0].ff.protocol != "none"' <<< "$_G_STATE" >/dev/null 2>&1
 }
 _plg_ff_ports() {
     _plg_ff_enabled || return 0
@@ -2890,7 +2988,7 @@ cat << 'PLUGIN_EOF'
 
 _plg_reality_capabilities() { echo 'encryption tcp xhttp'; }
 _plg_reality_enabled() {
-    [ "$(st_get '.reality.enabled')" = "true" ]
+    jq -es 'length == 1 and (.[0] | type == "object") and .[0].reality.enabled == true' <<< "$_G_STATE" >/dev/null 2>&1
 }
 _plg_reality_ports() {
     _plg_reality_enabled || return 0
@@ -2957,7 +3055,7 @@ cat << 'PLUGIN_EOF'
 
 _plg_vltcp_capabilities() { echo 'encryption tcp'; }
 _plg_vltcp_enabled() {
-    [ "$(st_get '.vltcp.enabled')" = "true" ]
+    jq -es 'length == 1 and (.[0] | type == "object") and .[0].vltcp.enabled == true' <<< "$_G_STATE" >/dev/null 2>&1
 }
 _plg_vltcp_ports() {
     _plg_vltcp_enabled || return 0
@@ -2987,7 +3085,7 @@ _plugin_write_ss2022() {
 cat << 'PLUGIN_EOF'
 # xray-2go plugin: ss2022 (Xray-core built-in Shadowsocks 2022)
 _plg_ss2022_enabled() {
-    [ "$(st_get '.ss2022.enabled')" = "true" ]
+    jq -es 'length == 1 and (.[0] | type == "object") and .[0].ss2022.enabled == true' <<< "$_G_STATE" >/dev/null 2>&1
 }
 _plg_ss2022_ports() {
     _plg_ss2022_enabled || return 0
@@ -3054,7 +3152,7 @@ _plugin_write_socks() {
 cat << 'PLUGIN_EOF'
 # xray-2go plugin: socks (SOCKS5 inbound)
 _plg_socks_enabled() {
-    [ "$(st_get '.socks.enabled')" = "true" ]
+    jq -es 'length == 1 and (.[0] | type == "object") and .[0].socks.enabled == true' <<< "$_G_STATE" >/dev/null 2>&1
 }
 _plg_socks_ports() {
     _plg_socks_enabled || return 0
@@ -3084,7 +3182,7 @@ _plugin_write_http() {
 cat << 'PLUGIN_EOF'
 # xray-2go plugin: http (HTTP proxy inbound)
 _plg_http_enabled() {
-    [ "$(st_get '.http.enabled')" = "true" ]
+    jq -es 'length == 1 and (.[0] | type == "object") and .[0].http.enabled == true' <<< "$_G_STATE" >/dev/null 2>&1
 }
 _plg_http_ports() {
     _plg_http_enabled || return 0
@@ -3147,11 +3245,16 @@ _plg_cforigin_workpage_edit() {
     esac
 }
 _plg_cforigin_enabled() {
-    [ "$(st_get '.cforigin.enabled')" = "true" ]
+    jq -es 'length == 1 and (.[0] | type == "object") and .[0].cforigin.enabled == true' <<< "$_G_STATE" >/dev/null 2>&1
 }
 _plg_cforigin_ports() {
+    local _port _plan
+    if [[ $(declare -f _edge_resolve_service_plan) == "$_EDGE_PLAN_RESOLVER" ]]; then
+        _port=$(_edge_resolve_service_plan cforigin enabled-port <<< "$_G_STATE") || return 1
+        [ -z "$_port" ] || printf '%s\n' "$_port"
+        return 0
+    fi
     _plg_cforigin_enabled || return 0
-    local _plan
     _plan=$(_edge_resolve_service_plan cforigin <<< "$_G_STATE") || return 1
     jq -er '.origin.port // 0' <<< "$_plan"
 }
@@ -3229,7 +3332,7 @@ cat << 'PLUGIN_EOF'
 
 _plg_vlquic_capabilities() { echo 'xhttp'; }
 _plg_vlquic_enabled() {
-    [ "$(st_get '.vlquic.enabled')" = "true" ]
+    jq -es 'length == 1 and (.[0] | type == "object") and .[0].vlquic.enabled == true' <<< "$_G_STATE" >/dev/null 2>&1
 }
 _plg_vlquic_ports() {
     _plg_vlquic_enabled || return 0
@@ -6974,6 +7077,15 @@ _module_argo_update_port_inner() {
 
 # ==============================================================================
 
+_argo_check_xhttp_auth() {
+    local _auth
+    _auth=$(st_get '.argo.auth_protocol') || return 1
+    if [ "$_auth" = trojan ]; then
+        log_error "当前入站认证为 Trojan，仅支持 WS；请先将入站认证改回 VLESS"
+        return 1
+    fi
+}
+
 _argo_read_transport() {
     local _current="$1" _output="$2" _option _transport
     echo ""
@@ -6986,10 +7098,7 @@ _argo_read_transport() {
         '') _transport="${_current}" ;;
         1) _transport=ws ;;
         2)
-            if [ "$(st_get '.argo.auth_protocol')" = trojan ]; then
-                log_error "当前入站认证为 Trojan，仅支持 WS；请先将入站认证改回 VLESS"
-                return 1
-            fi
+            _argo_check_xhttp_auth || return 1
             _transport=xhttp ;;
         *) log_error "无效选项，请按提示输入"; return 1 ;;
     esac
@@ -9633,7 +9742,10 @@ _menu_nodes_inner() {
                 _unavailable+=("$(module_label "$_module")")
                 continue
             fi
-        elif ! _links=$(plugin_collect_links "${_module}" 2>/dev/null) || [ -z "${_links}" ]; then
+        # 本轮已核对 enabled，单独捕获 link 的退出码后再过滤，失败时丢弃部分输出。
+        elif ! _links=$(plugin_call "$_module" link 2>/dev/null) ||
+             ! _links=$(plugin_filter_links "$_module" <<< "$_links" 2>/dev/null) ||
+             [ -z "$_links" ]; then
             _unavailable+=("$(module_label "${_module}")")
             continue
         fi
@@ -10142,9 +10254,22 @@ _workpage_scope() {
 $_G_STATE"
 }
 
+_workpage_enabled() {
+    local _enabled
+    if _enabled=$(st_get '.[$m].enabled | booleans' --arg m "$1") &&
+       [[ $_enabled == true || $_enabled == false ]]; then
+        printf '%s' "$_enabled"
+    else
+        log_error '无法读取入站启用状态，请检查配置后重试'
+        return 1
+    fi
+}
+
 _workpage_apply() {
     local _id="$1" _was="$2"
-    if [ "$(st_get '.[$m].enabled' --arg m "$_id")" != true ]; then
+    local _enabled
+    _enabled=$(_workpage_enabled "$_id") || return 1
+    if [ "$_enabled" != true ]; then
         if [ "$_was" != true ]; then st_persist; return; fi
         if [ "$_id" = argo ]; then module_argo_disable_inner; return; fi
         _module_disable_commit_inner "$_id"
@@ -10177,29 +10302,27 @@ _workpage_apply() {
 
 # 工作台专用 UI：宽度为终端显示列数；中日韩全角字符占两列，长值在值列续行。
 _workpage_ui_width() {
-    local _cols=${1:-${COLUMNS:-}}
-    if [ -z "$_cols" ] && command -v tput >/dev/null 2>&1; then
-        _cols=$(tput cols 2>/dev/null) || _cols=80
+    local _width=${1:-${COLUMNS:-}}
+    if [ -z "$_width" ] && command -v tput >/dev/null 2>&1; then
+        _width=$(tput cols 2>/dev/null) || _width=80
     fi
-    [[ $_cols =~ ^[0-9]{1,4}$ ]] || _cols=80
-    _cols=$((10#$_cols))
-    [ "$_cols" -ge 20 ] || _cols=20
-    [ "$_cols" -le 88 ] || _cols=88
-    printf '%s\n' "$_cols"
+    [[ $_width =~ ^[0-9]{1,4}$ ]] || _width=80
+    _width=$((10#$_width))
+    [ "$_width" -ge 20 ] || _width=20
+    [ "$_width" -le 88 ] || _width=88
+    if [[ ${2:-} == style ]]; then
+        _cols=$_width
+    else
+        printf '%s\n' "$_width"
+    fi
 }
 
-# stdin: JSON 记录数组。row=["row",键,字段,值]；其余=[类型,文本]。
-# 类型：title/status/notice/warn/section/primary/hint/rule；不输出状态中的控制字符。
-_workpage_ui_table() {
-    local _cols _accent='' _bold='' _reset=''
-    _cols=$(_workpage_ui_width "${1:-}")
-    if [ -t 1 ] && [ -z "${NO_COLOR+x}" ]; then
-        _accent=$C_CYN; _bold=$C_BOLD; _reset=$C_RST
-    fi
-    jq -r --argjson cols "$_cols" --arg accent "$_accent" --arg bold "$_bold" --arg reset "$_reset" '
+# 同一组行既驱动键位解析，也驱动终端渲染。
+readonly _WORKPAGE_TABLE='
         def clean: tostring | explode | map(if .<32 or (.>=127 and .<160) then 32 else . end) | implode;
         def cw:
-            if (.>=768 and .<=879) or (.>=6832 and .<=6911) or
+            if .<768 then 1
+            elif .<=879 or (.>=6832 and .<=6911) or
                (.>=7616 and .<=7679) or (.>=8400 and .<=8447) or
                (.>=65024 and .<=65039) or (.>=65056 and .<=65071) then 0
             elif (.>=4352 and .<=4447) or .==9001 or .==9002 or
@@ -10211,10 +10334,11 @@ _workpage_ui_table() {
         def width: [explode[] | cw] | add // 0;
         def pad($n): . + (" " * ([$n-width,0]|max));
         def wrap($n):
-            reduce explode[] as $c ({lines:[],line:"",w:0};
+            if length * 2 <= $n then [.]
+            else reduce explode[] as $c ({lines:[],line:"",w:0};
                 ($c|cw) as $w |
                 if .w+$w>$n then .lines += [.line] | .line=([$c]|implode) | .w=$w
-                else .line+=([$c]|implode) | .w+=$w end) | .lines+[.line];
+                else .line+=([$c]|implode) | .w+=$w end) | .lines+[.line] end;
         def prose($prefix): clean | wrap($cols-($prefix|width))[] | $prefix+. ;
         .[] |
         if .[0]=="row" and $cols<40 then
@@ -10238,13 +10362,36 @@ _workpage_ui_table() {
         elif .[0]=="primary" then (.[1]|prose("  ")|$accent+$bold+.+$reset)
         else (.[1]|prose("  ")) end
     '
+
+# stdin: JSON 记录数组。row=["row",键,字段,值]；其余=[类型,文本]。
+# 类型：title/status/notice/warn/section/primary/hint/rule；不输出状态中的控制字符。
+_workpage_ui_table() {
+    local -a _style=()
+    _workpage_style "${1:-}"
+    jq -r "${_style[@]}" "$_WORKPAGE_TABLE"
+}
+
+_workpage_style() {
+    local _cols _accent='' _bold='' _reset=''
+    _workpage_ui_width "${1:-}" style || return 1
+    if [ -t 1 ] && [ -z "${NO_COLOR+x}" ]; then
+        _accent=$C_CYN; _bold=$C_BOLD; _reset=$C_RST
+    fi
+    _style=(--argjson cols "$_cols" --arg accent "$_accent" --arg bold "$_bold" --arg reset "$_reset")
 }
 
 # 配置行：[类型, 显示编号, 字段, 当前值, 编辑动作]。维护键不参与编号。
 _workpage_rows() {
     local _id=${1:-} _mode=${2:-} _dirty=${3:-} _notice=${4:-}
-    jq --arg m "$_id" --arg mode "$_mode" --arg dirty "$_dirty" \
-        --arg heading "$(module_label "$_id")" --arg notice "$_notice" "$_EDGE_PROFILES"'
+    local _filter='' _heading
+    local -a _args=()
+    if [[ ${5:-} == render ]]; then
+        _args=(-r "${_style[@]}")
+        _filter=' | (tojson, ('"$_WORKPAGE_TABLE"'))'
+    fi
+    module_label "$_id" heading || return 1
+    jq "${_args[@]}" --arg m "$_id" --arg mode "$_mode" --arg dirty "$_dirty" \
+        --arg heading "$_heading" --arg notice "$_notice" "$_EDGE_PROFILES"'
         def yn: if . then "开" else "关" end;
         def shown($fallback): if .==null or .=="" then $fallback else tostring end;
         . as $root | .[$m] as $v | .ports[$m] as $p |
@@ -10299,7 +10446,7 @@ _workpage_rows() {
             (if $m=="cforigin" then ["row","3","回源端口",$p], ["row","5","VLESS 加密",$e]
              elif $v.auth_protocol=="vless" then ["row","3","VLESS 加密",$e] else empty end)
          else empty end),
-        (if $v.enc.enabled then
+        (if ($m=="argo" or $m=="cforigin" or $m=="ff" or $m=="reality" or $m=="vltcp") and $v.enc.enabled==true then
             ["section","加密设置"],
             ["row","a","认证方式",($v.enc.auth // "mlkem768")],
             ["row","m","加密外观",($v.enc.mode // "native")],
@@ -10307,7 +10454,7 @@ _workpage_rows() {
             ["row","r","轮换参数","保存后旧客户端将失效"]
          else empty end),
         ["section","连接设置"],
-        (if $v.protocol=="ws" then ["row","w","WS 心跳",
+        (if ($m=="argo" or $m=="cforigin" or $m=="ff") and $v.protocol=="ws" then ["row","w","WS 心跳",
             if ($v.heartbeat // 0)==0 then "关闭" else "\($v.heartbeat) 秒" end] else empty end),
         (if $m=="argo" then
             ["row","5","入口地址",($v.edge_address //
@@ -10331,7 +10478,8 @@ _workpage_rows() {
                 ["row","-","密钥模式",if $v.key_mode=="dual" then "双密钥" else "单密钥" end],
                 ["row","r","重置密钥","保存后旧客户端将失效"] else empty end)
          end),
-        (if $v.protocol=="xhttp" or $v.network=="xhttp" or $m=="vlquic" then
+        (if (($m=="argo" or $m=="cforigin" or $m=="ff") and $v.protocol=="xhttp")
+             or ($m=="reality" and $v.network=="xhttp") or $m=="vlquic" then
             ["row","x","高级设置","XHTTP · 模式与 Extra"] else empty end)
         ]
         | reduce .[] as $r ({n:0,rows:[]};
@@ -10350,13 +10498,19 @@ _workpage_rows() {
             elif $mode=="install" then "回车加入计划" else "回车保存并应用" end],
         ["hint","0 返回（或 c）· 放弃修改需确认"]
         ]
-    ' <<< "$_G_STATE"
+    '"$_filter" <<< "$_G_STATE"
 }
 
 _workpage_render() {
-    local _rows
-    _rows=$(_workpage_rows "$@") || return 1
-    printf '%s\n' "$_rows" | _workpage_ui_table
+    local -a _style=()
+    local _page
+
+    _workpage_style
+    _page=$(_workpage_rows "$1" "$2" "${3:-}" "${4:-}" render) || return 1
+    [[ $_page == *$'\n'* ]] || return 1
+    # 交互循环保留第一行 JSON，终端只输出其后的格式化文本。
+    if [[ ${5:-} == interactive ]]; then _rows=${_page%%$'\n'*}; fi
+    printf '%s\n' "${_page#*$'\n'}"
 }
 
 # 编号和动作从同一份可见行记录解析，不接受旧编号或隐藏快捷键。
@@ -10370,7 +10524,8 @@ _workpage_edit() {
     local _id=$1 _key=$2 _value _path _field
     case "$_id:$_key" in
         *:d)
-            if [ "$(st_get '.[$m].enabled' --arg m "$_id")" = true ]; then
+            _value=$(_workpage_enabled "$_id") || return 1
+            if [ "$_value" = true ]; then
                 prompt '保存后停用该入站，确认？(y/N): ' _value || return 1
                 [[ $_value = [yY] ]] || return 1
             fi
@@ -10382,7 +10537,12 @@ _workpage_edit() {
         cforigin:1|argo:2)
             prompt "1 WebSocket   2 XHTTP   0 返回: " _value || return 1
             case "$_value" in 1) _value=ws ;; 2) _value=xhttp ;; *) return 1 ;; esac
-            st_set '.[$m].protocol=$n' --arg m "$_id" --arg n "$_value" ;;
+            if [ "$_id" = cforigin ]; then
+                _cforigin_save_transport "$_value" st_set
+            else
+                if [ "$_value" = xhttp ]; then _argo_check_xhttp_auth || return 1; fi
+                st_set '.argo.protocol=$n' --arg n "$_value"
+            fi ;;
         cforigin:2) install_plan_cforigin_update_domain ;;
         cforigin:3) install_plan_cforigin_update_origin_port ;;
         cforigin:4|cforigin:6) return 1 ;;
@@ -10499,8 +10659,11 @@ _workpage_edit() {
 
 _workpage_ready() {
     local _id=$1
-    [ "$(st_get '.[$m].enabled' --arg m "$_id")" = true ] || return 0
-    _port_check_reserved "$(port_of "$_id")" || return 1
+    local _enabled _port
+    _enabled=$(_workpage_enabled "$_id") || return 1
+    [ "$_enabled" = true ] || return 0
+    _port=$(port_of "$_id") || return 1
+    _port_check_reserved "$_port" || return 1
     if [[ $_id == argo || $_id == cforigin ]]; then
         _edge_validate "$_id" || return 1
     elif [ "$_id" = ff ] && _enc_enabled ff; then
@@ -10546,12 +10709,11 @@ _workpage() {
     local _rows _notice=''
     local -a _cf=("${_CFORIGIN_ISSUE[@]}") _vl=("${_VLQUIC_ISSUE[@]}")
     if [ "$_mode" = runtime ]; then _manage_module_entry_check || return 1; fi
-    _was=$(st_get '.[$m].enabled' --arg m "$_id")
+    _was=$(_workpage_enabled "$_id") || return 1
     while true; do
         _dirty=''
         [ "$_G_STATE" = "$_base" ] || _dirty='* 待保存'
-        _rows=$(_workpage_rows "$_id" "$_mode" "$_dirty" "$_notice") || break
-        _workpage_ui_table <<< "$_rows" || break
+        _workpage_render "$_id" "$_mode" "$_dirty" "$_notice" interactive || break
         _notice=''
         prompt '选择工作台操作: ' _key || {
             if [ -n "$_dirty" ]; then log_warn '输入已结束，未保存的修改已放弃'; fi
@@ -10604,7 +10766,7 @@ _workpage() {
                     log_ok '入站配置已保存'
                     _notice='已保存'
                     _base=$_G_STATE
-                    _was=$(st_get '.[$m].enabled' --arg m "$_id")
+                    _was=$(_workpage_enabled "$_id") || return 1
                 else
                     _rc=$?
                     log_error "保存失败（$_rc），请核对服务状态"
@@ -10631,7 +10793,7 @@ _workpage() {
                                 *) _workbench_certificates "$_id" 1 ;;
                             esac
                             _base=$_G_STATE
-                            _was=$(st_get '.[$m].enabled' --arg m "$_id")
+                            _was=$(_workpage_enabled "$_id") || return 1
                             continue
                         fi
                         case "$_id:$_key" in
@@ -10837,7 +10999,11 @@ module_registry_has() {
 module_label() {
     local _id="${1:-unknown}" _label
     _label="${_MODULE_LABELS[${_id}]-}"
-    [ -n "${_label}" ] && printf '%s' "${_label}" || printf '%s' "${_id}"
+    if [[ ${2:-} == heading ]]; then
+        _heading=${_label:-$_id}
+    else
+        printf '%s' "${_label:-$_id}"
+    fi
 }
 
 # 每次绘制只读一次状态。输出按模块 ID 索引，不在页面之间缓存。

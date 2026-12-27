@@ -58,7 +58,7 @@ _plg_argo_workpage_edit() {
     esac
 }
 _plg_argo_enabled() {
-    [ "$(st_get '.argo.enabled')" = "true" ]
+    jq -es 'length == 1 and (.[0] | type == "object") and .[0].argo.enabled == true' <<< "$_G_STATE" >/dev/null 2>&1
 }
 _plg_argo_ports() {
     _plg_argo_enabled || return 0

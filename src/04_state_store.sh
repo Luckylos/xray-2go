@@ -147,9 +147,8 @@ xpad_of() {
 # 统一端口读取接口（单一数据源）
 # 所有模块禁止硬编码端口，必须调用此函数
 port_of() {
-    # 用法：port_of argo / ff / reality / vltcp / vlquic / cforigin / socks / http
-    local _v; _v=$(st_get '.ports[$name]' --arg name "$1")
-    [ -n "${_v:-}" ] && [ "${_v}" != "null" ] && printf '%s' "${_v}" || printf '0'
+    [[ ${_G_STATE:-} =~ [^[:space:]] ]] || return 1
+    st_get '.ports[$name] | if . == null or . == "" or . == "null" then 0 else . end' --arg name "$1"
 }
 
 _st_persist_inner() {
@@ -373,7 +372,15 @@ st_init() {
             _disk=$(_st_read_object "${STATE_FILE}") || { log_error "无法读取恢复后的状态文件"; return 1; }
         fi
     fi
-    _next=$(_st_prepare_state "${_disk:-$_STATE_DEFAULT}") || return 1
+    if [ -n "$_disk" ]; then
+        _next=$(_st_prepare_state "$_disk") || return 1
+    else
+        # 内置模板已经是当前 schema，首次初始化只需填入新身份。
+        local _uuid
+        _uuid=$(crypto_gen_uuid) && val_uuid "$_uuid" >/dev/null || return 1
+        _next=$(jq --rawfile uuid <(printf '%s' "$_uuid") '.uuid = $uuid' <<< "$_STATE_DEFAULT") || return 1
+        [ -n "$_next" ] || return 1
+    fi
     _G_STATE=$_next
     _G_STATE_DISK=$_disk
     _G_STATE_BASE=$_G_STATE

@@ -51,7 +51,8 @@ val_listen_addr() {
 }
 
 val_plugin_name() {
-    printf '%s' "${1:-}" | grep -qE '^[A-Za-z0-9_][A-Za-z0-9_-]{0,63}$' \
+    local LC_ALL=C
+    [[ ${1:-} =~ ^[A-Za-z0-9_][A-Za-z0-9_-]{0,63}$ ]] \
         || { log_error "插件文件名不合法: ${1:-}"; return 1; }
     printf '%s' "${1}"
 }
@@ -151,20 +152,26 @@ cf_edge_port_valid() {
 
 _edge_utf8_valid() {
     local LC_ALL=C _text=$1 _i=0 _length _b1 _b2 _b3 _b4
+    # musl 在 C locale 下把高位字节映射到 U+DFxx，取低 8 位还原原始字节。
+    [[ $_text == *[!$'\001'-$'\177']* ]] || return 0
     _length=${#_text}
     while (( _i < _length )); do
         printf -v _b1 '%d' "'${_text:_i:1}" || return 1
+        _b1=$((_b1 & 255))
         if (( _b1 <= 127 )); then
             _i=$((_i + 1))
         elif (( _b1 >= 194 && _b1 <= 223 )); then
             (( _i + 1 < _length )) || return 1
             printf -v _b2 '%d' "'${_text:_i+1:1}" || return 1
+            _b2=$((_b2 & 255))
             (( _b2 >= 128 && _b2 <= 191 )) || return 1
             _i=$((_i + 2))
         elif (( _b1 >= 224 && _b1 <= 239 )); then
             (( _i + 2 < _length )) || return 1
             printf -v _b2 '%d' "'${_text:_i+1:1}" || return 1
+            _b2=$((_b2 & 255))
             printf -v _b3 '%d' "'${_text:_i+2:1}" || return 1
+            _b3=$((_b3 & 255))
             (( _b3 >= 128 && _b3 <= 191 )) || return 1
             if (( _b1 == 224 )); then
                 (( _b2 >= 160 && _b2 <= 191 )) || return 1
@@ -177,8 +184,11 @@ _edge_utf8_valid() {
         elif (( _b1 >= 240 && _b1 <= 244 )); then
             (( _i + 3 < _length )) || return 1
             printf -v _b2 '%d' "'${_text:_i+1:1}" || return 1
+            _b2=$((_b2 & 255))
             printf -v _b3 '%d' "'${_text:_i+2:1}" || return 1
+            _b3=$((_b3 & 255))
             printf -v _b4 '%d' "'${_text:_i+3:1}" || return 1
+            _b4=$((_b4 & 255))
             (( _b3 >= 128 && _b3 <= 191 && _b4 >= 128 && _b4 <= 191 )) || return 1
             if (( _b1 == 240 )); then
                 (( _b2 >= 144 && _b2 <= 191 )) || return 1
@@ -195,40 +205,17 @@ _edge_utf8_valid() {
 }
 
 _edge_json_numbers_valid() {
-    local LC_ALL=C _text=$1 _i=0 _length _ch _token _in_string=0 _escaped=0
-    _length=${#_text}
-    while (( _i < _length )); do
-        _ch=${_text:_i:1}
-        if (( _in_string )); then
-            if (( _escaped )); then
-                _escaped=0
-            elif [[ $_ch == $'\\' ]]; then
-                _escaped=1
-            elif [[ $_ch == '"' ]]; then
-                _in_string=0
-            fi
-            _i=$((_i + 1))
-            continue
-        fi
-        if [[ $_ch == '"' ]]; then
-            _in_string=1
-            _i=$((_i + 1))
-            continue
-        fi
-        [[ ${_text:_i:3} != $'\357\273\277' ]] || return 1
-        if [[ $_ch == [0-9+.-] ]]; then
-            _token=''
-            while (( _i < _length )); do
-                _ch=${_text:_i:1}
-                [[ $_ch == [0-9eE+.-] ]] || break
-                _token+=$_ch
-                _i=$((_i + 1))
-            done
-            [[ $_token =~ ^-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?$ ]] || return 1
-            continue
-        fi
-        _i=$((_i + 1))
-    done
+    # JSON 字符串不能跨行。先遮掉含转义的字符串，再检查 jq 可能宽松接受的数字和 BOM。
+    LC_ALL=C awk '
+        {
+            gsub(/"([^"\\]|\\.)*"/, "\"\"")
+            if (index($0, "\357\273\277")) exit 1
+            while (match($0, /[0-9+.-][0-9eE+.-]*/)) {
+                token = substr($0, RSTART, RLENGTH)
+                $0 = substr($0, RSTART + RLENGTH)
+                if (token !~ /^-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?$/) exit 1
+            }
+        }' <<< "$1"
 }
 
 _edge_read_strict_json_object() {
@@ -238,7 +225,7 @@ _edge_read_strict_json_object() {
     _edge_utf8_valid "$_raw" || return 1
     _edge_json_numbers_valid "$_raw" || return 1
     # 在同一次解析中验证唯一对象并执行调用方的固定过滤器。
-    jq -ces --arg id "${1:-}" '
+    jq -cers --arg id "${1:-}" '
         select(length == 1 and (.[0] | type == "object")) | .[0] |
     '"${2:-.}" <<< "$_raw" 2>/dev/null
 }

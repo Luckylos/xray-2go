@@ -4,7 +4,7 @@ _plugin_write_http() {
 cat << 'PLUGIN_EOF'
 # xray-2go plugin: http (HTTP proxy inbound)
 _plg_http_enabled() {
-    [ "$(st_get '.http.enabled')" = "true" ]
+    jq -es 'length == 1 and (.[0] | type == "object") and .[0].http.enabled == true' <<< "$_G_STATE" >/dev/null 2>&1
 }
 _plg_http_ports() {
     _plg_http_enabled || return 0

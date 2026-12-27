@@ -62,12 +62,14 @@ _plugin_unchanged_builtin() {
 
 # 只有未改动的内置实现可根据 enabled=false 跳过。外部插件始终自行判断。
 _plugin_candidates() {
-    local _disabled _id
+    local _disabled _id _all_verified=false
+    _plugin_builtins_unchanged && _all_verified=true
     _candidates=()
     _disabled=$(jq -r '[to_entries[]|select(.value|type=="object")|
         select(.value.enabled==false)|.key|select(test("^[a-z0-9_]+$"))]|join(" ")' <<< "$_G_STATE") || return 1
     for _id in "${_PLUGIN_REGISTRY[@]}"; do
-        if [[ " $_disabled " == *" $_id "* ]] && _plugin_unchanged_builtin "$_id"; then
+        if [[ " $_disabled " == *" $_id "* && " ${_BUILTIN_PLUGINS[*]} " == *" $_id "* ]] &&
+           { [[ $_all_verified == true ]] || _plugin_unchanged_builtin "$_id"; }; then
             continue
         fi
         _candidates+=("$_id")

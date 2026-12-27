@@ -92,11 +92,10 @@ _enc_outbound() {
         _path=$(jq -er '.transport.client_path' <<< "$_plan") || return 1
         _port=$(_edge_port argo) || return 1
         [ "$(st_get '.argo.edge_tls')" != false ] || _tls=false
-        local _host _user _input
+        local _host _input
         _host=$(_argo_domain) || return 1
         _addr=$(_edge_client_address argo "$_host") || return 1
-        _user=$(_vless_client_user argo) || return 1
-        _input=$(_edge_normal_input argo ws "$_path" "$_port" "$_tls" "$_host" "$_addr" "$_user") || return 1
+        _input=$(_edge_normal_input argo ws "$_path" "$_port" "$_tls" "$_host" "$_addr") || return 1
         _render_xray "$_input"
         return
     fi
@@ -137,19 +136,23 @@ readonly _CLIENT_INPUT='
             {protocol,address:$peer.address,port:$peer.port,user:$peer.users[0],stream:.streamSettings}
         else . end;
 '
-_vless_client_user() {
-    jq -ce --arg m "$1" "$_ENC_CHECK"'
+readonly _VLESS_USER="$_ENC_CHECK"'
+    def vless_user($m):
         .uuid as $id | .[$m].enc as $enc |
         if $m!="" and $enc.enabled==true then
             $enc | select(valid_pair) |
             {id:$id,encryption} + (if .vision==false then {} else {flow:"xtls-rprx-vision"} end)
-        else {id:$id,encryption:"none"} end' <<< "$_G_STATE"
+        else {id:$id,encryption:"none"} end;'
+readonly _VLESS_INPUT='
+    def vless_input($m;$address;$port;$user;$stream):
+        {protocol:"vless",module:$m,address:$address,port:$port,user:$user,stream:$stream};'
+_vless_client_user() {
+    jq -ce --arg m "$1" "$_VLESS_USER"'vless_user($m)' <<< "$_G_STATE"
 }
 
 _vless_client_input() {
-    jq -ce --arg m "$1" --arg address "$2" --argjson port "$3" --slurp '
-        {protocol:"vless",module:$m,address:$address,port:$port,user:.[0],stream:.[1]}
-    ' <<< "$4
+    jq -ces --arg m "$1" --arg address "$2" --argjson port "$3" "$_VLESS_INPUT"'
+        vless_input($m;$address;$port;.[0];.[1])' <<< "$4
 $5"
 }
 

@@ -18,7 +18,7 @@ cat << 'PLUGIN_EOF'
 
 _plg_reality_capabilities() { echo 'encryption tcp xhttp'; }
 _plg_reality_enabled() {
-    [ "$(st_get '.reality.enabled')" = "true" ]
+    jq -es 'length == 1 and (.[0] | type == "object") and .[0].reality.enabled == true' <<< "$_G_STATE" >/dev/null 2>&1
 }
 _plg_reality_ports() {
     _plg_reality_enabled || return 0

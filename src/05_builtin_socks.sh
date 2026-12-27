@@ -4,7 +4,7 @@ _plugin_write_socks() {
 cat << 'PLUGIN_EOF'
 # xray-2go plugin: socks (SOCKS5 inbound)
 _plg_socks_enabled() {
-    [ "$(st_get '.socks.enabled')" = "true" ]
+    jq -es 'length == 1 and (.[0] | type == "object") and .[0].socks.enabled == true' <<< "$_G_STATE" >/dev/null 2>&1
 }
 _plg_socks_ports() {
     _plg_socks_enabled || return 0

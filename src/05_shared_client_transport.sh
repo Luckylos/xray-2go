@@ -30,12 +30,13 @@ _xhttp_server_extra() {
     esac
     st_get '.[$id].xhttp.server // $legacy' --arg id "${_module}" --argjson legacy "${_legacy}"
 }
-_xhttp_client_visible_server_extra() {
-    jq -c 'with_entries(select(.key | IN(
+readonly _XHTTP_VISIBLE_SERVER='def visible_server: with_entries(select(.key | IN(
         "xPaddingBytes", "xPaddingObfsMode", "xPaddingKey", "xPaddingHeader",
         "xPaddingPlacement", "xPaddingMethod", "scMaxEachPostBytes", "sessionPlacement", "sessionKey",
         "seqPlacement", "seqKey", "uplinkDataPlacement", "uplinkDataKey", "uplinkChunkSize", "uplinkHTTPMethod"
-    )))'
+    )));'
+_xhttp_client_visible_server_extra() {
+    jq -c "$_XHTTP_VISIBLE_SERVER"'visible_server'
 }
 _argo_xhttp_download_settings() {
     local _profile="$1" _host="$2" _server
@@ -88,16 +89,22 @@ _argo_xhttp_client_stream() {
         ' <<< "${_settings}"
     fi
 }
-_xhttp_client_settings() {
-    local _module="$1" _path="$2" _host="${3:-}" _mode=auto _profile _server
-    _profile=$(_xhttp_saved_profile "$_module") || return 1
-    _server=$(_xhttp_server_extra "${_module}") || return 1
-    _server=$(_xhttp_client_visible_server_extra <<< "${_server}") || return 1
-    jq -c --arg path "${_path}" --arg host "${_host}" --arg mode "${_mode}" --rawfile server <(printf '%s' "${_server}") '($server | fromjson) as $server |
-        {path:$path, mode:(.mode // $mode), extra:($server * (.client // {}))} |
+# 普通导出与边缘节点共用投影，原始状态和自定义请求头只走标准输入。
+readonly _XHTTP_SETTINGS="$_XHTTP_VISIBLE_SERVER"'
+    def xhttp_settings($id;$path;$host;$padding):
+        .[$id] as $svc | ($svc.xhttp // {}) as $profile |
+        (if ($id|IN("argo","reality","ff")) and .xpad[$id]!=false then $padding else {} end) as $legacy |
+        (($profile.server // $legacy) | visible_server) as $server |
+        {path:$path, mode:($profile.mode // "auto"), extra:($server * ($profile.client // {}))} |
         if $host == "" then . else .host = $host end |
-        if .extra == {} then del(.extra) else . end
-    ' <<< "${_profile}"
+        if .extra == {} then del(.extra) else . end;
+    def cf_stream($path;$host):
+        .cforigin.edge_h3 as $h3 | xhttp_settings("cforigin";$path;$host;{}) |
+        {network:"xhttp",security:"tls",tlsSettings:{serverName:$host,fingerprint:"chrome"},xhttpSettings:.} |
+        if ($h3|tostring)=="true" then .tlsSettings.alpn=["h3"] else . end;'
+_xhttp_client_settings() {
+    jq -ce --arg id "$1" --arg path "$2" --arg host "${3:-}" --argjson padding "$_XPAD_JSON" \
+        "$_XHTTP_SETTINGS"'xhttp_settings($id;$path;$host;$padding)' <<< "$_G_STATE"
 }
 _ff_xhttp_client_stream() {
     local _settings
@@ -125,36 +132,34 @@ _reality_xhttp_client_stream() {
     ' <<< "${_settings}"
 }
 _cforigin_xhttp_client_stream() {
-    local _settings _host _path
+    local _host _path
     if [ "$#" -ge 2 ]; then _host=$2; else _host=$(st_get '.cforigin.domain') || return 1; fi
-    if [ "$#" -gt 0 ]; then _path=$1; else _path=$(st_get '.cforigin.path'); fi
-    _settings=$(_xhttp_client_settings cforigin "$_path" "${_host}") || return 1
-    jq -c --arg host "${_host}" --arg edge_h3 "$(st_get '.cforigin.edge_h3')" '
-        {network:"xhttp",security:"tls",tlsSettings:{serverName:$host,fingerprint:"chrome"},xhttpSettings:.} |
-        if $edge_h3 == "true" then .tlsSettings.alpn = ["h3"] else . end
-    ' <<< "${_settings}"
+    if [ "$#" -gt 0 ]; then _path=$1; else _path=$(st_get '.cforigin.path') || return 1; fi
+    jq -ce --arg path "$_path" --arg host "$_host" "$_XHTTP_SETTINGS"'cf_stream($path;$host)' <<< "$_G_STATE"
 }
 _edge_normal_input() {
-    local _module=$1 _net=$2 _path=$3 _port=$4 _tls=$5 _domain=$6 _address=$7 _user=$8 _stream
+    local _module=$1 _net=$2 _path=$3 _port=$4 _tls=$5 _domain=$6 _address=$7 _user=${8:-} _stream
     [ -n "$_domain" ] && [ "$_domain" != null ] && [ -n "$_address" ] || return 1
-    case "$_net" in
-        ws)
-            _stream=$(jq -cn --arg host "$_domain" --arg path "$_path" --argjson tls "$_tls" '
-                {network:"ws",security:"none",wsSettings:{host:$host,path:$path}} |
-                if $tls then .security="tls" | .tlsSettings={serverName:$host,fingerprint:"chrome"}
-                else . end') || return 1 ;;
-        xhttp)
-            if [ "$_module" = argo ]; then
-                _stream=$(_argo_xhttp_client_stream normal "$_path" "$_domain") || return 1
-            else
-                _stream=$(_cforigin_xhttp_client_stream "$_path" "$_domain") || return 1
-            fi ;;
-        *) return 1 ;;
-    esac
-    if [ "$_tls" = false ] && [ "$_net" = xhttp ]; then
-        _stream=$(jq -c '.security="none" | del(.tlsSettings)' <<< "$_stream") || return 1
+    # 分离节点依赖运行时的 Reality 和下行参数，沿用 Argo 专用构造器。
+    if [[ $_net == xhttp && $_module == argo ]]; then
+        _stream=$(_argo_xhttp_client_stream normal "$_path" "$_domain") || return 1
+        if [ "$_tls" = false ]; then
+            _stream=$(jq -c '.security="none" | del(.tlsSettings)' <<< "$_stream") || return 1
+        fi
+        _vless_client_input "$_module" "$_address" "$_port" "$_user" "$_stream"
+        return
     fi
-    _vless_client_input "$_module" "$_address" "$_port" "$_user" "$_stream"
+    jq -ce --arg m "$_module" --arg net "$_net" --arg host "$_domain" --arg path "$_path" \
+        --arg address "$_address" --argjson port "$_port" --argjson tls "$_tls" \
+        "$_VLESS_USER$_VLESS_INPUT$_XHTTP_SETTINGS"'
+        vless_user($m) as $user |
+        (if $net=="ws" then
+            {network:"ws",security:"tls",wsSettings:{host:$host,path:$path},
+             tlsSettings:{serverName:$host,fingerprint:"chrome"}}
+         elif $net=="xhttp" and $m=="cforigin" then cf_stream($path;$host)
+         else empty end |
+         if $tls then . else .security="none" | del(.tlsSettings) end) as $stream |
+        vless_input($m;$address;$port;$user;$stream)' <<< "$_G_STATE"
 }
 _xhttp_export_vless_outbound() {
     local _module=${4:-} _user _input _stream=$3

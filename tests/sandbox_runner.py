@@ -5,6 +5,10 @@ from __future__ import annotations
 import os
 import tempfile
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from typing import Self
 
 
 class XraySandbox:
@@ -24,7 +28,7 @@ class XraySandbox:
         (self.root / "tmp").mkdir(parents=True, exist_ok=True)
         return env
 
-    def __enter__(self) -> "XraySandbox":
+    def __enter__(self) -> Self:
         return self
 
     def __exit__(self, exc_type, exc_value, traceback) -> None:

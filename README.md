@@ -135,7 +135,7 @@ bash <(curl -Ls https://raw.githubusercontent.com/Luckylos/xray-2go/refs/heads/m
 apk add --no-cache bash && bash <(curl -fsSL https://raw.githubusercontent.com/Luckylos/xray-2go/refs/heads/main/xray_2go.sh)
 ```
 
-原生环境普通启动会检查 `flock` 和 `jq`，缺少时尝试通过系统包管理器安装。无法加锁时停止写入。下载 Xray 时再检查 `curl`、`unzip` 和 `sha256sum`。系统自带的工具能完成操作就直接复用，生成随机值无需额外安装 `xxd`。使用 acme.sh 签发时会检查 `openssl` 和 `curl`，HTTP-01 独立签发还需要 `socat`。
+原生环境普通启动会检查 `flock` 和 `jq`，缺少时尝试通过系统包管理器安装。无法加锁时停止写入。Alpine 还会检查 `mktemp` 能否创建带 `.json` 后缀的临时文件。缺少命令或不支持该格式时，原生模式普通启动会尝试安装 `coreutils` 并复验。standalone 模式和脚本更新交接期间不会安装系统包。下载 Xray 时再检查 `curl`、`unzip` 和 `sha256sum`。系统自带的工具能完成操作就直接复用，生成随机值无需额外安装 `xxd`。使用 acme.sh 签发时会检查 `openssl` 和 `curl`，HTTP-01 独立签发还需要 `socat`。
 
 RHEL 系统会检查时间同步状态。遇到提示时请检查系统时钟和现有同步服务，脚本不会自动安装或启用 chrony。
 

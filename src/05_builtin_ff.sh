@@ -18,8 +18,8 @@ cat << 'PLUGIN_EOF'
 
 _plg_ff_capabilities() { echo 'encryption ws xhttp'; }
 _plg_ff_enabled() {
-    [ "$(st_get '.ff.enabled')" = "true" ] && \
-    [ "$(st_get '.ff.protocol')" != "none" ]
+    jq -es 'length == 1 and (.[0] | type == "object") and
+        .[0].ff.enabled == true and .[0].ff.protocol != "none"' <<< "$_G_STATE" >/dev/null 2>&1
 }
 _plg_ff_ports() {
     _plg_ff_enabled || return 0

@@ -139,7 +139,10 @@ _menu_nodes_inner() {
                 _unavailable+=("$(module_label "$_module")")
                 continue
             fi
-        elif ! _links=$(plugin_collect_links "${_module}" 2>/dev/null) || [ -z "${_links}" ]; then
+        # 本轮已核对 enabled，单独捕获 link 的退出码后再过滤，失败时丢弃部分输出。
+        elif ! _links=$(plugin_call "$_module" link 2>/dev/null) ||
+             ! _links=$(plugin_filter_links "$_module" <<< "$_links" 2>/dev/null) ||
+             [ -z "$_links" ]; then
             _unavailable+=("$(module_label "${_module}")")
             continue
         fi

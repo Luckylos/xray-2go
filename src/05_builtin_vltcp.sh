@@ -6,7 +6,7 @@ cat << 'PLUGIN_EOF'
 
 _plg_vltcp_capabilities() { echo 'encryption tcp'; }
 _plg_vltcp_enabled() {
-    [ "$(st_get '.vltcp.enabled')" = "true" ]
+    jq -es 'length == 1 and (.[0] | type == "object") and .[0].vltcp.enabled == true' <<< "$_G_STATE" >/dev/null 2>&1
 }
 _plg_vltcp_ports() {
     _plg_vltcp_enabled || return 0

@@ -195,6 +195,15 @@ _module_argo_update_port_inner() {
 
 # ==============================================================================
 
+_argo_check_xhttp_auth() {
+    local _auth
+    _auth=$(st_get '.argo.auth_protocol') || return 1
+    if [ "$_auth" = trojan ]; then
+        log_error "当前入站认证为 Trojan，仅支持 WS；请先将入站认证改回 VLESS"
+        return 1
+    fi
+}
+
 _argo_read_transport() {
     local _current="$1" _output="$2" _option _transport
     echo ""
@@ -207,10 +216,7 @@ _argo_read_transport() {
         '') _transport="${_current}" ;;
         1) _transport=ws ;;
         2)
-            if [ "$(st_get '.argo.auth_protocol')" = trojan ]; then
-                log_error "当前入站认证为 Trojan，仅支持 WS；请先将入站认证改回 VLESS"
-                return 1
-            fi
+            _argo_check_xhttp_auth || return 1
             _transport=xhttp ;;
         *) log_error "无效选项，请按提示输入"; return 1 ;;
     esac

@@ -36,11 +36,16 @@ _plg_cforigin_workpage_edit() {
     esac
 }
 _plg_cforigin_enabled() {
-    [ "$(st_get '.cforigin.enabled')" = "true" ]
+    jq -es 'length == 1 and (.[0] | type == "object") and .[0].cforigin.enabled == true' <<< "$_G_STATE" >/dev/null 2>&1
 }
 _plg_cforigin_ports() {
+    local _port _plan
+    if [[ $(declare -f _edge_resolve_service_plan) == "$_EDGE_PLAN_RESOLVER" ]]; then
+        _port=$(_edge_resolve_service_plan cforigin enabled-port <<< "$_G_STATE") || return 1
+        [ -z "$_port" ] || printf '%s\n' "$_port"
+        return 0
+    fi
     _plg_cforigin_enabled || return 0
-    local _plan
     _plan=$(_edge_resolve_service_plan cforigin <<< "$_G_STATE") || return 1
     jq -er '.origin.port // 0' <<< "$_plan"
 }

@@ -24,7 +24,11 @@ _edge_port() {
 # 只从显式状态派生服务计划。普通节点与入站共用路径，
 # Argo 关闭加密后忽略保留的加密路径。不读取或修改 _G_STATE，不访问文件或网络。
 _edge_resolve_service_plan() {
-    local _id=$1
+    local _id=$1 _projection=''
+    # 端口预览只需计划中的回源端口，避免在调用端再次解析整份计划。
+    if [[ ${2:-} == enabled-port ]]; then
+        _projection=' | if .enabled then .origin.port // 0 else "" end'
+    fi
     case "$_id" in
         argo|cforigin) ;;
         *) return 1 ;;
@@ -110,8 +114,11 @@ _edge_resolve_service_plan() {
                 cfport: (if $id == "argo" and ($state | has("cfport")) then $state.cfport else null end)
             }
         }
-    '
+    '"$_projection"
 }
+# 外部可替换解析函数，只有原实现支持直接输出回源端口。
+_EDGE_PLAN_RESOLVER=$(declare -f _edge_resolve_service_plan)
+readonly _EDGE_PLAN_RESOLVER
 _argo_service_plan() {
     local _plan
     _plan=$(_edge_resolve_service_plan argo <<< "$_G_STATE") || return 1

@@ -10,13 +10,11 @@ import time
 from contextlib import contextmanager, suppress
 from pathlib import Path
 
-
 TESTS_DIR = Path(__file__).resolve().parent
 if str(TESTS_DIR) not in sys.path:
     sys.path.insert(0, str(TESTS_DIR))
 
 from sandbox_runner import XraySandbox
-
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "xray_2go.sh"
@@ -2633,17 +2631,19 @@ def test_runtime_harness_does_not_touch_host_root():
             [
                 "bash",
                 "-lc",
+                    (
                 "source ./xray_2go.sh; "
-                "printf 'root=%s\\n' \"${_X2G_ROOT}\"; "
-                "printf 'work=%s\\n' \"${WORK_DIR}\"; "
-                "printf 'xray=%s\\n' \"${XRAY_BIN}\"; "
-                "printf 'argo=%s\\n' \"${ARGO_BIN}\"; "
-                "printf 'config=%s\\n' \"${CONFIG_FILE}\"; "
-                "printf 'state=%s\\n' \"${STATE_FILE}\"; "
-                "printf 'plugins=%s\\n' \"${PLUGIN_DIR}\"; "
-                "printf 'shortcut=%s\\n' \"${SHORTCUT}\"; "
-                "printf 'self=%s\\n' \"${SELF_DEST}\"; "
-                "printf 'sysctl=%s\\n' \"${_SYSCTL_FILE}\";",
+                    "printf 'root=%s\\n' \"${_X2G_ROOT}\"; "
+                    "printf 'work=%s\\n' \"${WORK_DIR}\"; "
+                    "printf 'xray=%s\\n' \"${XRAY_BIN}\"; "
+                    "printf 'argo=%s\\n' \"${ARGO_BIN}\"; "
+                    "printf 'config=%s\\n' \"${CONFIG_FILE}\"; "
+                    "printf 'state=%s\\n' \"${STATE_FILE}\"; "
+                    "printf 'plugins=%s\\n' \"${PLUGIN_DIR}\"; "
+                    "printf 'shortcut=%s\\n' \"${SHORTCUT}\"; "
+                    "printf 'self=%s\\n' \"${SELF_DEST}\"; "
+                    "printf 'sysctl=%s\\n' \"${_SYSCTL_FILE}\";"
+                ),
             ],
             cwd=ROOT,
             env=sandbox.environment(),
@@ -2792,7 +2792,7 @@ def test_function_boundaries_after_source():
 
 
 def test_cf_zone_uses_runtime_token_and_safe_query():
-    m = re.search(r"acme_cf_find_zone\(\) \{(?P<body>.*?)\n\}", TEXT, re.S)
+    m = re.search(r"acme_cf_find_zone\(\) \{(?P<body>.*?)\n\}", TEXT, re.DOTALL)
     assert_true(m, "acme_cf_find_zone function missing")
     body = m.group("body")
     assert_true("Authorization: Bearer" in body and "_token" in body, "Cloudflare Zone API must use runtime token variable")
@@ -4815,8 +4815,10 @@ def test_standalone_interrupted_start():
         platform_detect_init
         mkdir -m 700 "$_X2G_ROOT"
         mkdir -p "$WORK_DIR"
-        cp "$(command -v sleep)" "$XRAY_BIN"
-        _standalone_args(){ _args=("$XRAY_BIN" 7); }
+        # 多调用程序改名后不能再充当 sleep。让复制的 Bash 自身阻塞，保留真实 PID 和 inode。
+        cp "$BASH" "$XRAY_BIN"
+        mkfifo "$WORK_DIR/wait"
+        _standalone_args() { _args=("$XRAY_BIN" -c 'read -rt 7 <> "$1"' _ "$WORK_DIR/wait"); }
         sleep(){ echo "$!" >"$HOME/child"; command sleep 0.2; kill -TERM "$BASHPID"; }
         if svc_exec_mut start "$_SVC_XRAY"; then exit 1; fi
         pid=$(cat "$HOME/child")
@@ -5168,8 +5170,10 @@ def test_standalone_service_and_rollback():
         test "$_G_INIT_SYS" = standalone
         test "$(_deployment_state)" = uninstalled
         mkdir -p "$WORK_DIR"
-        cp "$(command -v sleep)" "$XRAY_BIN"
-        _standalone_args() { _args=("$XRAY_BIN" 15); }
+        # 多调用程序改名后不能再充当 sleep。让复制的 Bash 自身阻塞，保留真实 PID 和 inode。
+        cp "$BASH" "$XRAY_BIN"
+        mkfifo "$WORK_DIR/wait"
+        _standalone_args() { _args=("$XRAY_BIN" -c 'read -rt 15 <> "$1"' _ "$WORK_DIR/wait"); }
         svc_exec start "$_SVC_XRAY"
         svc_status "$_SVC_XRAY"
         stat() {
@@ -5216,21 +5220,23 @@ def test_socks_runtime_actions_have_single_canonical_owner():
             [
                 "bash",
                 "-lc",
+                    (
                 "source ./xray_2go.sh; "
-                "svc_status() { return 1; }; svc_enabled_state() { printf disabled; }; "
-                "set -e; "
-                "mkdir -p \"${WORK_DIR}\"; "
-                "st_init; "
-                "config_apply() { :; }; "
-                "st_persist() { :; }; "
-                "fw_reconcile() { :; }; "
-                "config_print_nodes() { :; }; "
-                "module_socks_action enable; "
-                "printf 'after_enable=%s\\n' \"$(st_get '.socks.enabled')\"; "
-                "module_socks_action disable; "
-                "printf 'after_disable=%s\\n' \"$(st_get '.socks.enabled')\"; "
-                "module_socks_action() { printf 'dispatcher_action=%s\\n' \"$1\"; }; "
-                "module_dispatch socks enable",
+                    "svc_status() { return 1; }; svc_enabled_state() { printf disabled; }; "
+                    "set -e; "
+                    "mkdir -p \"${WORK_DIR}\"; "
+                    "st_init; "
+                    "config_apply() { :; }; "
+                    "st_persist() { :; }; "
+                    "fw_reconcile() { :; }; "
+                    "config_print_nodes() { :; }; "
+                    "module_socks_action enable; "
+                    "printf 'after_enable=%s\\n' \"$(st_get '.socks.enabled')\"; "
+                    "module_socks_action disable; "
+                    "printf 'after_disable=%s\\n' \"$(st_get '.socks.enabled')\"; "
+                    "module_socks_action() { printf 'dispatcher_action=%s\\n' \"$1\"; }; "
+                    "module_dispatch socks enable"
+                ),
             ],
             cwd=ROOT,
             env=sandbox.environment(),
@@ -5255,21 +5261,23 @@ def test_runtime_port_actions_have_single_canonical_owner():
             [
                 "bash",
                 "-lc",
+                    (
                 "source ./xray_2go.sh; "
-                "set -e; "
-                "mkdir -p \"${WORK_DIR}\"; "
-                "st_init; "
-                "config_apply() { :; }; "
-                "st_persist() { :; }; "
-                "fw_reconcile() { :; }; "
-                "config_print_nodes() { :; }; "
-                "port_mgr_in_use() { return 1; }; "
-                "svc_status() { return 1; }; svc_enabled_state() { printf disabled; }; "
-                "prompt() { printf -v \"$2\" '%s' 2443; }; "
-                "module_update_port_action reality tcp; "
-                "printf 'reality=%s\\n' \"$(port_of reality)\"; "
-                "module_update_port_action() { printf 'dispatcher_port=%s/%s\\n' \"$1\" \"$2\"; }; "
-                "module_dispatch vltcp update_port",
+                    "set -e; "
+                    "mkdir -p \"${WORK_DIR}\"; "
+                    "st_init; "
+                    "config_apply() { :; }; "
+                    "st_persist() { :; }; "
+                    "fw_reconcile() { :; }; "
+                    "config_print_nodes() { :; }; "
+                    "port_mgr_in_use() { return 1; }; "
+                    "svc_status() { return 1; }; svc_enabled_state() { printf disabled; }; "
+                    "prompt() { printf -v \"$2\" '%s' 2443; }; "
+                    "module_update_port_action reality tcp; "
+                    "printf 'reality=%s\\n' \"$(port_of reality)\"; "
+                    "module_update_port_action() { printf 'dispatcher_port=%s/%s\\n' \"$1\" \"$2\"; }; "
+                    "module_dispatch vltcp update_port"
+                ),
             ],
             cwd=ROOT,
             env=sandbox.environment(),
@@ -5293,18 +5301,20 @@ def test_runtime_listen_actions_have_single_canonical_owner():
             [
                 "bash",
                 "-lc",
+                    (
                 "source ./xray_2go.sh; "
-                "svc_status() { return 1; }; svc_enabled_state() { printf disabled; }; "
-                "set -e; "
-                "mkdir -p \"${WORK_DIR}\"; "
-                "st_init; "
-                "config_apply() { :; }; "
-                "st_persist() { :; }; "
-                "prompt() { printf -v \"$2\" '%s' 127.0.0.1; }; "
-                "module_update_listen_action vltcp; "
-                "printf 'vltcp=%s\\n' \"$(st_get '.vltcp.listen')\"; "
-                "module_update_listen_action() { printf 'dispatcher_listen=%s\\n' \"$1\"; }; "
-                "module_dispatch socks update_listen",
+                    "svc_status() { return 1; }; svc_enabled_state() { printf disabled; }; "
+                    "set -e; "
+                    "mkdir -p \"${WORK_DIR}\"; "
+                    "st_init; "
+                    "config_apply() { :; }; "
+                    "st_persist() { :; }; "
+                    "prompt() { printf -v \"$2\" '%s' 127.0.0.1; }; "
+                    "module_update_listen_action vltcp; "
+                    "printf 'vltcp=%s\\n' \"$(st_get '.vltcp.listen')\"; "
+                    "module_update_listen_action() { printf 'dispatcher_listen=%s\\n' \"$1\"; }; "
+                    "module_dispatch socks update_listen"
+                ),
             ],
             cwd=ROOT,
             env=sandbox.environment(),
@@ -5328,13 +5338,15 @@ def test_runtime_show_actions_have_single_canonical_owner():
             [
                 "bash",
                 "-lc",
+                    (
                 "source ./xray_2go.sh; "
-                "set -e; "
-                "config_print_nodes() { printf 'nodes\\n'; }; "
-                "cforigin_print_cloudflare_hint() { printf 'cforigin_hint\\n'; }; "
-                "module_show_action cforigin; "
-                "module_show_action() { printf 'dispatcher_show=%s\\n' \"$1\"; }; "
-                "module_dispatch reality show",
+                    "set -e; "
+                    "config_print_nodes() { printf 'nodes\\n'; }; "
+                    "cforigin_print_cloudflare_hint() { printf 'cforigin_hint\\n'; }; "
+                    "module_show_action cforigin; "
+                    "module_show_action() { printf 'dispatcher_show=%s\\n' \"$1\"; }; "
+                    "module_dispatch reality show"
+                ),
             ],
             cwd=ROOT,
             env=sandbox.environment(),
@@ -5358,14 +5370,16 @@ def test_runtime_argo_field_actions_have_single_canonical_owner():
             [
                 "bash",
                 "-lc",
+                    (
                 "source ./xray_2go.sh; "
-                "set -e; "
-                "module_argo_update_action() { printf 'argo_action=%s\\n' \"$1\"; }; "
-                "module_dispatch argo update_protocol; "
-                "module_dispatch argo update_auth_protocol; "
-                "module_dispatch argo update_trojan_password; "
-                "module_dispatch argo update_domain; "
-                "module_dispatch argo update_auth",
+                    "set -e; "
+                    "module_argo_update_action() { printf 'argo_action=%s\\n' \"$1\"; }; "
+                    "module_dispatch argo update_protocol; "
+                    "module_dispatch argo update_auth_protocol; "
+                    "module_dispatch argo update_trojan_password; "
+                    "module_dispatch argo update_domain; "
+                    "module_dispatch argo update_auth"
+                ),
             ],
             cwd=ROOT,
             env=sandbox.environment(),
@@ -5990,6 +6004,49 @@ def test_apt_dependency_retries_with_refreshed_index():
     assert_true('E: fixture package download returned 404' in out, out)
     assert_true(out.count('apt install') == 2 and out.count('apt update') == 1, out)
     assert_true(out.count('fixture_dependency 已就绪') == 1, out)
+
+
+def test_minimal_startup_alpine_mktemp_suffix():
+    run_bash(r"""
+        set -e
+        source ./xray_2go.sh
+        export TMPDIR="$X2G_TEST_ROOT/probe"
+        mkdir -p "$TMPDIR"
+        mode=busybox
+        command() {
+            if [[ $1 == -v ]]; then
+                case $2 in apt-get|dnf|yum) return 1 ;; esac
+            fi
+            builtin command "$@"
+        }
+        mktemp() {
+            [[ $mode != broken ]] || return 1
+            [[ $mode == ready || $1 != *.json ]] || return 1
+            builtin command mktemp "$@"
+        }
+        apk() {
+            [[ $* == "add --no-cache coreutils" ]] || exit 81
+            echo install >>"$X2G_TEST_ROOT/calls"
+            case $mode in
+                busybox) mode=ready ;;
+                fail) return 1 ;;
+            esac
+        }
+        platform_preflight
+        platform_preflight
+        [[ $mode == ready && $(wc -l <"$X2G_TEST_ROOT/calls") == 1 ]]
+        [[ -z $(ls -A "$TMPDIR") ]]
+        for mode in fail unchanged; do
+            if platform_preflight; then exit 82; fi
+        done
+        [[ $(wc -l <"$X2G_TEST_ROOT/calls") == 3 ]]
+        mode=broken
+        if platform_preflight; then exit 83; fi
+        mode=busybox
+        if ( _update_control=handoff; platform_preflight ); then exit 84; fi
+        if ( is_standalone(){ return 0; }; platform_preflight ); then exit 85; fi
+        [[ $(wc -l <"$X2G_TEST_ROOT/calls") == 3 ]]
+    """)
 
 
 def test_minimal_startup_flock_bootstrap():
@@ -7251,20 +7308,22 @@ def test_transaction_interrupt_restores_files_and_state():
             [
                 "bash",
                 "-lc",
+                    (
                 "source ./xray_2go.sh\n"
-                "mkdir -p \"${WORK_DIR}\"\n"
-                "printf 'old-config\\n' > \"${CONFIG_FILE}\"\n"
-                "svc_status() { return 1; }; svc_enabled_state() { printf disabled; }\n"
-                "_G_STATE=\"${_STATE_DEFAULT}\"\n"
-                "_st_normalize_schema >/dev/null\n"
-                "st_set '.argo.enabled = false' >/dev/null\n"
-                "st_persist >/dev/null\n"
-                "_interrupt_probe() {\n"
-                "    printf 'new-config\\n' > \"${CONFIG_FILE}\"\n"
-                "    st_set '.argo.enabled = true' >/dev/null\n"
-                "    kill -INT $$\n"
-                "}\n"
-                "_transaction_run '中断测试' _interrupt_probe\n",
+                    "mkdir -p \"${WORK_DIR}\"\n"
+                    "printf 'old-config\\n' > \"${CONFIG_FILE}\"\n"
+                    "svc_status() { return 1; }; svc_enabled_state() { printf disabled; }\n"
+                    "_G_STATE=\"${_STATE_DEFAULT}\"\n"
+                    "_st_normalize_schema >/dev/null\n"
+                    "st_set '.argo.enabled = false' >/dev/null\n"
+                    "st_persist >/dev/null\n"
+                    "_interrupt_probe() {\n"
+                    "    printf 'new-config\\n' > \"${CONFIG_FILE}\"\n"
+                    "    st_set '.argo.enabled = true' >/dev/null\n"
+                    "    kill -INT $$\n"
+                    "}\n"
+                    "_transaction_run '中断测试' _interrupt_probe\n"
+                ),
             ],
             cwd=ROOT,
             env=sandbox.environment(),
@@ -7913,7 +7972,7 @@ def test_runtime_argo_updates_roll_back_in_memory_state_on_apply_failure():
 
 def test_argo_uninstall_resets_authentication_state():
     for owner in ["module_argo_uninstall_inner"]:
-        m = re.search(rf"{owner}\(\) \{{(?P<body>.*?)\n\}}", TEXT, re.S)
+        m = re.search(rf"{owner}\(\) \{{(?P<body>.*?)\n\}}", TEXT, re.DOTALL)
         assert_true(m, f"{owner} function missing")
         body = m.group("body")
         assert_true('.argo.auth_protocol = "vless"' in body, f"{owner} must reset Argo auth protocol")
@@ -7967,16 +8026,16 @@ TROJAN_STATE_SEED = (
 def test_install_plan_trojan_password_entry_generates_and_persists_password():
     out = run_bash("""
         source ./xray_2go.sh
-        %s
+        """ + TROJAN_STATE_SEED + """
         _st_normalize_schema >/dev/null 2>&1
-        prompt_secret() { printf -v "$2" '%%s' ''; }
+        prompt_secret() { printf -v "$2" '%s' ''; }
         install_plan_argo_update_trojan_password >/dev/null 2>&1 || { echo "rc=fail"; exit 0; }
         _pw=$(st_get '.argo.trojan_password')
-        printf 'len=%%s uuid_match=%%s valid=%%s\n' \
+        printf 'len=%s uuid_match=%s valid=%s\n' \
             "${#_pw}" \
             "$( [ "${_pw}" = "$(st_get '.uuid')" ] && printf yes || printf no )" \
             "$( val_trojan_password "${_pw}" >/dev/null 2>&1 && printf yes || printf no )"
-    """ % TROJAN_STATE_SEED)
+    """)
     assert_true("rc=fail" not in out, f"empty input must auto-generate a Trojan password: {out}")
     assert_true("valid=yes" in out, f"generated Trojan password must pass the validator: {out}")
     assert_true("uuid_match=no" in out, f"generated Trojan password must be independent from the UUID: {out}")
@@ -8002,13 +8061,13 @@ def test_install_plan_trojan_password_entry_rejects_uri_unsafe_input():
     cp = run_bash_result("""
         source ./xray_2go.sh
         declare -F install_plan_argo_update_trojan_password >/dev/null || exit 79
-        %s
+        """ + TROJAN_STATE_SEED + """
         _st_normalize_schema >/dev/null 2>&1
         st_set '.argo.trojan_password = $p' --arg p 'KeepMe_12345' >/dev/null
-        prompt_secret() { printf -v "$2" '%%s' 'bad#pass?x@y'; }
+        prompt_secret() { printf -v "$2" '%s' 'bad#pass?x@y'; }
         install_plan_argo_update_trojan_password >/dev/null 2>&1 && exit 80
         [ "$(st_get '.argo.trojan_password')" = "KeepMe_12345" ] || exit 81
-    """ % TROJAN_STATE_SEED)
+    """)
     assert_true(
         cp.returncode == 0,
         f"URI-unsafe input must be rejected without clobbering the stored password (rc={cp.returncode}): {cp.stdout}",
@@ -8018,12 +8077,12 @@ def test_install_plan_trojan_password_entry_rejects_uri_unsafe_input():
 def test_install_plan_trojan_password_entry_accepts_explicit_value():
     cp = run_bash_result("""
         source ./xray_2go.sh
-        %s
+        """ + TROJAN_STATE_SEED + """
         _st_normalize_schema >/dev/null 2>&1
-        prompt_secret() { printf -v "$2" '%%s' 'Explicit.pass_9~x-y'; }
+        prompt_secret() { printf -v "$2" '%s' 'Explicit.pass_9~x-y'; }
         install_plan_argo_update_trojan_password >/dev/null 2>&1 || exit 80
         [ "$(st_get '.argo.trojan_password')" = "Explicit.pass_9~x-y" ] || exit 81
-    """ % TROJAN_STATE_SEED)
+    """)
     assert_true(
         cp.returncode == 0,
         f"explicit validator-safe password must be persisted (rc={cp.returncode}): {cp.stdout}",
@@ -8052,7 +8111,7 @@ def test_switching_argo_auth_to_trojan_seeds_independent_password():
 
 
 def test_trojan_password_entry_is_wired_into_menu_and_uses_secret_prompt():
-    m = re.search(r"install_plan_argo_update_trojan_password\(\) \{(?P<body>.*?)\n\}", TEXT, re.S)
+    m = re.search(r"install_plan_argo_update_trojan_password\(\) \{(?P<body>.*?)\n\}", TEXT, re.DOTALL)
     assert_true(m, "install_plan_argo_update_trojan_password function missing")
     body = m.group("body")
     assert_true("prompt_secret" in body, "Trojan password entry must read the secret without echoing it")
@@ -9991,7 +10050,7 @@ def test_console_redraws_after_deployment_exit_and_pauses_once_for_results():
         _pause() { echo feedback; }
         menu <<< $'5\n0\n1\n3\n3\n2\n0\n0'
     ''')
-    events = re.findall(r'^(console|wizard|advanced|deployed|upgraded|update_failed|feedback)$', out, re.M)
+    events = re.findall(r'^(console|wizard|advanced|deployed|upgraded|update_failed|feedback)$', out, re.MULTILINE)
     assert_true(events == ['wizard', 'advanced', 'wizard', 'deployed', 'feedback', 'console',
                            'upgraded', 'feedback', 'update_failed', 'feedback', 'console'], events)
 
@@ -10200,7 +10259,7 @@ def _console_pty(sandbox, script, exchanges, exit_code=0, command=None, env_over
         # The child needs a controlling terminal; tests may launch a generated executable.
         if command:
             os.execvpe(command, [command], env)
-        os.execvpe('bash', ['bash', '--noprofile', '--norc', '-c', script], env)  # noqa: S606
+        os.execvpe('bash', ['bash', '--noprofile', '--norc', '-c', script], env)
     pending = b''
     pages = []
     reaped = False
@@ -10973,7 +11032,7 @@ def test_workpage_ui_nine_plugins_and_three_modes():
         assert "常用配置" in page and "当前值" in page
         assert "更多配置" not in page and "[+]" not in page and "[!]" not in page
         assert "0 返回" in page
-        keys = re.findall(r"^\s*\[\s*(\d+)\]", page, re.M)
+        keys = re.findall(r"^\s*\[\s*(\d+)\]", page, re.MULTILINE)
         assert keys == [str(n) for n in range(1, len(keys) + 1)], (module, mode, keys)
         assert ("[v]" in page) == (mode == "runtime")
         action = {"quick": "回车部署", "install": "回车加入计划", "runtime": "回车保存并应用"}[mode]
@@ -11175,6 +11234,9 @@ def test_workpage_batch_and_cancel():
         set -e
         source ./xray_2go.sh
         st_init
+        # 最小系统没有 ss/netstat，提供沙箱内的空闲 TCP 表。
+        mkdir -p "$_PROC_ROOT/net"
+        printf 'sl local_address\n' > "$_PROC_ROOT/net/tcp"
         mkdir -p "$WORK_DIR"
         st_set '.argo.enabled=false|.vltcp.enabled=true'
         before=$_G_STATE
@@ -11236,6 +11298,9 @@ def test_workpage_failed_save_keeps_original():
         set -e
         source ./xray_2go.sh
         st_init
+        # 最小系统没有 ss/netstat，提供沙箱内的空闲 TCP 表。
+        mkdir -p "$_PROC_ROOT/net"
+        printf 'sl local_address\n' > "$_PROC_ROOT/net/tcp"
         st_set '.argo.enabled=false|.vltcp.enabled=true'
         before=$_G_STATE
         prompt(){ IFS= read -r "$2"; }
@@ -11319,6 +11384,9 @@ def test_lean_argo_change_scope():
         set -e
         source ./xray_2go.sh
         st_init
+        # 最小系统没有 ss/netstat，提供沙箱内的空闲 TCP 表。
+        mkdir -p "$_PROC_ROOT/net"
+        printf 'sl local_address\n' > "$_PROC_ROOT/net/tcp"
         mkdir -p "$WORK_DIR"
         touch "$ARGO_BIN"; chmod 700 "$ARGO_BIN"
         st_set '.argo.mode="temporary"|.argo.enabled=true'
@@ -11582,7 +11650,7 @@ SH
                 st_set '.argo.enabled=true|.argo.enc={enabled:true,pending:true,auth:$auth,mode:$mode,vision:false}|.argo.protocol="ws"|.argo.domain="demo.example.org"' --arg auth "$auth" --arg mode "$mode"
                 _enc_prepare
                 pair=$(st_get '.argo.enc|tojson')
-                jq -e "$_ENC_CHECK" <<< "$pair" >/dev/null
+                jq -e "$_ENC_CHECK"'valid_pair' <<< "$pair" >/dev/null
                 [[ $(jq -r '.mode' <<< "$pair") == "$mode" ]]
                 if [[ $auth == mlkem768 ]]; then
                     [[ $(jq -r '.decryption|split(".")[3]|length' <<< "$pair") == 86 ]]
@@ -11995,29 +12063,39 @@ def test_workpage_ui_compact_all_modules_and_groups():
         assert 'ENC 已开启' not in body
 
 
-def test_workpage_numbering_matches_actions_for_all_modes():
-    run_bash(r"""
+# 分开执行三种模式，每个新进程仍遍历全部模块、传输和可见编号。
+_WORKPAGE_NUMBERING = r"""
         set -e
         source ./xray_2go.sh
         st_init
-        for mode in quick install runtime; do
-            for m in argo reality ff vltcp vlquic cforigin socks http ss2022; do
-                for net in ws xhttp; do
-                    st_set '.argo.enc.enabled=true|.cforigin.enc.enabled=true|.[$m].protocol=$net' --arg m "$m" --arg net "$net"
-                    rows=$(_workpage_rows "$m" "$mode" "")
-                    jq -e '[.[]|select(.[0]=="row" and (.[4]!=null))|.[1]|tonumber] as $n |
-                        $n==[range(1;($n|length)+1)]' <<< "$rows" >/dev/null
-                    while IFS=$'\t' read -r key expected; do
-                        [[ $(_workpage_action "$key" <<< "$rows") == "$expected" ]]
-                    done < <(jq -r '.[]|select(.[0]=="row" and .[4]!=null)|[.[1],.[4]]|@tsv' <<< "$rows")
-                    for key in + ! d 99; do
-                        if _workpage_action "$key" <<< "$rows" >/dev/null; then exit 7; fi
-                    done
-                    [[ $(_workpage_action 1 <<< "$rows") == d ]]
+        for m in argo reality ff vltcp vlquic cforigin socks http ss2022; do
+            for net in ws xhttp; do
+                st_set '.argo.enc.enabled=true|.cforigin.enc.enabled=true|.[$m].protocol=$net' --arg m "$m" --arg net "$net"
+                rows=$(_workpage_rows "$m" "$mode" "")
+                jq -e '[.[]|select(.[0]=="row" and (.[4]!=null))|.[1]|tonumber] as $n |
+                    $n==[range(1;($n|length)+1)]' <<< "$rows" >/dev/null
+                while IFS=$'\t' read -r key expected; do
+                    [[ $(_workpage_action "$key" <<< "$rows") == "$expected" ]]
+                done < <(jq -r '.[]|select(.[0]=="row" and .[4]!=null)|[.[1],.[4]]|@tsv' <<< "$rows")
+                for key in + ! d 99; do
+                    if _workpage_action "$key" <<< "$rows" >/dev/null; then exit 7; fi
                 done
+                [[ $(_workpage_action 1 <<< "$rows") == d ]]
             done
         done
-    """, timeout=120)
+    """
+
+
+def test_workpage_numbering_matches_actions_quick():
+    run_bash("mode=quick\n" + _WORKPAGE_NUMBERING, timeout=40)
+
+
+def test_workpage_numbering_matches_actions_install():
+    run_bash("mode=install\n" + _WORKPAGE_NUMBERING, timeout=40)
+
+
+def test_workpage_numbering_matches_actions_runtime():
+    run_bash("mode=runtime\n" + _WORKPAGE_NUMBERING, timeout=40)
 
 
 def test_edge_resolved_plan_is_pure_and_ignores_inactive_argo_path():
@@ -12511,6 +12589,12 @@ def test_edge_resolved_plan_rejects_invalid_explicit_input():
             _edge_resolve_service_plan argo 2>/dev/null); then
             exit 1
         fi
+        [[ -z $output ]]
+        # 字符串中的数字样式、反斜线和转义引号不能改变后续数字的校验。
+        _edge_read_strict_json_object <<< '{"x":"00 +1 1. \\ \"中文","n":-0.2e+3}' >/dev/null
+        if output=$(_edge_read_strict_json_object <<< '{"x":"\\","n":1e+}'); then exit 1; fi
+        [[ -z $output ]]
+        if output=$(awk(){ return 27; }; _edge_read_strict_json_object <<< '{}'); then exit 1; fi
         [[ -z $output ]]
         for input in \
             '{"argo":{"edge_port":+443}}' \
@@ -14436,4 +14520,423 @@ def test_m15_reality_preset_output_failure_restores_custom_draft():
         [[ $(declare -p _G_STATE) == "$before" ]]
         [[ $(declare -p _CFORIGIN_ISSUE) == "$cf" ]]
         [[ $(declare -p _VLQUIC_ISSUE) == "$vl" ]]
+    """)
+
+
+def test_m16_cforigin_batch_cost_and_client_fields():
+    run_bash(r"""
+        set -e
+        source ./xray_2go.sh
+        st_init
+        st_set '.argo.enabled=false | .cforigin.enabled=true |
+            .cforigin.domain="origin.example.org" | .cforigin.edge_address="[2001:db8::4]" |
+            .cforigin.protocol="xhttp" | .cforigin.edge_h3=true |
+            .cforigin.xhttp={mode:"packet-up",server:{xPaddingBytes:"10-20",headers:{Authorization:"server-only"}},
+                client:{xPaddingBytes:"20-30"}}'
+        plugin_refresh_runtime
+        jq(){ echo call >>"$X2G_TEST_ROOT/count"; command jq "$@"; }
+        links=$(plugin_collect_links)
+        [[ $links == *"@[2001:db8::4]:443?"* && $links == *'20-30'* && $links != *server-only* ]]
+        [[ $links == *'packet-up'* && $links == *'h3'* && $links != *':80?'* ]]
+        [[ $(wc -l <"$X2G_TEST_ROOT/count") -le 10 ]]
+    """)
+
+
+def test_m17_plugin_names_are_single_ascii_identifiers():
+    run_bash(r"""
+        set -e
+        source ./xray_2go.sh
+        for invalid in $'ok\nbad' $'ok\n' $'\nok' 'a b' '-leading' '中文' "$(printf '%065d' 0)"; do
+            if val_plugin_name "$invalid" >/dev/null 2>&1; then exit 1; fi
+        done
+        for valid in _name-2 "$(printf '%064d' 0)"; do
+            [[ $(val_plugin_name "$valid") == "$valid" ]]
+        done
+    """)
+
+
+def test_m17_fresh_state_matches_schema_without_repeated_json_reads():
+    run_bash(r"""
+        set -e
+        source ./xray_2go.sh
+        [[ ! -d $WORK_DIR ]]
+        jq(){ echo call >>"$X2G_TEST_ROOT/calls"; command jq "$@"; }
+        st_init
+        [[ $(wc -l <"$X2G_TEST_ROOT/calls") -le 2 ]]
+        val_uuid "$(st_get .uuid)" >/dev/null
+        original=$_G_STATE
+        _st_normalize_schema
+        jq -es 'length==2 and .[0]==.[1]' <<<"$original
+        $_G_STATE" >/dev/null
+        crypto_gen_uuid(){ return 18; }
+        if st_init; then exit 1; fi
+        [[ $_G_STATE_BASE == "$original" ]]
+    """)
+
+
+def test_m17_workpage_single_pass_matches_table():
+    run_bash(r"""
+        set -e
+        source ./xray_2go.sh
+        st_init
+        jq(){ echo call >>"$X2G_TEST_ROOT/calls"; command jq "$@"; }
+        for COLUMNS in 40 80; do
+            for m in cforigin argo vltcp; do
+                rows=$(_workpage_rows "$m" runtime '*' '中文 notice')
+                reference=$(_workpage_ui_table <<<"$rows")
+                : >"$X2G_TEST_ROOT/calls"
+                actual=$(_workpage_render "$m" runtime '*' '中文 notice')
+                [[ $actual == "$reference" && $(wc -l <"$X2G_TEST_ROOT/calls") == 1 ]]
+            done
+        done
+    """)
+
+
+def test_m17_refresh_revalidates_files_and_dynamic_plugins():
+    run_bash(r"""
+        set -e
+        source ./xray_2go.sh
+        plugin_refresh_runtime >/dev/null
+        stat(){ echo stat >> "$WORK_DIR/stats"; command stat "$@"; }
+        plugin_refresh_runtime >/dev/null
+        [[ $(wc -l <"$WORK_DIR/stats") -le 5 ]]
+        printf '\0' >>"$PLUGIN_DIR/http.sh"
+        chmod 666 "$PLUGIN_DIR/ff.sh"
+        ln "$PLUGIN_DIR/argo.sh" "$WORK_DIR/shared"
+        cat >"$PLUGIN_DIR/custom.sh" <<'PLUGIN'
+_plg_custom_enabled(){ :; }
+_plg_custom_link(){ echo version1; }
+_plg_custom_ports(){ :; }
+_plg_custom_inbound(){ :; }
+PLUGIN
+        plugin_refresh_runtime >/dev/null
+        [[ $(plugin_call custom link) == version1 ]]
+        _plugin_write_http | cmp - "$PLUGIN_DIR/http.sh"
+        [[ $(stat -c %a "$PLUGIN_DIR/ff.sh") == 644 ]]
+        [[ ! "$PLUGIN_DIR/argo.sh" -ef "$WORK_DIR/shared" ]]
+        sed -i 's/version1/version2/' "$PLUGIN_DIR/custom.sh"
+        plugin_refresh_runtime >/dev/null
+        [[ $(plugin_call custom link) == version2 ]]
+    """)
+
+
+def test_m17_plugin_staging_isolates_assignments_and_only_publishes_new_functions():
+    run_bash(r"""
+        set -e
+        source ./xray_2go.sh
+        mkdir -p "$PLUGIN_DIR"
+        cat >"$PLUGIN_DIR/sample.sh" <<'PLUGIN'
+_before=1
+_plugin_stage_before=1
+_prefix=unrelated
+set -- changed
+port_of(){ echo unexpected; }
+_plg_sample_enabled(){ :; }
+_plg_sample_ports(){ :; }
+_plg_sample_link(){ echo fixture://one; }
+_plg_sample_inbound(){ :; }
+PLUGIN
+        original=$(declare -f port_of)
+        _before=parent
+        _plugin_stage_functions "$PLUGIN_DIR/sample.sh" sample >/dev/null
+        [[ $_before == parent && $(declare -f port_of) == "$original" ]]
+        if declare -F _plg_sample_link >/dev/null; then exit 1; fi
+        plugin_refresh_runtime >/dev/null
+        [[ $(plugin_call sample link) == fixture://one ]]
+        [[ $(wc -w <<<"${_PLUGIN_FUNCTIONS[sample]}") == 4 ]]
+        [[ $(declare -f port_of) == "$original" ]]
+        plugin_refresh_runtime >/dev/null
+        declare -F plugin_call >/dev/null
+        declare -F port_of >/dev/null
+        [[ $(plugin_call sample link) == fixture://one ]]
+    """)
+
+
+def test_m17_empty_or_whitespace_state_fails_builtin_predicates_and_port_lookup():
+    run_bash(r"""
+        set -e
+        source ./xray_2go.sh
+        st_init
+        plugin_refresh_runtime >/dev/null
+        st_set 'reduce (.ports|keys[]) as $m (.; .[$m].enabled=true) | .ff.protocol="ws"'
+        for module in argo ff reality vltcp vlquic cforigin socks http ss2022; do
+            output=$(plugin_call "$module" enabled) || exit 1
+            [[ -z $output ]] || exit 2
+        done
+        for state in '' $' \t\n  '; do
+            _G_STATE=$state
+            for module in argo ff reality vltcp vlquic cforigin socks http ss2022; do
+                output=$(plugin_call "$module" enabled) && status=0 || status=$?
+                [[ $status != 0 && -z $output ]] || {
+                    echo "$module accepted blank state or emitted stdout" >&2
+                    exit 3
+                }
+            done
+            output=$(port_of vltcp) && status=0 || status=$?
+            [[ $status != 0 && -z $output ]]
+        done
+        for state in '[]' 'null' $'{}\n{}'; do
+            _G_STATE=$state
+            for module in argo ff reality vltcp vlquic cforigin socks http ss2022; do
+                output=$(plugin_call "$module" enabled) && status=0 || status=$?
+                [[ $status != 0 && -z $output ]]
+            done
+        done
+    """)
+
+
+def test_m17_builtin_enabled_predicates_are_boolean_and_quiet():
+    run_bash(r"""
+        set -e
+        source ./xray_2go.sh
+        st_init
+        plugin_refresh_runtime >/dev/null
+        st_set 'reduce (.ports|keys[]) as $m (.; .[$m].enabled="true") | .ff.protocol="ws"'
+        for id in argo ff reality vltcp vlquic cforigin socks http ss2022; do
+            if plugin_call "$id" enabled; then exit 1; fi
+        done
+        st_set 'reduce (.ports|keys[]) as $m (.; .[$m].enabled=true)'
+        for id in argo ff reality vltcp vlquic cforigin socks http ss2022; do
+            output=$(plugin_call "$id" enabled) || exit 2
+            [[ -z $output ]] || exit 3
+        done
+        st_set '.ff.protocol="none"'
+        if plugin_call ff enabled; then exit 4; fi
+    """)
+
+
+def test_m17_preview_uses_enabled_snapshot_and_rechecks_custom_ports():
+    run_bash(r"""
+        set -e
+        source ./xray_2go.sh
+        st_init
+        plugin_refresh_runtime >/dev/null
+        st_set '.argo.enabled=false | .cforigin.enabled=true | .ports.cforigin=28881'
+        jq(){ echo call >> "$X2G_TEST_ROOT/calls"; command jq "$@"; }
+        [[ $(plugin_collect_ports_raw preview) == 28881/tcp ]]
+        [[ $(wc -l <"$X2G_TEST_ROOT/calls") -le 2 ]]
+        st_set '.cforigin.enabled=false'
+        [[ -z $(_plg_cforigin_ports) ]]
+        st_set '.cforigin.enabled=true | .ports.cforigin="28881"'
+        [[ $(_plg_cforigin_ports) == 28881 ]]
+        if _G_STATE='{}' _plg_cforigin_ports >/dev/null; then exit 2; fi
+        _plg_cforigin_ports(){ echo 28882/udp; }
+        [[ $(plugin_collect_ports_raw preview) == 28882/udp ]]
+        _plg_cforigin_ports(){ return 3; }
+        if plugin_collect_ports_raw preview; then exit 1; fi
+    """)
+
+
+def test_m17_cforigin_replaced_resolver_uses_state_for_enabled_and_plan_for_port():
+    run_bash(r"""
+        set -e
+        source ./xray_2go.sh
+        st_init
+        plugin_refresh_runtime >/dev/null
+        st_set '.argo.enabled=false | .cforigin.enabled=true | .ports.cforigin=28881 |
+            .cforigin.domain="origin.example.test" | .cforigin.origin_tls=false'
+        _port_mgr_in_use_proto(){ return 1; }
+        eval "$(declare -f _edge_resolve_service_plan | sed '1s/_edge_resolve_service_plan/_saved_resolver/')"
+        _edge_resolve_service_plan(){ _saved_resolver "$@" | jq -ce 'del(.enabled) | .origin.port=30002'; }
+        [[ $(fw_desired_rules preview) == 30002/tcp ]]
+        _PLUGIN_SNAPSHOT_STAMP=''
+        [[ $(fw_desired_rules) == 30002/tcp ]]
+        plugin_collect_inbounds | jq -e 'map(.port) == [30002]' >/dev/null
+        st_set '.cforigin.enabled=false'
+        _edge_resolve_service_plan(){ return 23; }
+        output=$(_plg_cforigin_ports)
+        [[ -z $output ]]
+    """)
+
+
+def test_m17_menu_collects_external_links_once_and_filters_bad_output():
+    run_bash(r"""
+        set -e
+        source ./xray_2go.sh
+        st_init
+        _PLUGIN_REGISTRY=(fixture)
+        _plg_fixture_enabled(){ echo checked >>"$X2G_TEST_ROOT/checks"; echo fixture://noise; }
+        _plg_fixture_link(){ printf 'bad line\nfixture://good\n'; }
+        _print_link(){ echo "$1" >>"$X2G_TEST_ROOT/links"; }
+        _menu_node_formats(){ [[ $1 == 0 ]]; }
+        _menu_nodes >/dev/null
+        [[ $(cat "$X2G_TEST_ROOT/links") == fixture://good ]]
+        [[ $(cat "$X2G_TEST_ROOT/checks") == checked ]]
+        _plg_fixture_link(){ echo fixture://partial; return 41; }
+        _pause(){ :; }
+        _menu_nodes >/dev/null
+        [[ $(cat "$X2G_TEST_ROOT/links") == fixture://good ]]
+    """)
+
+
+
+def test_m17_nine_modules_and_external_export_keep_private_fields_local():
+    run_bash(r"""
+set -e
+source ./xray_2go.sh
+st_init
+mkdir -p "$PLUGIN_DIR"
+cat > "$PLUGIN_DIR/sample.sh" <<'PLUGIN'
+_plg_sample_enabled(){ echo sample://noise; }
+_plg_sample_ports(){ echo 39555/tcp; }
+_plg_sample_inbound(){ echo '{"port":39555,"protocol":"custom"}'; }
+_plg_sample_link(){ echo sample://expected; }
+PLUGIN
+plugin_refresh_runtime >/dev/null
+platform_get_realip(){ echo 192.0.2.10; }
+st_set '.uuid="01234567-89ab-4def-8123-456789abcdef" |
+    reduce (.ports|keys[]) as $m (.; .[$m].enabled=true) |
+    .argo.domain="tunnel.example.org" | .argo.mode="fixed" |
+    .cfip="192.0.2.10" | .cfport=443 |
+    .cforigin.domain="origin.example.org" | .cforigin.edge_address="192.0.2.10" |
+    .cforigin.protocol="xhttp" | .cforigin.xhttp.server.headers.Authorization="private-header" |
+    .vlquic.domain="quic.example.org" | .ff.protocol="ws" |
+    .reality.pvk="private-reality" | .reality.pbk="public-reality" |
+    .reality.sid="0123456789abcdef" | .reality.sni="site.example.org" |
+    .ss2022.server_key=(("A"*43)+"=") |
+    .vltcp.enc={enabled:true,auth:"x25519",mode:"random",vision:false,
+        decryption:("test.random.600s."+("a"*43)),encryption:("test.random.0rtt."+("b"*43))}'
+jq(){ case "$*" in *private-header*|*private-reality*|*test.random.600s.*) echo hit >>"$X2G_TEST_ROOT/hit";; esac; command jq "$@"; }
+before=$_G_STATE
+links=$(plugin_collect_links 2>"$X2G_TEST_ROOT/diag")
+[[ $_G_STATE == "$before" && ! -e "$X2G_TEST_ROOT/hit" ]]
+[[ $links != *private-header* && $links != *private-reality* && $links != *test.random.600s.* && $links != *sample://noise* ]]
+if grep -Eq 'private-header|private-reality|test.random.600s' "$X2G_TEST_ROOT/diag"; then exit 8; fi
+[[ $(wc -l <<<"$links") == 10 ]]
+for tag in argo-ws-HTTPS CF-Origin-XHTTP-HTTPS FreeFlow-WS HTTP-Proxy Reality-Vision sample://expected SOCKS5 Shadowsocks-2022 VLESS-XHTTP-H3 vltcp-tcp-ENC; do
+    [[ $links == *"$tag"* ]] || exit 10
+done
+while IFS= read -r link; do
+    case "$link" in
+        *'#argo-'*|*'#CF-Origin-'*) [[ $link != *':80?'* ]] || exit 9 ;;
+    esac
+done <<< "$links"
+    """)
+
+
+def test_m17_port_lookup_distinguishes_query_failure_from_missing_value():
+    run_bash(r"""
+        set -e
+        source ./xray_2go.sh
+        _G_STATE='{"ports":{"vltcp":4322,"empty":"","legacy":"null","zero":0,"absent":null}}'
+        [[ $(port_of vltcp) == 4322 ]]
+        for name in empty legacy zero absent missing; do
+            [[ $(port_of "$name") == 0 ]] || exit 1
+        done
+        for state in '' $' \t\n'; do
+            if result=$(_G_STATE="$state" port_of vltcp); then exit 3; fi
+            [[ -z $result ]]
+        done
+        jq(){ printf 4323; return 23; }
+        if result=$(port_of vltcp); then exit 2; fi
+        [[ -z $result ]]
+    """)
+
+
+def test_m17_workpage_read_failure_cannot_disable_or_commit():
+    run_bash(r"""
+        set -e
+        source ./xray_2go.sh
+        st_init
+        st_set '.vltcp.enabled=true'
+        base=$_G_STATE
+        _module_disable_commit_inner(){ exit 11; }
+        _commit_inner(){ exit 12; }
+        st_persist(){ exit 13; }
+        prompt(){ exit 14; }
+        st_get(){ return 5; }
+        if _workpage_apply vltcp true "$base"; then exit 15; fi
+        if _workpage_apply vltcp false "$base"; then exit 16; fi
+        if _workpage_edit vltcp d; then exit 17; fi
+        if _workpage_ready vltcp; then exit 18; fi
+        if _workpage vltcp install; then exit 19; fi
+        [[ $_G_STATE == "$base" ]]
+        st_get(){ printf true; }
+        port_of(){ return 3; }
+        if _workpage_ready vltcp; then exit 20; fi
+    """)
+
+
+def test_m17_workpage_transport_guards_and_extension_fields():
+    run_bash(r"""
+        set -e
+        source ./xray_2go.sh
+        st_init
+        st_set '.argo.protocol="ws"|.argo.auth_protocol="trojan"'
+        prompt(){ printf -v "$2" '%s' "$choice"; }
+        before=$_G_STATE
+        choice=2
+        if _workpage_edit argo 2; then exit 1; fi
+        [[ $_G_STATE == "$before" ]]
+        st_set '.argo.auth_protocol="vless"'
+        _workpage_edit argo 2
+        [[ $(st_get .argo.protocol) == xhttp ]]
+        st_set '.cforigin.protocol="xhttp"|.cforigin.edge_h3=true'
+        choice=1
+        _workpage_edit cforigin 1
+        jq -e '.cforigin.protocol=="ws" and .cforigin.edge_h3==false' <<< "$_G_STATE" >/dev/null
+        st_set '.ss2022.enc.enabled=true|.http.protocol="xhttp"|.socks.protocol="ws"'
+        _workpage_rows ss2022 runtime "" | jq -e '[.[]|select(.[4]=="r")]|length==1' >/dev/null
+        _workpage_rows http runtime "" | jq -e 'all(.[]; .[4]!="x")' >/dev/null
+        _workpage_rows socks runtime "" | jq -e 'all(.[]; .[4]!="w")' >/dev/null
+    """)
+
+
+def test_m18_plugin_function_inventory_cannot_be_replaced_by_plugin():
+    run_bash(r"""
+        set -e
+        source ./xray_2go.sh
+        mkdir -p "$PLUGIN_DIR"
+        sample(){ :; }
+        cat >"$PLUGIN_DIR/sample.sh" <<'PLUGIN'
+compgen(){ echo port_of; }
+sample(){ echo changed; }
+sample_extra(){ :; }
+port_of(){ echo changed; }
+_plg_sample_enabled(){ :; }
+_plg_sample_ports(){ :; }
+_plg_sample_link(){ echo fixture://one; }
+_plg_sample_inbound(){ :; }
+PLUGIN
+        staged=$(_plugin_stage_functions "$PLUGIN_DIR/sample.sh" sample)
+        _loaded=previous
+        _plugin_stage_functions "$PLUGIN_DIR/sample.sh" sample load >"$X2G_TEST_ROOT/notice"
+        [[ $_loaded == "$staged" && ! -s $X2G_TEST_ROOT/notice ]]
+        if declare -F sample_extra >/dev/null; then exit 1; fi
+        read -ra names <<<"$staged"
+        [[ ${#names[@]} == 6 ]]
+        for fn in compgen sample_extra _plg_sample_{enabled,ports,link,inbound}; do
+            [[ " ${names[*]} " == *" $fn "* ]]
+        done
+        [[ $staged != *"echo changed"* ]]
+        if (enable -n compgen; _plugin_stage_functions "$PLUGIN_DIR/sample.sh" sample) >"$X2G_TEST_ROOT/m18-out"; then
+            exit 1
+        fi
+        [[ ! -s $X2G_TEST_ROOT/m18-out ]]
+        printf 'return 42\n' >>"$PLUGIN_DIR/sample.sh"
+        if _plugin_stage_functions "$PLUGIN_DIR/sample.sh" sample load; then exit 1; fi
+        [[ $_loaded == "$staged" ]]
+    """)
+
+
+def test_m18_workpage_style_and_heading_keep_stdout_contract():
+    run_bash(r"""
+        set -e
+        source ./xray_2go.sh
+        [[ $(_workpage_ui_width 0037) == 37 ]]
+        [[ $(module_label custom) == custom ]]
+        _workpage_ui_width 0037 style >"$X2G_TEST_ROOT/out"
+        [[ ! -s $X2G_TEST_ROOT/out && $_cols == 37 ]]
+        module_label custom heading >"$X2G_TEST_ROOT/out"
+        [[ ! -s $X2G_TEST_ROOT/out && $_heading == custom ]]
+        module_label cforigin heading
+        [[ $_heading == "$(module_label cforigin)" ]]
+        unset COLUMNS
+        tput(){ return 1; }
+        _workpage_style
+        [[ ${_style[2]} == 80 ]]
+        _workpage_style 9999
+        [[ ${_style[2]} == 88 ]]
+        _workpage_style 0
+        [[ ${_style[2]} == 20 ]]
     """)

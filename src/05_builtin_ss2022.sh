@@ -4,7 +4,7 @@ _plugin_write_ss2022() {
 cat << 'PLUGIN_EOF'
 # xray-2go plugin: ss2022 (Xray-core built-in Shadowsocks 2022)
 _plg_ss2022_enabled() {
-    [ "$(st_get '.ss2022.enabled')" = "true" ]
+    jq -es 'length == 1 and (.[0] | type == "object") and .[0].ss2022.enabled == true' <<< "$_G_STATE" >/dev/null 2>&1
 }
 _plg_ss2022_ports() {
     _plg_ss2022_enabled || return 0
